@@ -36,7 +36,8 @@ and your head does the looking up and down. The field of view is the headset's o
 | `LEGENDSVR_SCREEN_M` / `LEGENDSVR_DISTANCE_M` | 3.2 / 2.2 | cinema screen width and distance, meters |
 
 The game's internal resolution is the per-eye image size: Video > Internal resolution (2x etc.) for a sharper image.
-Its 60 fps mode makes stereo much smoother (30 updates per eye instead of 15).
+Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=1`, both games): stereo then gets
+30 updates per eye instead of 15. The world keeps its speed at 60.
 
 ## How it works
 
