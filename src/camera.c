@@ -27,8 +27,6 @@
 
 #include "vrmod.h"
 
-#define PLA_TITLE 0x01001F5010DFA000ull
-#define PLA_RENDER_CAM 0x7002994b70ull
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static VrViews g_views;
@@ -43,7 +41,8 @@ static float g_test_fov;           // LEGENDSVR_TEST_FOV=<degrees>: a vertical f
 // The setups by present count, with the view each camera update of that frame wrote (its first column and
 // translation: what cbuf_bound finds again in the per-view constants the frame draws with)
 #define RING 16
-static struct { uint64_t present; VrShot shot; float sig[2][6]; int nsig; } g_ring[RING];
+#define NSIG 4
+static struct { uint64_t present; VrShot shot; float sig[NSIG][6]; int nsig; } g_ring[RING];
 static volatile uint64_t g_drawn = 0;  // the present count of the setup the frame being recorded draws with
 
 typedef struct { float x, y, z; } V3;
@@ -118,14 +117,56 @@ static VrShot shot_for(uint64_t present) {
 // The guest's registers: x0..x30 are the first 31 64-bit words of struct Cpu (runtime/cpu.h)
 #define XREG(c, i) (((uint64_t *)(c))[i])
 
-static int pla_render_cam(struct Cpu *c, uint64_t addr) {
-    float *cam = (float *)(uintptr_t)(XREG(c, 0) + 0x260);
+// The games: the render camera update, and where the eye is in a camera (the field of view and aspect are 0x24 and
+// 0x20 bytes before it, the view's columns right after it, in both)
+typedef struct { uint64_t title, update, eye_off; const char *name; } Game;
+static const Game k_games[] = {
+    {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, "Legends: Arceus 1.1.1"},
+    // Legends Z-A (main build id B1F12FD919EAE86A): 0x70018cff60 also computes the projection from the field of
+    // view, and serves several cameras a frame (shadows, reflections...) - the scene's is found by its view (below)
+    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, "Legends Z-A"},
+};
+static const Game *g_game;
+
+// Which camera object is the scene's: the one whose view the per-view constants hold (vr_camera_cbuf). Each camera
+// the update serves is kept with the view the game gave it, to be recognized before the mod changed it.
+#define NCAM 16
+static struct { uint64_t obj; float sig[6]; } g_cams[NCAM];
+static volatile uint64_t g_main;
+
+static void sig_of(const float *cam, float sig[6]) {
+    sig[0] = cam[4], sig[1] = cam[5], sig[2] = cam[6], sig[3] = cam[16], sig[4] = cam[17], sig[5] = cam[18];
+}
+static bool sig_match(const float *v, const float *g) {  // v: a view matrix (column-major), g: a signature
+    return fabsf(v[0] - g[0]) < 1e-3f && fabsf(v[1] - g[1]) < 1e-3f && fabsf(v[2] - g[2]) < 1e-3f &&
+           fabsf(v[12] - g[3]) < 0.01f && fabsf(v[13] - g[4]) < 0.01f && fabsf(v[14] - g[5]) < 0.01f;
+}
+
+static int render_cam(struct Cpu *c, uint64_t addr) {
+    uint64_t self = XREG(c, 0);
+    float *cam = (float *)(uintptr_t)(self + g_game->eye_off);
+    uint64_t present = vr_present_count;
+    bool main = self == g_main;
+    VrShot s = {0};
+    if (main) {  // (before the update too: Z-A's builds the projection from these)
+        s = shot_for(present);
+        cam[-0x24 / 4] = 2.0f * atanf(s.fov.u);  // vertical field of view
+        cam[-0x20 / 4] = s.fov.r / s.fov.u;      // aspect
+    }
     vr_api->call_original(c, addr);
     V3 eye = v3(cam[0], cam[1], cam[2]);
     V3 Z = v3(cam[6], cam[10], cam[14]), Y = v3(cam[5], cam[9], cam[13]);
     if (dot(Y, Y) < 0.5f || dot(Z, Z) < 0.5f) return 1;  // (not set up yet)
-    uint64_t present = vr_present_count;
-    VrShot s = shot_for(present);
+    {   // the view the game gave this camera
+        pthread_mutex_lock(&g_lock);
+        int i = 0;
+        while (i < NCAM && g_cams[i].obj && g_cams[i].obj != self) i++;
+        if (i == NCAM) i = (int)(present % NCAM);
+        g_cams[i].obj = self;
+        sig_of(cam, g_cams[i].sig);
+        pthread_mutex_unlock(&g_lock);
+    }
+    if (!main) return 1;
     // the base: the game camera, levelled unless asked not to
     V3 Zb = norm(Z), Yb = norm(Y);
     if (!g_keep_pitch) {
@@ -148,14 +189,11 @@ static int pla_render_cam(struct Cpu *c, uint64_t addr) {
     {
         pthread_mutex_lock(&g_lock);
         unsigned slot = present % RING;
-        if (g_ring[slot].present == present) {
-            float *sig = g_ring[slot].sig[g_ring[slot].nsig < 2 ? g_ring[slot].nsig++ : 1];
-            sig[0] = X.x, sig[1] = Y.x, sig[2] = Z.x, sig[3] = cam[16], sig[4] = cam[17], sig[5] = cam[18];
-        }
+        if (g_ring[slot].present == present) sig_of(cam, g_ring[slot].sig[g_ring[slot].nsig < NSIG ? g_ring[slot].nsig++ : NSIG - 1]);
         pthread_mutex_unlock(&g_lock);
     }
-    cam[-0x24 / 4] = 2.0f * atanf(s.fov.u);  // vertical field of view
-    cam[-0x20 / 4] = s.fov.r / s.fov.u;      // aspect
+    cam[-0x24 / 4] = 2.0f * atanf(s.fov.u);
+    cam[-0x20 / 4] = s.fov.r / s.fov.u;
     return 1;  // (the game's function already ran)
 }
 
@@ -169,10 +207,13 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_TEST_STEP"))) g_test_step = strtoull(e, NULL, 10);
     if ((e = getenv("LEGENDSVR_TEST_FOV"))) g_test_fov = (float)atof(e);
     if ((e = getenv("LEGENDSVR_CAMERA")) && !strcmp(e, "0")) return false;  // cinema mode only
-    if (title_id == PLA_TITLE) {
-        vr_api->register_fnhook(PLA_RENDER_CAM, pla_render_cam);
-        return true;
-    }
+    for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
+        if (k_games[i].title == title_id) {
+            g_game = &k_games[i];
+            vr_api->register_fnhook(g_game->update, render_cam);
+            VLOG("%s: the render camera update at %llx\n", g_game->name, (unsigned long long)g_game->update);
+            return true;
+        }
     return false;
 }
 
@@ -185,19 +226,28 @@ void vr_camera_set_views(const VrViews *v) {
 // Each constant buffer a draw reads: Legends: Arceus' per-view constants (vertex stage, 0x100 bytes: view-projection,
 // view at +0x40, projection, inverse view-projection) hold the view one of the setups wrote - the frame draws with it
 void vr_camera_cbuf(int stage, uint64_t addr, uint32_t size) {
-    if (stage != 0 || size < 0x80) return;
+    if (stage != 0 || size != 0x100) return;
     const float *v = (const float *)(uintptr_t)(addr + 0x40);
-    if (v[15] != 1.0f || v[3] != 0.0f) return;  // (a view matrix' last row: 0 0 0 1)
-    for (int i = 0; i < RING; i++) {
-        for (int k = 0; k < g_ring[i].nsig && k < 2; k++) {
-            const float *g = g_ring[i].sig[k];
-            if (fabsf(v[0] - g[0]) < 1e-3f && fabsf(v[1] - g[1]) < 1e-3f && fabsf(v[2] - g[2]) < 1e-3f &&
-                fabsf(v[12] - g[3]) < 0.01f && fabsf(v[13] - g[4]) < 0.01f && fabsf(v[14] - g[5]) < 0.01f) {
-                g_drawn = g_ring[i].present;
-                return;
-            }
+    if (v[15] != 1.0f || v[3] != 0.0f || v[7] != 0.0f) return;  // (a view matrix' last row: 0 0 0 1)
+    // per frame: how many draws read the mod's views, and each untouched camera's (the most read is the scene's)
+    static uint64_t frame;
+    static unsigned n_mod, n_cam[NCAM];
+    if (frame != vr_present_count) {
+        int best = -1;
+        for (int i = 0; i < NCAM; i++) if (n_cam[i] && (best < 0 || n_cam[i] > n_cam[best])) best = i;
+        if (best >= 0 && n_cam[best] > n_mod && n_cam[best] >= 20 && g_main != g_cams[best].obj) {
+            g_main = g_cams[best].obj;  // (first found, or the game switched cameras)
+            VLOG("the scene camera: %llx (%u draws)\n", (unsigned long long)g_main, n_cam[best]);
         }
+        frame = vr_present_count;
+        n_mod = 0;
+        memset(n_cam, 0, sizeof n_cam);
     }
+    for (int i = 0; i < RING; i++)
+        for (int k = 0; k < g_ring[i].nsig && k < NSIG; k++)
+            if (sig_match(v, g_ring[i].sig[k])) { g_drawn = g_ring[i].present; n_mod++; return; }
+    for (int i = 0; i < NCAM; i++)
+        if (g_cams[i].obj && sig_match(v, g_cams[i].sig)) { n_cam[i]++; return; }
 }
 
 uint64_t vr_camera_drawn(void) { return g_drawn; }
