@@ -1,0 +1,396 @@
+// LegendsVR: OpenXR for the Legends recomps, as a runtime plugin (runtime/plugin.h in the recomp).
+//
+// The OpenXR session shares the game's Vulkan device: the plugin hooks give OpenXR its instance / device extensions and
+// GPU, and each presented frame is copied into a swapchain image. A thread of its own runs the OpenXR frame loop at the
+// headset's rate and keeps submitting the latest images, so head motion stays smooth at the game's 30 fps.
+//
+// Head-tracked mode (a game whose camera camera.c drives - Legends: Arceus): the game draws from the headset's view
+// (one eye per frame, alternating), and each image goes to its eye's swapchain and into a projection layer with the
+// pose and field of view it was drawn with: the compositor keeps it fixed in the world while the head moves on.
+// A camera update reaches the screen LEGENDSVR_LATENCY presents later (3 in Legends: Arceus, measured with
+// LEGENDSVR_TEST_STEP); the views are located that far ahead (LEGENDSVR_PREDICT_MS, default 33 ms per present).
+//
+// Cinema mode (other games, and while no frame was drawn head-tracked - loading): the game's finished frame on a large
+// virtual screen in front of you, a quad layer.
+//
+// Environment: LEGENDSVR=0 keeps the mod out; LEGENDSVR_CAMERA=0 cinema mode only; LEGENDSVR_STEREO=0 mono;
+// LEGENDSVR_SCREEN_M=<width in meters> (default 3.2), LEGENDSVR_DISTANCE_M=<meters> (default 2.2) for the screen.
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <vulkan/vulkan.h>
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+
+#include "vrmod.h"
+
+const LarecompPluginApi *vr_api;
+volatile uint64_t vr_present_count;
+
+static XrInstance g_inst = XR_NULL_HANDLE;
+static XrSystemId g_system = XR_NULL_SYSTEM_ID;
+static XrSession g_session = XR_NULL_HANDLE;
+static XrSpace g_local = XR_NULL_HANDLE, g_view_space = XR_NULL_HANDLE;
+static XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
+static bool g_running;  // between xrBeginSession and xrEndSession
+
+static VkInstance g_vkinst;
+static VkPhysicalDevice g_pd;
+static VkDevice g_dev;
+static uint32_t g_qfam;
+static VkQueue g_queue;
+
+static PFN_xrGetVulkanInstanceExtensionsKHR pGetInstExt;
+static PFN_xrGetVulkanDeviceExtensionsKHR pGetDevExt;
+static PFN_xrGetVulkanGraphicsDeviceKHR pGetDevice;
+static PFN_xrGetVulkanGraphicsRequirementsKHR pGetReq;
+
+// A swapchain per eye, made on first use at the game image's size and format (cinema mode and mono use eye 0's)
+typedef struct {
+    XrSwapchain sc;
+    uint32_t w, h, n;
+    VkFormat src_fmt;
+    XrSwapchainImageVulkanKHR img[8];
+    bool ready;    // an image released: something to show
+    VrShot shown;  // what that image was drawn with (not valid: a cinema-mode image)
+} Eye;
+static Eye g_eye[2];
+static int g_acq = -1;  // the eye whose image is acquired: copied this frame, released after the frame's submit
+static VrShot g_acq_shot;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;  // swapchains + session use across the two threads
+
+static bool g_camera;            // camera.c drives this game's camera
+static unsigned g_latency = 3;   // presents from a camera update to its image (LEGENDSVR_LATENCY: assumed, not matched)
+static bool g_fixed_latency;
+static uint64_t g_log_from;
+static float g_predict_ms = -1;  // how far ahead the views are located (default: the latency)
+
+static pthread_t g_thread;
+static volatile bool g_quit;
+static float g_screen_w = 3.2f, g_distance = 2.2f;
+static uint64_t g_n_copied, g_n_proj, g_n_quad, g_n_xr;  // stats: game frames copied, headset frames per layer kind
+
+#define XR_OK(x) xr_ok((x), #x)
+static bool xr_ok(XrResult r, const char *what) {
+    if (XR_SUCCEEDED(r)) return true;
+    char s[XR_MAX_RESULT_STRING_SIZE] = "?";
+    if (g_inst) xrResultToString(g_inst, r, s);
+    VLOG("%s: %s (%d)\n", what, s, r);
+    return false;
+}
+
+// "a b c" -> the strings, kept for the runtime to read until the device exists
+static uint32_t split_list(char *buf, const char **out, uint32_t max) {
+    uint32_t n = 0;
+    for (char *p = strtok(buf, " "); p && n < max; p = strtok(NULL, " ")) out[n++] = p;
+    return n;
+}
+
+static uint32_t hook_instance_ext(const char **out, uint32_t max) {
+    static char buf[4096];
+    uint32_t len = 0;
+    if (!pGetInstExt || !XR_OK(pGetInstExt(g_inst, g_system, 0, &len, NULL)) || len > sizeof buf) return 0;
+    if (!XR_OK(pGetInstExt(g_inst, g_system, len, &len, buf))) return 0;
+    VLOG("instance extensions for OpenXR: %s\n", buf);
+    return split_list(buf, out, max);
+}
+
+static VkPhysicalDevice hook_physical_device(VkInstance instance) {
+    g_vkinst = instance;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    if (pGetDevice && XR_OK(pGetDevice(g_inst, g_system, instance, &pd))) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(pd, &p);
+        VLOG("OpenXR's GPU: %s\n", p.deviceName);
+    }
+    return pd;
+}
+
+static uint32_t hook_device_ext(VkPhysicalDevice pd, const char **out, uint32_t max) {
+    (void)pd;
+    static char buf[4096];
+    uint32_t len = 0;
+    if (!pGetDevExt || !XR_OK(pGetDevExt(g_inst, g_system, 0, &len, NULL)) || len > sizeof buf) return 0;
+    if (!XR_OK(pGetDevExt(g_inst, g_system, len, &len, buf))) return 0;
+    VLOG("device extensions for OpenXR: %s\n", buf);
+    return split_list(buf, out, max);
+}
+
+static void *xr_thread(void *arg);
+
+static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev, uint32_t qfam, VkQueue queue) {
+    g_vkinst = instance, g_pd = pd, g_dev = dev, g_qfam = qfam, g_queue = queue;
+    XrGraphicsRequirementsVulkanKHR req = {XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};
+    if (pGetReq) XR_OK(pGetReq(g_inst, g_system, &req));  // (required before xrCreateSession)
+    XrGraphicsBindingVulkanKHR gb = {XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR, NULL, instance, pd, dev, qfam, 0};
+    XrSessionCreateInfo si = {XR_TYPE_SESSION_CREATE_INFO, &gb, 0, g_system};
+    if (!XR_OK(xrCreateSession(g_inst, &si, &g_session))) { g_session = XR_NULL_HANDLE; return; }
+    XrReferenceSpaceCreateInfo rs = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO, NULL, XR_REFERENCE_SPACE_TYPE_LOCAL,
+                                     {{0, 0, 0, 1}, {0, 0, 0}}};
+    XR_OK(xrCreateReferenceSpace(g_session, &rs, &g_local));
+    rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    XR_OK(xrCreateReferenceSpace(g_session, &rs, &g_view_space));
+    XrViewConfigurationView vc[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+    uint32_t nv = 0;
+    if (XR_OK(xrEnumerateViewConfigurationViews(g_inst, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &nv, vc)) && nv)
+        VLOG("headset eyes: %ux%u recommended (game image: the window's size, or Video > Internal resolution)\n",
+             vc[0].recommendedImageRectWidth, vc[0].recommendedImageRectHeight);
+    VLOG("session created\n");
+    pthread_create(&g_thread, NULL, xr_thread, NULL);
+}
+
+// The swapchain format: the game image's own bytes, as sRGB (the game's final image holds display values)
+static VkFormat srgb_of(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_SRGB;
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_SRGB;
+    default: return f;
+    }
+}
+
+static bool make_swapchain(Eye *e, VkFormat src_fmt, uint32_t w, uint32_t h) {
+    if (e->sc) { xrDestroySwapchain(e->sc); e->sc = XR_NULL_HANDLE; e->ready = false; }
+    uint32_t nf = 0;
+    int64_t fmts[64];
+    if (!XR_OK(xrEnumerateSwapchainFormats(g_session, 64, &nf, fmts))) return false;
+    int64_t want = srgb_of(src_fmt), pick = 0;
+    for (uint32_t i = 0; i < nf; i++) if (fmts[i] == want) pick = want;
+    if (!pick) { VLOG("swapchain format %lld not offered\n", (long long)want); return false; }
+    XrSwapchainCreateInfo ci = {XR_TYPE_SWAPCHAIN_CREATE_INFO, NULL, 0,
+                                XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
+                                pick, 1, w, h, 1, 1, 1};
+    if (!XR_OK(xrCreateSwapchain(g_session, &ci, &e->sc))) { e->sc = XR_NULL_HANDLE; return false; }
+    for (int i = 0; i < 8; i++) e->img[i] = (XrSwapchainImageVulkanKHR){XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR};
+    XR_OK(xrEnumerateSwapchainImages(e->sc, 8, &e->n, (XrSwapchainImageBaseHeader *)e->img));
+    e->w = w, e->h = h, e->src_fmt = src_fmt;
+    VLOG("swapchain %d: %ux%u format %lld, %u images\n", (int)(e - g_eye), w, h, (long long)pick, e->n);
+    return true;
+}
+
+static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkAccessFlags sa, VkAccessFlags da) {
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, sa, da, from, to, VK_QUEUE_FAMILY_IGNORED,
+                              VK_QUEUE_FAMILY_IGNORED, img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+// Each presented frame (render thread): the game image into its eye's next swapchain image. A plain copy keeps the
+// bytes (a blit would convert them for the sRGB format); an image stored bottom row first is copied row by row, flipped.
+static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h) {
+    uint64_t present = ++vr_present_count;
+    pthread_mutex_lock(&g_lock);
+    if (!g_running || g_acq >= 0) goto out;
+    VrShot shot = {0};
+    if (g_camera) {  // the setup this frame drew with, as its constants showed (or, without a match, by the latency)
+        uint64_t drawn = vr_camera_drawn();
+        if (drawn && drawn + 8 > present && drawn < present) vr_camera_shot(drawn, &shot);
+        else if (g_fixed_latency && present > g_latency) vr_camera_shot(present - g_latency, &shot);
+    }
+    int eye = shot.valid && shot.eye == 1 ? 1 : 0;
+    if (g_log_from && present >= g_log_from && present <= g_log_from + 16)  // LEGENDSVR_LOG_EYES=<present>
+        VLOG("present %llu: drew the setup of %llu (eye %d)\n", (unsigned long long)present, (unsigned long long)vr_camera_drawn(),
+             shot.valid ? shot.eye : -2);
+    Eye *e = &g_eye[eye];
+    if ((!e->sc || w != e->w || h != e->h || fmt != e->src_fmt) && !make_swapchain(e, fmt, w, h)) goto out;
+    uint32_t idx;
+    if (!XR_OK(xrAcquireSwapchainImage(e->sc, NULL, &idx))) goto out;
+    XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, 100000000};  // 100 ms
+    if (!XR_OK(xrWaitSwapchainImage(e->sc, &wi))) { xrReleaseSwapchainImage(e->sc, NULL); goto out; }
+    VkImage dst = e->img[idx].image;
+    barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier(cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    static VkImageCopy rows[8192];
+    if (vr_api->image_origin_lower_left && vr_api->image_origin_lower_left() && h <= 8192) {
+        for (uint32_t y = 0; y < h; y++)
+            rows[y] = (VkImageCopy){{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)y, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    {0, (int32_t)(h - 1 - y), 0}, {w, 1, 1}};
+        vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, h, rows);
+    } else {
+        rows[0] = (VkImageCopy){{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+        vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, rows);
+    }
+    barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+    barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT);
+    g_acq = eye;
+    g_acq_shot = shot;
+    g_n_copied++;
+out:
+    pthread_mutex_unlock(&g_lock);
+}
+
+// The frame's commands are on the queue: the image can go to the compositor
+static void hook_frame_submitted(void) {
+    pthread_mutex_lock(&g_lock);
+    if (g_acq >= 0) {
+        Eye *e = &g_eye[g_acq];
+        XR_OK(xrReleaseSwapchainImage(e->sc, NULL));
+        e->ready = true;
+        e->shown = g_acq_shot;
+        g_acq = -1;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void handle_events(void) {
+    XrEventDataBuffer ev = {XR_TYPE_EVENT_DATA_BUFFER};
+    while (xrPollEvent(g_inst, &ev) == XR_SUCCESS) {
+        if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+            XrEventDataSessionStateChanged *e = (XrEventDataSessionStateChanged *)&ev;
+            g_state = e->state;
+            VLOG("session state %d\n", g_state);
+            if (g_state == XR_SESSION_STATE_READY) {
+                XrSessionBeginInfo bi = {XR_TYPE_SESSION_BEGIN_INFO, NULL, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
+                pthread_mutex_lock(&g_lock);
+                if (XR_OK(xrBeginSession(g_session, &bi))) g_running = true;
+                pthread_mutex_unlock(&g_lock);
+            } else if (g_state == XR_SESSION_STATE_STOPPING) {
+                pthread_mutex_lock(&g_lock);
+                g_running = false;
+                XR_OK(xrEndSession(g_session));
+                pthread_mutex_unlock(&g_lock);
+            } else if (g_state == XR_SESSION_STATE_EXITING || g_state == XR_SESSION_STATE_LOSS_PENDING) {
+                g_quit = true;
+            }
+        }
+        ev = (XrEventDataBuffer){XR_TYPE_EVENT_DATA_BUFFER};
+    }
+}
+
+static VrPose pose_of(XrPosef p) {
+    return (VrPose){{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w}, {p.position.x, p.position.y, p.position.z}};
+}
+static XrPosef xr_pose(const VrPose *p) {
+    return (XrPosef){{p->q[0], p->q[1], p->q[2], p->q[3]}, {p->p[0], p->p[1], p->p[2]}};
+}
+static XrFovf xr_fov(const VrFov *f) { return (XrFovf){atanf(f->l), atanf(f->r), atanf(f->u), atanf(f->d)}; }
+
+// The headset's views at time t, for the camera hooks
+static void locate_views(XrTime t) {
+    XrViewLocateInfo li = {XR_TYPE_VIEW_LOCATE_INFO, NULL, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, t, g_local};
+    XrViewState vs = {XR_TYPE_VIEW_STATE};
+    XrView xv[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    XrSpaceLocation head = {XR_TYPE_SPACE_LOCATION};
+    if (!XR_SUCCEEDED(xrLocateViews(g_session, &li, &vs, 2, &n, xv)) || n != 2 ||
+        !(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) ||
+        !XR_SUCCEEDED(xrLocateSpace(g_view_space, g_local, t, &head)))
+        return;
+    VrViews v = {.valid = true, .head = pose_of(head.pose)};
+    for (int i = 0; i < 2; i++) {
+        v.eye[i] = pose_of(xv[i].pose);
+        v.fov[i] = (VrFov){tanf(xv[i].fov.angleLeft), tanf(xv[i].fov.angleRight), tanf(xv[i].fov.angleUp), tanf(xv[i].fov.angleDown)};
+    }
+    vr_camera_set_views(&v);
+}
+
+static void *xr_thread(void *arg) {
+    (void)arg;
+    while (!g_quit) {
+        handle_events();
+        if (!g_running) { struct timespec ts = {0, 20000000}; nanosleep(&ts, NULL); continue; }
+        XrFrameState fs = {XR_TYPE_FRAME_STATE};
+        XrFrameWaitInfo fw = {XR_TYPE_FRAME_WAIT_INFO};
+        if (!XR_OK(xrWaitFrame(g_session, &fw, &fs))) { struct timespec ts = {0, 10000000}; nanosleep(&ts, NULL); continue; }
+        if (g_camera) locate_views(fs.predictedDisplayTime + (XrTime)(g_predict_ms * 1e6));
+        XrFrameBeginInfo fb = {XR_TYPE_FRAME_BEGIN_INFO};
+        vr_api->queue_lock();
+        pthread_mutex_lock(&g_lock);
+        XrResult br = xrBeginFrame(g_session, &fb);
+        XrCompositionLayerProjection proj = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+        XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+        const XrCompositionLayerBaseHeader *layers[1];
+        uint32_t nl = 0;
+        Eye *e0 = &g_eye[0], *e1 = &g_eye[1];
+        if (XR_SUCCEEDED(br) && fs.shouldRender && e0->ready && e0->sc) {
+            if (e0->shown.valid) {  // head-tracked: each eye its latest image (the other eye's while it has none)
+                for (int i = 0; i < 2; i++) {
+                    Eye *e = (i == 1 && e1->ready && e1->shown.valid && e0->shown.eye >= 0) ? e1 : e0;
+                    pv[i].pose = xr_pose(&e->shown.pose);
+                    pv[i].fov = xr_fov(&e->shown.fov);
+                    pv[i].subImage.swapchain = e->sc;
+                    pv[i].subImage.imageRect = (XrRect2Di){{0, 0}, {(int32_t)e->w, (int32_t)e->h}};
+                }
+                proj.space = g_local;
+                proj.viewCount = 2;
+                proj.views = pv;
+                layers[nl++] = (const XrCompositionLayerBaseHeader *)&proj;
+                g_n_proj++;
+            } else {  // cinema mode
+                quad.layerFlags = 0;
+                quad.space = g_local;
+                quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                quad.subImage.swapchain = e0->sc;
+                quad.subImage.imageRect = (XrRect2Di){{0, 0}, {(int32_t)e0->w, (int32_t)e0->h}};
+                quad.pose = (XrPosef){{0, 0, 0, 1}, {0, 0, -g_distance}};
+                quad.size = (XrExtent2Df){g_screen_w, g_screen_w * (float)e0->h / (float)e0->w};
+                layers[nl++] = (const XrCompositionLayerBaseHeader *)&quad;
+                g_n_quad++;
+            }
+        }
+        if (++g_n_xr % 600 == 0)
+            VLOG("%llu headset frames (%llu head-tracked, %llu screen), %llu game frames copied\n", (unsigned long long)g_n_xr,
+                 (unsigned long long)g_n_proj, (unsigned long long)g_n_quad, (unsigned long long)g_n_copied);
+        XrFrameEndInfo fe = {XR_TYPE_FRAME_END_INFO, NULL, fs.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE, nl, layers};
+        if (XR_SUCCEEDED(br)) XR_OK(xrEndFrame(g_session, &fe));
+        pthread_mutex_unlock(&g_lock);
+        vr_api->queue_unlock();
+    }
+    return NULL;
+}
+
+static void hook_shutdown(void) {
+    g_quit = true;
+    if (g_thread) pthread_join(g_thread, NULL);
+    if (g_session) xrDestroySession(g_session);
+    if (g_inst) xrDestroyInstance(g_inst);
+}
+
+int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hooks) {
+    vr_api = api;
+    if (api->abi != LARECOMP_PLUGIN_ABI) return 1;
+    const char *e = getenv("LEGENDSVR");
+    if (e && !strcmp(e, "0")) return 1;
+    if ((e = getenv("LEGENDSVR_SCREEN_M"))) g_screen_w = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_DISTANCE_M"))) g_distance = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_LATENCY"))) g_latency = (unsigned)atoi(e), g_fixed_latency = true;
+    if ((e = getenv("LEGENDSVR_PREDICT_MS"))) g_predict_ms = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_LOG_EYES"))) g_log_from = strtoull(e, NULL, 10);
+    if (g_predict_ms < 0) g_predict_ms = 33.3f * (float)g_latency;
+    const char *ext[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    XrInstanceCreateInfo ci = {XR_TYPE_INSTANCE_CREATE_INFO};
+    snprintf(ci.applicationInfo.applicationName, sizeof ci.applicationInfo.applicationName, "LegendsVR");
+    snprintf(ci.applicationInfo.engineName, sizeof ci.applicationInfo.engineName, "LegendsRecomp");
+    ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+    ci.enabledExtensionCount = 1;
+    ci.enabledExtensionNames = ext;
+    if (!XR_OK(xrCreateInstance(&ci, &g_inst))) { VLOG("no OpenXR runtime: VR off\n"); g_inst = XR_NULL_HANDLE; return 2; }
+    XrSystemGetInfo sg = {XR_TYPE_SYSTEM_GET_INFO, NULL, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
+    if (!XR_OK(xrGetSystem(g_inst, &sg, &g_system))) {
+        VLOG("no headset: VR off\n");
+        xrDestroyInstance(g_inst);
+        g_inst = XR_NULL_HANDLE;
+        return 3;
+    }
+    XrSystemProperties sp = {XR_TYPE_SYSTEM_PROPERTIES};
+    if (XR_OK(xrGetSystemProperties(g_inst, g_system, &sp))) VLOG("headset: %s\n", sp.systemName);
+    xrGetInstanceProcAddr(g_inst, "xrGetVulkanInstanceExtensionsKHR", (PFN_xrVoidFunction *)&pGetInstExt);
+    xrGetInstanceProcAddr(g_inst, "xrGetVulkanDeviceExtensionsKHR", (PFN_xrVoidFunction *)&pGetDevExt);
+    xrGetInstanceProcAddr(g_inst, "xrGetVulkanGraphicsDeviceKHR", (PFN_xrVoidFunction *)&pGetDevice);
+    xrGetInstanceProcAddr(g_inst, "xrGetVulkanGraphicsRequirementsKHR", (PFN_xrVoidFunction *)&pGetReq);
+    uint64_t title = api->title_id();
+    g_camera = vr_camera_install(title);
+    VLOG("title %016llx: %s\n", (unsigned long long)title, g_camera ? "head-tracked camera" : "cinema mode (virtual screen)");
+    hooks->vk_instance_extensions = hook_instance_ext;
+    hooks->vk_physical_device = hook_physical_device;
+    hooks->vk_device_extensions = hook_device_ext;
+    hooks->vk_ready = hook_vk_ready;
+    hooks->frame = hook_frame;
+    hooks->frame_submitted = hook_frame_submitted;
+    hooks->shutdown = hook_shutdown;
+    if (g_camera) hooks->cbuf_bound = vr_camera_cbuf;
+    return 0;
+}
