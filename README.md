@@ -1,14 +1,19 @@
 # LegendsVR
 
-A VR mod for the Legends recomps (Legends: Arceus first, Legends Z-A next), built as a runtime plugin: a shared
-library the recomp loads at startup (`runtime/plugin.h` in the recomp's source, LegendsA branch). It uses OpenXR,
-so any OpenXR runtime works (SteamVR, Monado, WiVRn...). Nothing in the game files changes.
+A VR mod for the Pokémon Legends recomps (Legends: Arceus and Legends: Z-A), built as a runtime plugin: a shared
+library the recomp loads at startup through a small interface (`include/plugin.h`). It uses OpenXR, so any OpenXR
+runtime works (SteamVR, Monado, WiVRn...). Nothing in the game files changes, and no game files or game code are in
+this repository.
+
+Written for LZ&A Recomp (the static recompilations of both games, built on
+[Let's Go Recomp](https://github.com/raulzrrs/letsgo-recomp) and [LAS Recomp](https://github.com/peiikai/LASRecomp)),
+whose runtime implements the interface; another recomp can implement it too - see *Using it with another recomp*.
 
 ## Build and run
 
 ```sh
-make                      # build/libvrmod.so (RECOMP=../PLARecomp: the recomp's source, for plugin.h)
-cd ../PLARecomp && LARECOMP_PLUGINS=/mnt/ssd/PLA/LegendsVR/build/libvrmod.so ./play.sh   # (or ../ZARecomp)
+make                      # build/libvrmod.so (needs the OpenXR loader and Vulkan headers)
+cd <the recomp> && LARECOMP_PLUGINS=<this folder>/build/libvrmod.so ./play.sh
 ```
 
 Or copy `build/libvrmod.so` into the game folder's `plugins/`. Without an OpenXR runtime or headset the mod stays out
@@ -53,6 +58,24 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
 - **Which image is which eye.** The time from a camera update to its image varies (2 to 3 presents). So the mod
   matches the view matrix each frame's draws read (the runtime's `cbuf_bound` hook, the per-view constants) to the
   setups it wrote. Every image goes to the eye, pose and field of view it was really drawn with.
+
+## Using it with another recomp
+
+The mod needs from the recomp what `include/plugin.h` describes (ABI 1):
+
+- **Loading:** `dlopen` the plugin and call its `larecomp_plugin_init(api, hooks)`; it fills in the hooks it wants.
+- **Guest function hooks:** `register_fnhook(addr, fn)` runs `fn` when the game calls `addr` (addresses as the
+  game has them, main at `0x7000000000`), and `call_original` runs the game's function from inside a hook. The hooks
+  read the guest's registers as the first 31 64-bit words of the recomp's CPU struct (`x0`..`x30`).
+- **Vulkan:** the extra instance / device extensions OpenXR asks for, the physical device it picks, and the created
+  instance, device and queue (`vk_ready`); a lock around queue use from the plugin's thread.
+- **Frames:** each presented frame's final image with a command buffer of that frame's submission (`frame`), then
+  `frame_submitted`; whether that image is stored bottom row first.
+- **Constant buffers:** `cbuf_bound(stage, addr, size)` for every vertex / fragment constant buffer a draw reads
+  (the mod matches each image to the camera it was drawn with by its view constants).
+
+The camera hooks are per game build (`src/camera.c`): Legends: Arceus 1.1.1 (main build id `AEE8F150DDA1B5A8`) and
+Legends: Z-A with main build id `B1F12FD919EAE86A`. Another build of a game needs its own addresses.
 
 ## Testing without a headset
 
