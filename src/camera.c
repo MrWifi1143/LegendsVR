@@ -37,6 +37,19 @@ static bool g_no_head;             // LEGENDSVR_TEST_NOHEAD=1: the head pose is 
 static float g_test_yaw;           // LEGENDSVR_TEST_YAW=<degrees>: a fixed extra yaw (testing without a headset)
 static uint64_t g_test_step;       // LEGENDSVR_TEST_STEP=<present>: 45 degrees more from that present on (latency)
 static float g_test_fov;           // LEGENDSVR_TEST_FOV=<degrees>: a vertical field of view instead of the headset's
+// First person (LEGENDSVR_FIRST_PERSON, on by default): both eyes at the player character's head - the character's
+// feet (where its body stands) + the eye height, a little in front of the face (so the head's own model isn't in the
+// way), and your head's movement on top; the game camera only gives the direction (the right stick still turns it)
+static bool g_first = true;
+static float g_eye_height = 1.45f;  // LEGENDSVR_EYE_HEIGHT: meters above the character's feet
+static float g_face = 0.12f;        // LEGENDSVR_FACE_OFFSET: meters in front of the head
+static float g_near = 0.03f;        // LEGENDSVR_NEAR: the near plane in first person (the game's is far for a body this close)
+// ... where the character's head is known (body.c: the head joint as drawn - crouching, riding, swimming move it), the
+// eyes are that far above and in front of it instead, the head's animated bobbing smoothed away
+static float g_eye_up = 0.08f;      // LEGENDSVR_EYE_UP: meters above the head joint (it's at the top of the neck)
+static float g_eye_fwd = 0.06f;     // LEGENDSVR_EYE_FORWARD: meters in front of it
+static float g_head_smooth = 0.12f; // LEGENDSVR_HEAD_SMOOTH: how much of the head's move from the feet is followed a frame
+static bool g_test_hands;           // LEGENDSVR_TEST_HANDS=1: made-up controllers in front of you (tests without them)
 
 // The setups by present count, with the view each camera update of that frame wrote (its first column and
 // translation: what cbuf_bound finds again in the per-view constants the frame draws with)
@@ -50,6 +63,7 @@ static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
 static V3 add(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
 static V3 mul(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
 static float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 sub(V3 a, V3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
 static V3 cross(V3 a, V3 b) { return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
 static V3 norm(V3 a) {
     float l = sqrtf(dot(a, a));
@@ -80,7 +94,10 @@ static VrShot shot_for(uint64_t present) {
     VrShot s = {.valid = true, .eye = -1, .pose = {{0, 0, 0, 1}, {0, 0, 0}}, .fov = {-0.83f, 0.83f, 0.4663f, -0.4663f}};
     if (v.valid && !g_no_head) {
         if (g_stereo) {
-            s.eye = (int)(present & 1);
+            // (eyes taken in turn by the setups the game asks for - not by present number: a frame the game doesn't
+            // draw again would show one eye twice)
+            static int next_eye;
+            s.eye = next_eye, next_eye ^= 1;
             s.pose = v.eye[s.eye];
             s.fov = v.fov[s.eye];
         } else {  // the head, seeing what both eyes see
@@ -107,6 +124,11 @@ static VrShot shot_for(uint64_t present) {
         float qy[4] = {0, sinf(yaw / 2), 0, cosf(yaw / 2)};
         qmul(qy, s.pose.q, s.pose.q);
     }
+    if (getenv("LEGENDSVR_TEST_PITCH")) {  // (tests: looking up / down by that many degrees)
+        float p = (float)atof(getenv("LEGENDSVR_TEST_PITCH")) * 3.14159265f / 180.0f;
+        float qp[4] = {sinf(p / 2), 0, 0, cosf(p / 2)};
+        qmul(s.pose.q, qp, s.pose.q);
+    }
     g_ring[slot].present = present;
     g_ring[slot].shot = s;
     g_ring[slot].nsig = 0;
@@ -114,17 +136,39 @@ static VrShot shot_for(uint64_t present) {
     return s;
 }
 
+// Where your head was at the start (the first valid views): first person puts that at the character's head, so only
+// your head's movement from there moves the eyes
+static V3 head_origin(void) {
+    static bool have;
+    static V3 o;
+    pthread_mutex_lock(&g_lock);
+    if (!have && g_views.valid && !g_no_head) have = true, o = v3(g_views.head.p[0], g_views.head.p[1], g_views.head.p[2]);
+    pthread_mutex_unlock(&g_lock);
+    return o;
+}
+
 // The guest's registers: x0..x30 are the first 31 64-bit words of struct Cpu (runtime/cpu.h)
 #define XREG(c, i) (((uint64_t *)(c))[i])
 
 // The games: the render camera update, and where the eye is in a camera (the field of view and aspect are 0x24 and
 // 0x20 bytes before it, the view's columns right after it, in both)
-typedef struct { uint64_t title, update, eye_off; const char *name; } Game;
+// Where the player stands: Legends: Arceus' render camera follows it - its target at +0x320 is the player body's
+// position; the bodies (vtable 0x7004187048: the player's, the NPCs', their parts; position +0x90, rotation matrix
+// +0x60) are x0 of the physics step 0x7002fee4e0, the player's the one standing at the target (the recomp's warp
+// finds it so too). Legends Z-A's player body (the one object of vtable 0x7003be6218, laid out the same) is x0 of
+// 0x7000081ce0, called for it every frame.
+typedef struct {
+    uint64_t title, update, eye_off;
+    uint64_t target_off;              // (in the camera: the player's position; 0 none)
+    uint64_t near_off;                // (in the camera: the near plane; 0 not known)
+    uint64_t body_fn, body_vtable;    // (a function given the player's body as x0, and its class; 0 none)
+    const char *name;
+} Game;
 static const Game k_games[] = {
-    {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, "Legends: Arceus 1.1.1"},
+    {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, 0x320, 0x234, 0x7002fee4e0ull, 0x7004187048ull, "Legends: Arceus 1.1.1"},
     // Legends Z-A (main build id B1F12FD919EAE86A): 0x70018cff60 also computes the projection from the field of
     // view, and serves several cameras a frame (shadows, reflections...) - the scene's is found by its view (below)
-    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, "Legends Z-A"},
+    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0, 0, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A"},
 };
 static const Game *g_game;
 
@@ -140,6 +184,40 @@ static void sig_of(const float *cam, float sig[6]) {
 static bool sig_match(const float *v, const float *g) {  // v: a view matrix (column-major), g: a signature
     return fabsf(v[0] - g[0]) < 1e-3f && fabsf(v[1] - g[1]) < 1e-3f && fabsf(v[2] - g[2]) < 1e-3f &&
            fabsf(v[12] - g[3]) < 0.01f && fabsf(v[13] - g[4]) < 0.01f && fabsf(v[14] - g[5]) < 0.01f;
+}
+
+static volatile uint64_t g_body;  // (Z-A: the player's body, as last seen)
+static int body_seen(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    uint64_t o = XREG(c, 0);
+    if (o <= 0x10000 || *(const uint64_t *)(uintptr_t)o != g_game->body_vtable) return 0;
+    if (g_game->target_off) {  // (one of many: the player's stands where the camera looks)
+        uint64_t cam = g_main;
+        if (!cam) return 0;
+        const float *p = (const float *)(uintptr_t)(o + 0x90), *t = (const float *)(uintptr_t)(cam + g_game->target_off);
+        if (fabsf(p[0] - t[0]) + fabsf(p[1] - t[1]) + fabsf(p[2] - t[2]) > 1e-3f) return 0;
+    }
+    g_body = o;
+    return 0;  // (the game's function runs as usual)
+}
+
+uint64_t vr_player_body(void) {
+    uint64_t b = g_body;
+    return b && g_game && *(const uint64_t *)(uintptr_t)b == g_game->body_vtable ? b : 0;
+}
+
+// where the player character stands now (false: not known)
+static bool player_at(uint64_t cam_obj, V3 *out) {
+    if (g_game->target_off) {
+        const float *t = (const float *)(uintptr_t)(cam_obj + g_game->target_off);
+        *out = v3(t[0], t[1], t[2]);
+        return isfinite(t[0]) && (t[0] != 0 || t[1] != 0 || t[2] != 0);
+    }
+    uint64_t b = g_body;
+    if (!b || *(const uint64_t *)(uintptr_t)b != g_game->body_vtable) return false;
+    const float *p = (const float *)(uintptr_t)(b + 0x90);
+    *out = v3(p[0], p[1], p[2]);
+    return true;
 }
 
 static int render_cam(struct Cpu *c, uint64_t addr) {
@@ -179,7 +257,57 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     V3 X = TO_WORLD(qrot(s.pose.q, v3(1, 0, 0)));
     Y = TO_WORLD(qrot(s.pose.q, v3(0, 1, 0)));
     Z = TO_WORLD(qrot(s.pose.q, v3(0, 0, 1)));
-    eye = add(eye, mul(TO_WORLD(v3(s.pose.p[0], s.pose.p[1], s.pose.p[2])), g_scale));
+    V3 feet = v3(0, 0, 0);
+    bool first = g_first && player_at(self, &feet);
+    V3 origin = v3(0, 0, 0);  // (first person: your head where you stood at the start is the character's head)
+    if (first) {  // (the head: above the feet, in front of the face along the levelled view)
+        V3 fwd = norm(v3(-Zb.x, 0, -Zb.z));
+        float hp[3], hf[3], hu[3];
+        static V3 rel;  // (the head from the feet, smoothed)
+        static bool have_rel;
+        if (vr_body_head(hp, hf, hu)) {
+            V3 r = sub(v3(hp[0], hp[1], hp[2]), feet);
+            if (!have_rel || dot(sub(r, rel), sub(r, rel)) > 1.0f * g_scale * g_scale) rel = r, have_rel = true;  // (a jump: taken at once)
+            else rel = add(rel, mul(sub(r, rel), g_head_smooth));
+            eye = add(add(add(feet, rel), v3(0, g_eye_up * g_scale, 0)), mul(fwd, g_eye_fwd * g_scale));
+        } else {
+            have_rel = false;
+            eye = add(add(feet, v3(0, g_eye_height * g_scale, 0)), mul(fwd, g_face * g_scale));
+        }
+        if (g_game->near_off) *(float *)(uintptr_t)(self + g_game->near_off) = g_near * g_scale;
+        origin = head_origin();
+    }
+    V3 head_world = eye;  // (where your starting head is in the world: the hands are placed from it)
+    eye = add(eye, mul(TO_WORLD(sub(v3(s.pose.p[0], s.pose.p[1], s.pose.p[2]), origin)), g_scale));
+    {   // the controllers in the world (the upper body's IK reaches for them: body.c)
+        VrViews hv;
+        pthread_mutex_lock(&g_lock);
+        hv = g_views;
+        pthread_mutex_unlock(&g_lock);
+        if (g_test_hands && hv.valid) {  // (made up: in front of the head, the left lower, both waving slowly)
+            float t = (float)present * 0.01f;
+            for (int h = 0; h < 2; h++) {
+                const float *hp = hv.head.p;
+                hv.hand_valid[h] = true;
+                hv.hand[h] = (VrPose){{0, 0, 0, 1}, {hp[0] + (h ? 0.22f : -0.2f), hp[1] - (h ? 0.12f : 0.3f) + 0.08f * sinf(t + h),
+                                                    hp[2] - 0.4f + 0.1f * cosf(t * 0.7f + h)}};
+            }
+        }
+        V3 pf = v3(0, 0, 0);
+        VrBody b = {.valid = player_at(self, &pf), .first = first, .feet = {pf.x, pf.y, pf.z}, .yaw = atan2f(-Zb.x, -Zb.z),
+                    .scale = g_scale};
+        V3 hd = add(head_world, mul(TO_WORLD(sub(v3(hv.head.p[0], hv.head.p[1], hv.head.p[2]), origin)), g_scale));
+        b.head[0] = hd.x, b.head[1] = hd.y, b.head[2] = hd.z;
+        for (int h = 0; h < 2; h++) {
+            if (!hv.valid || !hv.hand_valid[h]) continue;
+            V3 w = add(head_world, mul(TO_WORLD(sub(v3(hv.hand[h].p[0], hv.hand[h].p[1], hv.hand[h].p[2]), origin)), g_scale));
+            b.hand_valid[h] = true, b.hand[h][0] = w.x, b.hand[h][1] = w.y, b.hand[h][2] = w.z;
+            V3 ax[3] = {TO_WORLD(qrot(hv.hand[h].q, v3(1, 0, 0))), TO_WORLD(qrot(hv.hand[h].q, v3(0, 1, 0))),
+                        TO_WORLD(qrot(hv.hand[h].q, v3(0, 0, 1)))};
+            for (int k = 0; k < 3; k++) b.hand_rot[h][k * 3] = ax[k].x, b.hand_rot[h][k * 3 + 1] = ax[k].y, b.hand_rot[h][k * 3 + 2] = ax[k].z;
+        }
+        vr_body_set(&b);
+    }
 #undef TO_WORLD
     cam[0] = eye.x, cam[1] = eye.y, cam[2] = eye.z;
     cam[4] = X.x, cam[8] = X.y, cam[12] = X.z;
@@ -206,11 +334,21 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_TEST_YAW"))) g_test_yaw = (float)atof(e);
     if ((e = getenv("LEGENDSVR_TEST_STEP"))) g_test_step = strtoull(e, NULL, 10);
     if ((e = getenv("LEGENDSVR_TEST_FOV"))) g_test_fov = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_FIRST_PERSON"))) g_first = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_EYE_HEIGHT"))) g_eye_height = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_FACE_OFFSET"))) g_face = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_NEAR"))) g_near = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_EYE_UP"))) g_eye_up = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_EYE_FORWARD"))) g_eye_fwd = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_HEAD_SMOOTH"))) g_head_smooth = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_TEST_HANDS"))) g_test_hands = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_CAMERA")) && !strcmp(e, "0")) return false;  // cinema mode only
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
         if (k_games[i].title == title_id) {
             g_game = &k_games[i];
             vr_api->register_fnhook(g_game->update, render_cam);
+            if (g_game->body_fn) vr_api->register_fnhook(g_game->body_fn, body_seen);
+            vr_body_install(title_id);
             VLOG("%s: the render camera update at %llx\n", g_game->name, (unsigned long long)g_game->update);
             return true;
         }

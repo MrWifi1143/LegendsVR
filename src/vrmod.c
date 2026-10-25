@@ -34,6 +34,11 @@ static XrInstance g_inst = XR_NULL_HANDLE;
 static XrSystemId g_system = XR_NULL_SYSTEM_ID;
 static XrSession g_session = XR_NULL_HANDLE;
 static XrSpace g_local = XR_NULL_HANDLE, g_view_space = XR_NULL_HANDLE;
+// The controllers: one pose action (the grip: where a hand holds it) for both hands, its space per hand
+static XrActionSet g_actions = XR_NULL_HANDLE;
+static XrAction g_grip = XR_NULL_HANDLE;
+static XrPath g_hand_path[2];
+static XrSpace g_hand_space[2];
 static XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
 static bool g_running;  // between xrBeginSession and xrEndSession
 
@@ -138,6 +143,37 @@ static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev
     if (XR_OK(xrEnumerateViewConfigurationViews(g_inst, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &nv, vc)) && nv)
         VLOG("headset eyes: %ux%u recommended (game image: the window's size, or Video > Internal resolution)\n",
              vc[0].recommendedImageRectWidth, vc[0].recommendedImageRectHeight);
+    {   // the controllers' grips (no controllers, or a runtime without them: the hands stay not valid)
+        XrActionSetCreateInfo ai = {XR_TYPE_ACTION_SET_CREATE_INFO};
+        snprintf(ai.actionSetName, sizeof ai.actionSetName, "legendsvr");
+        snprintf(ai.localizedActionSetName, sizeof ai.localizedActionSetName, "LegendsVR");
+        xrStringToPath(g_inst, "/user/hand/left", &g_hand_path[0]);
+        xrStringToPath(g_inst, "/user/hand/right", &g_hand_path[1]);
+        if (XR_OK(xrCreateActionSet(g_inst, &ai, &g_actions))) {
+            XrActionCreateInfo ac = {XR_TYPE_ACTION_CREATE_INFO, NULL, "", XR_ACTION_TYPE_POSE_INPUT, 2, g_hand_path, ""};
+            snprintf(ac.actionName, sizeof ac.actionName, "hand_grip");
+            snprintf(ac.localizedActionName, sizeof ac.localizedActionName, "Hand");
+            if (XR_OK(xrCreateAction(g_actions, &ac, &g_grip))) {
+                static const char *const profiles[] = {"/interaction_profiles/khr/simple_controller", "/interaction_profiles/valve/index_controller",
+                                                       "/interaction_profiles/oculus/touch_controller", "/interaction_profiles/htc/vive_controller"};
+                for (size_t k = 0; k < sizeof profiles / sizeof *profiles; k++) {
+                    XrPath prof, bp[2];
+                    xrStringToPath(g_inst, profiles[k], &prof);
+                    xrStringToPath(g_inst, "/user/hand/left/input/grip/pose", &bp[0]);
+                    xrStringToPath(g_inst, "/user/hand/right/input/grip/pose", &bp[1]);
+                    XrActionSuggestedBinding sb[2] = {{g_grip, bp[0]}, {g_grip, bp[1]}};
+                    XrInteractionProfileSuggestedBinding is = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, NULL, prof, 2, sb};
+                    xrSuggestInteractionProfileBindings(g_inst, &is);  // (a runtime without the profile refuses it: fine)
+                }
+                XrSessionActionSetsAttachInfo at = {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, NULL, 1, &g_actions};
+                if (XR_OK(xrAttachSessionActionSets(g_session, &at)))
+                    for (int h = 0; h < 2; h++) {
+                        XrActionSpaceCreateInfo sc = {XR_TYPE_ACTION_SPACE_CREATE_INFO, NULL, g_grip, g_hand_path[h], {{0, 0, 0, 1}, {0, 0, 0}}};
+                        XR_OK(xrCreateActionSpace(g_session, &sc, &g_hand_space[h]));
+                    }
+            }
+        }
+    }
     VLOG("session created\n");
     pthread_create(&g_thread, NULL, xr_thread, NULL);
 }
@@ -282,6 +318,17 @@ static void locate_views(XrTime t) {
     for (int i = 0; i < 2; i++) {
         v.eye[i] = pose_of(xv[i].pose);
         v.fov[i] = (VrFov){tanf(xv[i].fov.angleLeft), tanf(xv[i].fov.angleRight), tanf(xv[i].fov.angleUp), tanf(xv[i].fov.angleDown)};
+    }
+    if (g_grip && g_state == XR_SESSION_STATE_FOCUSED) {  // (the controllers: actions sync only while focused)
+        XrActiveActionSet as = {g_actions, XR_NULL_PATH};
+        XrActionsSyncInfo si = {XR_TYPE_ACTIONS_SYNC_INFO, NULL, 1, &as};
+        if (XR_SUCCEEDED(xrSyncActions(g_session, &si)))
+            for (int h = 0; h < 2; h++) {
+                XrSpaceLocation hl = {XR_TYPE_SPACE_LOCATION};
+                if (g_hand_space[h] && XR_SUCCEEDED(xrLocateSpace(g_hand_space[h], g_local, t, &hl)) &&
+                    (hl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && (hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+                    v.hand_valid[h] = true, v.hand[h] = pose_of(hl.pose);
+            }
     }
     vr_camera_set_views(&v);
 }

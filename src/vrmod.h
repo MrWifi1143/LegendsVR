@@ -24,6 +24,8 @@ typedef struct {
     VrPose head;
     VrPose eye[2];  // 0 left, 1 right
     VrFov fov[2];
+    bool hand_valid[2];  // (the controllers' grip poses: 0 left, 1 right - where they are held)
+    VrPose hand[2];
 } VrViews;
 
 // What the game camera of one frame was set up with: which eye (-1: both, mono), from where, and the field of view
@@ -45,3 +47,19 @@ bool vr_camera_shot(uint64_t present, VrShot *out);
 void vr_camera_cbuf(int stage, uint64_t addr, uint32_t size);
 // camera.c -> vrmod.c: the present count of that setup (0: none seen)
 uint64_t vr_camera_drawn(void);
+
+// The player character as the upper body's IK sees it (camera.c -> body.c, each scene camera update), in game world
+// units: where it stands, which way the view faces (yaw: atan2 of the forward direction's x, z), where your head and
+// hands are now and how the hands are turned (their x, y, z axes), the world's scale (units per meter), first person
+typedef struct {
+    bool valid, first;
+    float feet[3], yaw, head[3], scale;
+    bool hand_valid[2];
+    float hand[2][3], hand_rot[2][9];
+} VrBody;
+void vr_body_install(uint64_t title_id);
+// camera.c -> body.c: the player character's body object (position at +0x90, rotation matrix at +0x60), 0 not found
+uint64_t vr_player_body(void);
+void vr_body_set(const VrBody *b);
+// body.c -> camera.c: the player character's head joint as last drawn (world), its forward and up; false: not known
+bool vr_body_head(float p[3], float fwd[3], float up[3]);

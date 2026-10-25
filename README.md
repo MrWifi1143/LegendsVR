@@ -21,11 +21,18 @@ and the game runs as usual. `LEGENDSVR=0` turns it off.
 
 ## What you get
 
-**Legends: Arceus and Legends Z-A, head-tracked.** The game draws from your headset's view. One eye per game frame, alternating,
-gives real stereo depth. Each image is shown with the exact pose and field of view it was drawn with, so the world
-stays put while your head moves (the compositor reprojects between frames). The game's camera is the base: the
-right stick still turns it, and the player is still in third person. Its pitch is dropped so the horizon stays level
-and your head does the looking up and down. The field of view is the headset's own.
+**Legends: Arceus and Legends Z-A, head-tracked, in first person.** The game draws from your headset's view, with
+both eyes at the character's head: the head joint as it's drawn, so crouching, riding and swimming move your eyes with
+it (its animated bobbing is smoothed away). The head, hair and hat are folded away so they don't block the view. One
+eye per game frame, alternating, gives real stereo depth. Each image is shown with the exact pose and field of view
+it was drawn with, so the world stays put while your head moves (the compositor reprojects between frames). The
+game's camera gives the direction: the right stick still turns it. Its pitch is dropped so the horizon stays level
+and your head does the looking up and down. The field of view is the headset's own. `LEGENDSVR_FIRST_PERSON=0`: the
+game's third-person camera instead.
+
+**The upper body follows you.** With controllers, the character's arms reach for them (two-bone IK on shoulder, elbow
+and wrist; the hands turned the way you hold them) and its chest turns toward where you look. Clothes and sleeves
+follow the arms. Only what's drawn changes: the game's own pose, its animation and physics are untouched.
 
 **Everything else (and loading screens): cinema mode.** The game's picture on a big screen in front of you.
 
@@ -39,6 +46,16 @@ and your head does the looking up and down. The field of view is the headset's o
 | `LEGENDSVR_WORLD_SCALE` | 1 | game units per meter of head movement |
 | `LEGENDSVR_PREDICT_MS` | 100 | how far ahead the head pose is predicted (the game shows a camera update ~3 frames later) |
 | `LEGENDSVR_SCREEN_M` / `LEGENDSVR_DISTANCE_M` | 3.2 / 2.2 | cinema screen width and distance, meters |
+| `LEGENDSVR_FIRST_PERSON` | 1 | 0: the game's third-person camera (head-tracked around it) |
+| `LEGENDSVR_EYE_UP` / `LEGENDSVR_EYE_FORWARD` | 0.08 / 0.06 | the eyes above / in front of the head joint, meters |
+| `LEGENDSVR_HEAD_SMOOTH` | 0.12 | how much of the head's animated move is followed per frame (1: all of it, 0: none) |
+| `LEGENDSVR_EYE_HEIGHT` / `LEGENDSVR_FACE_OFFSET` | 1.45 / 0.12 | before the head is known: eyes this high above the feet, this far ahead |
+| `LEGENDSVR_NEAR` | 0.03 | the near plane in first person, meters (Legends: Arceus) |
+| `LEGENDSVR_IK` | 1 | 0: the arms as the game animates them |
+| `LEGENDSVR_HIDE_HEAD` | 1 | 0: keep the character's head in first person |
+| `LEGENDSVR_BODY_TURN` | 70 | degrees the chest may turn toward your view (0: never) |
+| `LEGENDSVR_ARM_SCALE` | auto | your hands' distance from your head x this (auto: the character's arm length / 0.62 m, so a stretched arm is a stretched arm; 1: where your hands really are) |
+| `LEGENDSVR_WRIST_OFFSET` | 0.07 | meters from where the controller is held back to the wrist |
 
 The game's internal resolution is the per-eye image size: Video > Internal resolution (2x etc.) for a sharper image.
 Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=1`, both games): stereo then gets
@@ -55,6 +72,14 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   the headset's eye pose on top of the game's levelled camera. The scene's camera is the one whose view most of a
   frame's draws read, so cutscene camera switches are followed. They were found with the recomp's research
   switches: `LARECOMP_FIND_VIEW_AT`, `LARECOMP_CAMSCAN[_WATCH]`, `LARECOMP_HWWATCH[_SRC]`, `LARECOMP_HOOK_DUMP`.
+- **The body.** Both games pose a character in one function (Legends: Arceus `0x7002a6ba60`, Z-A `0x700188e920`,
+  the skeleton as `x0`), which ends by having its skinning write the bone palette the vertex shaders read through
+  `0x70029c983c` / `0x7000e79680` (inverse binds, bone matrices, palette slots, count). `src/body.c` hooks both:
+  for the player's skeleton (the one standing where the player's body is) it hands the palette maker a posed copy
+  of the bones instead of the game's. The skeleton holds the bones' parents and its world matrix (the one drawn: the
+  body object's turns later than what's seen). The joints it needs (neck, head, the arm chains) are palette slots,
+  the same for every human of a game. Z-A's clothes copy the body's bones rather than hang from them: bones that
+  stood exactly where a moved one stood move with it. Found with the recomp's `LARECOMP_HWWATCH` on a palette entry.
 - **Which image is which eye.** The time from a camera update to its image varies (2 to 3 presents). So the mod
   matches the view matrix each frame's draws read (the runtime's `cbuf_bound` hook, the per-view constants) to the
   setups it wrote. Every image goes to the eye, pose and field of view it was really drawn with.
@@ -71,10 +96,11 @@ The mod needs from the recomp what `include/plugin.h` describes (ABI 1):
   instance, device and queue (`vk_ready`); a lock around queue use from the plugin's thread.
 - **Frames:** each presented frame's final image with a command buffer of that frame's submission (`frame`), then
   `frame_submitted`; whether that image is stored bottom row first.
-- **Constant buffers:** `cbuf_bound(stage, addr, size)` for every vertex / fragment constant buffer a draw reads
-  (the mod matches each image to the camera it was drawn with by its view constants).
+- **Constant buffers:** `cbuf_bound(stage, addr, size)` for every vertex / fragment constant buffer a draw reads,
+  whether it's bound in place or copied (the mod matches each image to the camera it was drawn with by its view
+  constants; without these calls the head tracking never finds the scene's camera and stays in cinema mode).
 
-The camera hooks are per game build (`src/camera.c`): Legends: Arceus 1.1.1 (main build id `AEE8F150DDA1B5A8`) and
+The camera and body hooks are per game build (`src/camera.c`, `src/body.c`): Legends: Arceus 1.1.1 (main build id `AEE8F150DDA1B5A8`) and
 Legends: Z-A with main build id `B1F12FD919EAE86A`. Another build of a game needs its own addresses.
 
 ## Testing without a headset
@@ -87,10 +113,13 @@ XR_RUNTIME_JSON=<monado>/build/openxr_monado-dev.json XRT_COMPOSITOR_NULL=1 LARE
 
 Test switches: `LEGENDSVR_TEST_NOHEAD=1` (ignore the head pose: the simulated one wobbles),
 `LEGENDSVR_TEST_YAW=<deg>`, `LEGENDSVR_TEST_FOV=<deg>`, `LEGENDSVR_TEST_STEP=<present>` (turn 45° from then:
-latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame drew), `LEGENDSVR_LOG_EYES=<present>`.
+latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame drew), `LEGENDSVR_LOG_EYES=<present>`,
+`LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
+slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to).
 
 ## Not yet
 
 - The HUD is drawn into the 3D image, so it sits at the edges of your view.
-- A first-person option (the camera at the player's head; the aiming view, holding ZL, is close to it).
-- Motion controls and recentering.
+- Fingers closing on the controllers' grip and trigger; throwing; the belt's Poké Balls and the phone as a menu.
+- Legs and crouching from your real height; recentering.
+- Legends Z-A's near plane (the first-person arms close to the eyes may clip).
