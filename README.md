@@ -57,6 +57,10 @@ follow the arms. Only what's drawn changes: the game's own pose, its animation a
 | `LEGENDSVR_ARM_SCALE` | auto | your hands' distance from your head x this (auto: the character's arm length / 0.62 m, so a stretched arm is a stretched arm; 1: where your hands really are) |
 | `LEGENDSVR_WRIST_OFFSET` | 0.07 | meters from where the controller is held back to the wrist |
 
+**The desktop window stays normal.** The game draws its usual 16:9 image, undistorted, with the eye's full height and
+a wider view across (a headset's eye is nearly square); the headset is given just the part its eye sees (about the
+middle half at 16:9: 1336 x 1440 of a 2560 x 1440 image). The HUD's corners fall outside that part.
+
 The game's internal resolution is the per-eye image size: Video > Internal resolution (2x etc.) for a sharper image.
 Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=1`, both games): stereo then gets
 30 updates per eye instead of 15. The world keeps its speed at 60.
@@ -119,7 +123,7 @@ slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target
 
 ## Not yet
 
-- The HUD is drawn into the 3D image, so it sits at the edges of your view.
+- The HUD is drawn into the 3D image: its corners are outside the headset's part of it.
 - Fingers closing on the controllers' grip and trigger; throwing; the belt's Poké Balls and the phone as a menu.
 - Legs and crouching from your real height; recentering.
 - Legends Z-A's near plane (the first-person arms close to the eyes may clip).

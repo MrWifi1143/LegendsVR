@@ -28,14 +28,20 @@ typedef struct {
     VrPose hand[2];
 } VrViews;
 
-// What the game camera of one frame was set up with: which eye (-1: both, mono), from where, and the field of view
-// rendered (the tangents of the symmetric frustum the game drew; the compositor is told exactly this)
+// What the game camera of one frame was set up with: which eye (-1: both, mono), from where, the eye's field of view
+// (the compositor is told this one), and the frustum the game drew: symmetric, the tangents of its half-angles rx, ry,
+// in the shape of the game's image (rx / ry its aspect) and around the eye's field of view. The desktop window shows
+// the whole image, undistorted (a wider view than the eye's); the headset is given the part the eye sees.
 typedef struct {
     bool valid;
     int eye;
     VrPose pose;
     VrFov fov;
+    float rx, ry;
 } VrShot;
+
+// vrmod.c -> camera.c: the game image's width / height (the frustum drawn has this shape)
+extern volatile float vr_image_aspect;
 
 // camera.c: per-game hooks; returns true when this game's camera is driven by the headset
 bool vr_camera_install(uint64_t title_id);

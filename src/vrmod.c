@@ -71,6 +71,7 @@ static bool g_camera;            // camera.c drives this game's camera
 static unsigned g_latency = 3;   // presents from a camera update to its image (LEGENDSVR_LATENCY: assumed, not matched)
 static bool g_fixed_latency;
 static uint64_t g_log_from;
+volatile float vr_image_aspect;
 static float g_predict_ms = -1;  // how far ahead the views are located (default: the latency)
 
 static pthread_t g_thread;
@@ -224,10 +225,12 @@ static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t
         if (drawn && drawn + 8 > present && drawn < present) vr_camera_shot(drawn, &shot);
         else if (g_fixed_latency && present > g_latency) vr_camera_shot(present - g_latency, &shot);
     }
+    vr_image_aspect = (float)w / (float)h;
     int eye = shot.valid && shot.eye == 1 ? 1 : 0;
     if (g_log_from && present >= g_log_from && present <= g_log_from + 16)  // LEGENDSVR_LOG_EYES=<present>
-        VLOG("present %llu: drew the setup of %llu (eye %d)\n", (unsigned long long)present, (unsigned long long)vr_camera_drawn(),
-             shot.valid ? shot.eye : -2);
+        VLOG("present %llu: drew the setup of %llu (eye %d, its field of view's tangents l %.3f r %.3f u %.3f d %.3f, drawn %.3f x %.3f), image %ux%u\n",
+             (unsigned long long)present, (unsigned long long)vr_camera_drawn(), shot.valid ? shot.eye : -2, shot.fov.l, shot.fov.r,
+             shot.fov.u, shot.fov.d, shot.rx, shot.ry, w, h);
     Eye *e = &g_eye[eye];
     if ((!e->sc || w != e->w || h != e->h || fmt != e->src_fmt) && !make_swapchain(e, fmt, w, h)) goto out;
     uint32_t idx;
@@ -303,6 +306,22 @@ static XrPosef xr_pose(const VrPose *p) {
 }
 static XrFovf xr_fov(const VrFov *f) { return (XrFovf){atanf(f->l), atanf(f->r), atanf(f->u), atanf(f->d)}; }
 
+// The part of an eye's image its field of view covers (the image drew the wider frustum rx x ry; top row first)
+// (*fov: that part's exact field of view, the pixels rounded outward)
+static XrRect2Di eye_rect(const Eye *e, XrFovf *fov) {
+    const VrShot *s = &e->shown;
+    float w = (float)e->w, h = (float)e->h;
+    *fov = xr_fov(&s->fov);
+    if (s->rx <= 0 || s->ry <= 0) return (XrRect2Di){{0, 0}, {(int32_t)e->w, (int32_t)e->h}};
+    int x0 = (int)floorf((s->fov.l + s->rx) / (2 * s->rx) * w), x1 = (int)ceilf((s->fov.r + s->rx) / (2 * s->rx) * w);
+    int y0 = (int)floorf((s->ry - s->fov.u) / (2 * s->ry) * h), y1 = (int)ceilf((s->ry - s->fov.d) / (2 * s->ry) * h);
+    x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
+    x1 = x1 > (int)e->w ? (int)e->w : x1, y1 = y1 > (int)e->h ? (int)e->h : y1;
+    *fov = (XrFovf){atanf((x0 / w * 2 - 1) * s->rx), atanf((x1 / w * 2 - 1) * s->rx), atanf((1 - y0 / h * 2) * s->ry),
+                    atanf((1 - y1 / h * 2) * s->ry)};
+    return (XrRect2Di){{x0, y0}, {x1 - x0, y1 - y0}};
+}
+
 // The headset's views at time t, for the camera hooks
 static void locate_views(XrTime t) {
     XrViewLocateInfo li = {XR_TYPE_VIEW_LOCATE_INFO, NULL, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, t, g_local};
@@ -357,9 +376,8 @@ static void *xr_thread(void *arg) {
                 for (int i = 0; i < 2; i++) {
                     Eye *e = (i == 1 && e1->ready && e1->shown.valid && e0->shown.eye >= 0) ? e1 : e0;
                     pv[i].pose = xr_pose(&e->shown.pose);
-                    pv[i].fov = xr_fov(&e->shown.fov);
                     pv[i].subImage.swapchain = e->sc;
-                    pv[i].subImage.imageRect = (XrRect2Di){{0, 0}, {(int32_t)e->w, (int32_t)e->h}};
+                    pv[i].subImage.imageRect = eye_rect(e, &pv[i].fov);
                 }
                 proj.space = g_local;
                 proj.viewCount = 2;

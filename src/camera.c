@@ -91,7 +91,7 @@ static VrShot shot_for(uint64_t present) {
         return s;
     }
     VrViews v = g_views;
-    VrShot s = {.valid = true, .eye = -1, .pose = {{0, 0, 0, 1}, {0, 0, 0}}, .fov = {-0.83f, 0.83f, 0.4663f, -0.4663f}};
+    VrShot s = {.valid = true, .eye = -1, .pose = {{0, 0, 0, 1}, {0, 0, 0}}, .fov = {-0.83f, 0.83f, 0.4663f, -0.4663f}};  // (no head yet: the game's own)
     if (v.valid && !g_no_head) {
         if (g_stereo) {
             // (eyes taken in turn by the setups the game asks for - not by present number: a frame the game doesn't
@@ -110,9 +110,10 @@ static VrShot shot_for(uint64_t present) {
         float t = tanf(g_test_fov * 3.14159265f / 360.0f);
         s.fov = (VrFov){-t * 16 / 9, t * 16 / 9, t, -t};
     }
-    // the game draws a symmetric frustum: the one around the eye's (the compositor is told this one)
-    float hx = fmaxf(-s.fov.l, s.fov.r), hy = fmaxf(s.fov.u, -s.fov.d);
-    s.fov = (VrFov){-hx, hx, hy, -hy};
+    // the game draws a symmetric frustum in its image's shape, just around the eye's (wider than it across, for a
+    // headset's eye is near square): the image isn't stretched, and the eye's part of it keeps the full height
+    float hx = fmaxf(-s.fov.l, s.fov.r), hy = fmaxf(s.fov.u, -s.fov.d), a = vr_image_aspect > 0.1f ? vr_image_aspect : 16.0f / 9.0f;
+    s.ry = fmaxf(hy, hx / a), s.rx = s.ry * a;
     float yaw = g_test_yaw * 3.14159265f / 180.0f;
     if (getenv("LEGENDSVR_TEST_EYEYAW") && s.eye >= 0) yaw += (s.eye ? -20.0f : 20.0f) * 3.14159265f / 180.0f;  // (eye test)
     if (g_test_step && present >= g_test_step) {
@@ -228,8 +229,8 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     VrShot s = {0};
     if (main) {  // (before the update too: Z-A's builds the projection from these)
         s = shot_for(present);
-        cam[-0x24 / 4] = 2.0f * atanf(s.fov.u);  // vertical field of view
-        cam[-0x20 / 4] = s.fov.r / s.fov.u;      // aspect
+        cam[-0x24 / 4] = 2.0f * atanf(s.ry);  // vertical field of view
+        cam[-0x20 / 4] = s.rx / s.ry;         // aspect
     }
     vr_api->call_original(c, addr);
     V3 eye = v3(cam[0], cam[1], cam[2]);
@@ -320,8 +321,8 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (g_ring[slot].present == present) sig_of(cam, g_ring[slot].sig[g_ring[slot].nsig < NSIG ? g_ring[slot].nsig++ : NSIG - 1]);
         pthread_mutex_unlock(&g_lock);
     }
-    cam[-0x24 / 4] = 2.0f * atanf(s.fov.u);
-    cam[-0x20 / 4] = s.fov.r / s.fov.u;
+    cam[-0x24 / 4] = 2.0f * atanf(s.ry);
+    cam[-0x20 / 4] = s.rx / s.ry;
     return 1;  // (the game's function already ran)
 }
 
