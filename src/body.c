@@ -30,8 +30,8 @@ static VrBody g_body;
 static bool g_ik = true;          // LEGENDSVR_IK=0: the arms as the game animates them
 static bool g_hide_head = true;   // LEGENDSVR_HIDE_HEAD=0: the head stays (in first person it's in the way)
 static float g_turn = 70.0f;      // LEGENDSVR_BODY_TURN: degrees the chest may turn toward the view (0: never)
-static float g_arm_scale;         // LEGENDSVR_ARM_SCALE: your hands' reach from your head x this (0: the character's
-                                  // arm over an adult's, 0.62 m: fully stretched is fully stretched)
+static float g_arm_scale = 1.0f;  // LEGENDSVR_ARM_SCALE: your hands' reach from your head x this (1: the hands where
+                                  // yours are; 0: scaled to the character's arm over an adult's, 0.62 m)
 static float g_wrist = 0.07f;     // LEGENDSVR_WRIST_OFFSET: meters from where the controller is held back to the wrist
 
 // the player's head as last posed (camera.c puts the eyes there)
@@ -234,8 +234,34 @@ static V3 bind_pos(const Pose *ps, int bone) {
 
 static int bone_at(const Pose *ps, int s) { return ps->slot_bone[g_game->slot[s]]; }  // (-1: none)
 
+// The angle r turns about the unit axis u (the twist of a swing-twist split: r's quaternion's part along u)
+static float twist_about(const M3 *r, V3 u) {
+    const float *m = r->m;  // (column-major: m[c * 3 + k] is row k of column c)
+    float tr = m[0] + m[4] + m[8], w, x, y, z;
+    if (tr > 0) {
+        float s = sqrtf(tr + 1) * 2;
+        w = s / 4, x = (m[5] - m[7]) / s, y = (m[6] - m[2]) / s, z = (m[1] - m[3]) / s;
+    } else if (m[0] > m[4] && m[0] > m[8]) {
+        float s = sqrtf(1 + m[0] - m[4] - m[8]) * 2;
+        w = (m[5] - m[7]) / s, x = s / 4, y = (m[3] + m[1]) / s, z = (m[6] + m[2]) / s;
+    } else if (m[4] > m[8]) {
+        float s = sqrtf(1 + m[4] - m[0] - m[8]) * 2;
+        w = (m[6] - m[2]) / s, x = (m[3] + m[1]) / s, y = s / 4, z = (m[7] + m[5]) / s;
+    } else {
+        float s = sqrtf(1 + m[8] - m[0] - m[4]) * 2;
+        w = (m[1] - m[3]) / s, x = (m[6] + m[2]) / s, y = (m[7] + m[5]) / s, z = s / 4;
+    }
+    float p = x * u.x + y * u.y + z * u.z;
+    float ang = 2 * atan2f(p, w);
+    return ang > 3.14159265f ? ang - 6.2831853f : ang < -3.14159265f ? ang + 6.2831853f : ang;
+}
+
 // One arm: the shoulder, elbow and wrist bend so the wrist is at `wrist` (model space), the hand held with its fingers
-// toward `fingers` and its palm facing `palm`; side +1 left (the character's +x), -1 right
+// toward `fingers` and its palm facing `palm`; side +1 left (the character's +x), -1 right.
+// The elbow is a hinge: the upper arm is turned to both its new direction and its hinge's new axis (the bind pose's
+// hinge - the arm out straight, bending forward - carried by the bone as the game posed it), so the forearm then only
+// bends about it. The twist bones (the wrist's, the forearm's) take the hand's twist about the forearm (all of it,
+// half of it), never its bend: a bend given to them bows the forearm.
 static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     int r = side > 0 ? 0 : 1;
     int bs = bone_at(ps, S_ARM_01 + r), be = bone_at(ps, S_ARM_02 + r), bh = bone_at(ps, S_HAND + r);
@@ -256,37 +282,50 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     float ca = (a * a + d * d - b * b) / (2 * a * d);
     ca = fminf(fmaxf(ca, -1.0f), 1.0f);
     V3 E2 = add(S, add(mul(u, a * ca), mul(v, a * sqrtf(1 - ca * ca))));
-    M3 r1 = m3_between(sub(E, S), sub(E2, S));
-    turn_tree(ps, bs, &r1, S);
     V3 W = add(S, mul(u, d));  // (the wrist where it can reach)
+    // the hinge: bind pose (upper arm x forward), as the upper arm is turned now; wanted: (upper x forearm) = v x u
+    V3 bu = norm(sub(bind_pos(ps, be), bind_pos(ps, bs)));
+    M3 now1 = bone_rot(ps, bs), bind1 = bind_rot(ps, bs), bind1t = m3_t(&bind1);
+    M3 rel1 = m3_mul(&now1, &bind1t);
+    V3 hinge_now = m3v(&rel1, norm(cross(bu, v3(0, 0, 1)))), hinge_new = norm(cross(v, u));
+    M3 r1 = m3_frames(sub(E, S), hinge_now, sub(E2, S), hinge_new);
+    turn_tree(ps, bs, &r1, S);
     M3 r2 = m3_between(sub(bpos(ps, bh), E2), sub(W, E2));
     turn_tree(ps, be, &r2, E2);
-    // the hand (and its fingers) turned as held; the wrist's twist bone with it, the forearm's halfway. In the bind
-    // pose the hand points on from the forearm, its palm down (T-pose) or in (A-pose): (forearm x forward) x side
+    // the hand (and its fingers) turned as held, bent at most 75 degrees off the forearm. In the bind pose the hand
+    // points on from the forearm, its palm down (T-pose) or in (A-pose): (forearm x forward) x side
+    V3 fa = norm(sub(W, E2));
+    float bend = acosf(fminf(fmaxf(dot(norm(fingers), fa), -1.0f), 1.0f)), lim = 75.0f * 3.14159265f / 180.0f;
+    if (bend > lim) {  // (toward the forearm, in their plane)
+        V3 ax = cross(fa, fingers);
+        if (len(ax) > 1e-5f) {
+            M3 back = m3_axis(norm(ax), lim - bend);
+            fingers = m3v(&back, fingers), palm = m3v(&back, palm);
+        }
+    }
     V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
     M3 hand = m3_frames(bf, bp, fingers, palm);
     M3 now = bone_rot(ps, bh), bind = bind_rot(ps, bh);
     M3 want = m3_mul(&hand, &bind), nowt = m3_t(&now);
     M3 dh = m3_mul(&want, &nowt);
     turn_tree(ps, bh, &dh, W);
+    float tw = twist_about(&dh, fa);
+    int roll = bone_at(ps, S_HAND_ROLL + r), roll2 = bone_at(ps, S_ARM_02_ROLL + r);
+    if (roll >= 0 && roll != bh && ps->parent[roll] != bh) {
+        M3 t = m3_axis(fa, tw);
+        turn_bone(ps->b + roll * 16, &t, W);
+    }
+    if (roll2 >= 0) {
+        M3 t = m3_axis(fa, tw * 0.5f);
+        turn_bone(ps->b + roll2 * 16, &t, bpos(ps, roll2));
+    }
     if (getenv("LEGENDSVR_IK_LOG") && vr_present_count % 300 == 0) {
         M3 got = bone_rot(ps, bh);
         V3 fw = m3v(&want, v3(1, 0, 0)), fg = m3v(&got, v3(1, 0, 0));
-        VLOG("ik %s: target (%.3f %.3f %.3f) reach %.3f of %.3f, wrist now (%.3f %.3f %.3f), elbow (%.3f %.3f %.3f), hand x %.2f %.2f %.2f wanted %.2f %.2f %.2f\n",
+        VLOG("ik %s: target (%.3f %.3f %.3f) reach %.3f of %.3f, wrist now (%.3f %.3f %.3f), elbow (%.3f %.3f %.3f), "
+             "hand x %.2f %.2f %.2f wanted %.2f %.2f %.2f, twist %.0f deg\n",
              side > 0 ? "left" : "right", wrist.x, wrist.y, wrist.z, len(to), a + b, bpos(ps, bh).x, bpos(ps, bh).y,
-             bpos(ps, bh).z, E2.x, E2.y, E2.z, fg.x, fg.y, fg.z, fw.x, fw.y, fw.z);
-    }
-    int roll = bone_at(ps, S_HAND_ROLL + r);
-    if (roll >= 0) turn_bone(ps->b + roll * 16, &dh, W);
-    int roll2 = bone_at(ps, S_ARM_02_ROLL + r);
-    if (roll2 >= 0) {  // (half the turn: about the same axis, half the angle)
-        float tr = dh.m[0] + dh.m[4] + dh.m[8];
-        float ang = acosf(fminf(fmaxf((tr - 1) * 0.5f, -1.0f), 1.0f));
-        V3 ax = v3(dh.m[5] - dh.m[7], dh.m[6] - dh.m[2], dh.m[1] - dh.m[3]);
-        if (len(ax) > 1e-5f) {
-            M3 half = m3_axis(norm(ax), ang * 0.5f);
-            turn_bone(ps->b + roll2 * 16, &half, bpos(ps, roll2));
-        }
+             bpos(ps, bh).z, E2.x, E2.y, E2.z, fg.x, fg.y, fg.z, fw.x, fw.y, fw.z, tw * 57.2958f);
     }
 }
 

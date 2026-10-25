@@ -192,11 +192,17 @@ static int body_seen(struct Cpu *c, uint64_t addr) {
     (void)addr;
     uint64_t o = XREG(c, 0);
     if (o <= 0x10000 || *(const uint64_t *)(uintptr_t)o != g_game->body_vtable) return 0;
-    if (g_game->target_off) {  // (one of many: the player's stands where the camera looks)
+    if (g_game->target_off) {  // (one of many: the player's is the nearest, across, to where the camera looks - outdoors
+        // the target is the body's position; indoors a point near it, higher)
+        static uint64_t frame;
+        static float best;
         uint64_t cam = g_main;
         if (!cam) return 0;
         const float *p = (const float *)(uintptr_t)(o + 0x90), *t = (const float *)(uintptr_t)(cam + g_game->target_off);
-        if (fabsf(p[0] - t[0]) + fabsf(p[1] - t[1]) + fabsf(p[2] - t[2]) > 1e-3f) return 0;
+        float d = (p[0] - t[0]) * (p[0] - t[0]) + (p[2] - t[2]) * (p[2] - t[2]);
+        if (frame != vr_present_count) frame = vr_present_count, best = 2.0f * 2.0f;  // (within 2 m)
+        if (d >= best || fabsf(p[1] - t[1]) > 3.0f) return 0;
+        best = d;
     }
     g_body = o;
     return 0;  // (the game's function runs as usual)
@@ -209,12 +215,12 @@ uint64_t vr_player_body(void) {
 
 // where the player character stands now (false: not known)
 static bool player_at(uint64_t cam_obj, V3 *out) {
-    if (g_game->target_off) {
+    uint64_t b = g_body;
+    if (g_game->target_off && (!b || *(const uint64_t *)(uintptr_t)b != g_game->body_vtable)) {  // (no body yet: the target)
         const float *t = (const float *)(uintptr_t)(cam_obj + g_game->target_off);
         *out = v3(t[0], t[1], t[2]);
         return isfinite(t[0]) && (t[0] != 0 || t[1] != 0 || t[2] != 0);
     }
-    uint64_t b = g_body;
     if (!b || *(const uint64_t *)(uintptr_t)b != g_game->body_vtable) return false;
     const float *p = (const float *)(uintptr_t)(b + 0x90);
     *out = v3(p[0], p[1], p[2]);

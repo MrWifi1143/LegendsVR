@@ -25,6 +25,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include "vrinput.h"
 #include "vrmod.h"
 
 const LarecompPluginApi *vr_api;
@@ -39,6 +40,9 @@ static XrActionSet g_actions = XR_NULL_HANDLE;
 static XrAction g_grip = XR_NULL_HANDLE;
 static XrPath g_hand_path[2];
 static XrSpace g_hand_space[2];
+static bool g_frame_ext;  // XR_VALVE_frame_controller_interaction enabled (the Steam Frame's controllers)
+static uint32_t g_rec_h;   // the headset's recommended eye image height
+static float g_res = 1.0f; // LEGENDSVR_RESOLUTION: the game's render height x this of what the headset recommends (0: the game's setting)
 static XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
 static bool g_running;  // between xrBeginSession and xrEndSession
 
@@ -71,6 +75,7 @@ static bool g_camera;            // camera.c drives this game's camera
 static unsigned g_latency = 3;   // presents from a camera update to its image (LEGENDSVR_LATENCY: assumed, not matched)
 static bool g_fixed_latency;
 static uint64_t g_log_from;
+static bool api_v2(void) { return vr_api->abi >= 2 && vr_api->set_render_height; }
 volatile float vr_image_aspect;
 static float g_predict_ms = -1;  // how far ahead the views are located (default: the latency)
 
@@ -141,9 +146,10 @@ static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev
     XR_OK(xrCreateReferenceSpace(g_session, &rs, &g_view_space));
     XrViewConfigurationView vc[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
     uint32_t nv = 0;
-    if (XR_OK(xrEnumerateViewConfigurationViews(g_inst, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &nv, vc)) && nv)
-        VLOG("headset eyes: %ux%u recommended (game image: the window's size, or Video > Internal resolution)\n",
-             vc[0].recommendedImageRectWidth, vc[0].recommendedImageRectHeight);
+    if (XR_OK(xrEnumerateViewConfigurationViews(g_inst, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &nv, vc)) && nv) {
+        g_rec_h = vc[0].recommendedImageRectHeight;
+        VLOG("headset eyes: %ux%u recommended\n", vc[0].recommendedImageRectWidth, vc[0].recommendedImageRectHeight);
+    }
     {   // the controllers' grips (no controllers, or a runtime without them: the hands stay not valid)
         XrActionSetCreateInfo ai = {XR_TYPE_ACTION_SET_CREATE_INFO};
         snprintf(ai.actionSetName, sizeof ai.actionSetName, "legendsvr");
@@ -155,17 +161,7 @@ static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev
             snprintf(ac.actionName, sizeof ac.actionName, "hand_grip");
             snprintf(ac.localizedActionName, sizeof ac.localizedActionName, "Hand");
             if (XR_OK(xrCreateAction(g_actions, &ac, &g_grip))) {
-                static const char *const profiles[] = {"/interaction_profiles/khr/simple_controller", "/interaction_profiles/valve/index_controller",
-                                                       "/interaction_profiles/oculus/touch_controller", "/interaction_profiles/htc/vive_controller"};
-                for (size_t k = 0; k < sizeof profiles / sizeof *profiles; k++) {
-                    XrPath prof, bp[2];
-                    xrStringToPath(g_inst, profiles[k], &prof);
-                    xrStringToPath(g_inst, "/user/hand/left/input/grip/pose", &bp[0]);
-                    xrStringToPath(g_inst, "/user/hand/right/input/grip/pose", &bp[1]);
-                    XrActionSuggestedBinding sb[2] = {{g_grip, bp[0]}, {g_grip, bp[1]}};
-                    XrInteractionProfileSuggestedBinding is = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, NULL, prof, 2, sb};
-                    xrSuggestInteractionProfileBindings(g_inst, &is);  // (a runtime without the profile refuses it: fine)
-                }
+                vr_input_setup(g_inst, g_actions, g_grip, g_frame_ext);  // (the buttons too, every profile's bindings)
                 XrSessionActionSetsAttachInfo at = {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, NULL, 1, &g_actions};
                 if (XR_OK(xrAttachSessionActionSets(g_session, &at)))
                     for (int h = 0; h < 2; h++) {
@@ -226,6 +222,18 @@ static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t
         else if (g_fixed_latency && present > g_latency) vr_camera_shot(present - g_latency, &shot);
     }
     vr_image_aspect = (float)w / (float)h;
+    if (shot.valid && shot.ry > 0 && g_rec_h && g_res > 0 && api_v2()) {
+        // the eye's part of the image as many lines as the headset wants: the whole height when the eye is narrower than
+        // the image (16:9 and a near-square eye), more when it's wider
+        float hy = fmaxf(shot.fov.u, -shot.fov.d);
+        uint32_t want = (uint32_t)(g_rec_h * g_res * (hy > 0 ? shot.ry / hy : 1.0f) + 0.5f);
+        static uint32_t asked;
+        if (!asked || want > asked * 1.03f || want < asked * 0.97f) {
+            asked = want;
+            vr_api->set_render_height(want);
+            VLOG("render height %u (the headset's %u x %.2f)\n", want, g_rec_h, g_res);
+        }
+    }
     int eye = shot.valid && shot.eye == 1 ? 1 : 0;
     if (g_log_from && present >= g_log_from && present <= g_log_from + 16)  // LEGENDSVR_LOG_EYES=<present>
         VLOG("present %llu: drew the setup of %llu (eye %d, its field of view's tangents l %.3f r %.3f u %.3f d %.3f, drawn %.3f x %.3f), image %ux%u\n",
@@ -348,7 +356,8 @@ static void locate_views(XrTime t) {
                     (hl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && (hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
                     v.hand_valid[h] = true, v.hand[h] = pose_of(hl.pose);
             }
-    }
+        vr_input_poll(g_session, true);
+    } else vr_input_poll(g_session, false);
     vr_camera_set_views(&v);
 }
 
@@ -416,7 +425,7 @@ static void hook_shutdown(void) {
 
 int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hooks) {
     vr_api = api;
-    if (api->abi != LARECOMP_PLUGIN_ABI) return 1;
+    if (api->abi < 1) return 1;  // (ABI 1: no controller buttons, the game's own resolution; 2: both)
     const char *e = getenv("LEGENDSVR");
     if (e && !strcmp(e, "0")) return 1;
     if ((e = getenv("LEGENDSVR_SCREEN_M"))) g_screen_w = (float)atof(e);
@@ -424,13 +433,23 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     if ((e = getenv("LEGENDSVR_LATENCY"))) g_latency = (unsigned)atoi(e), g_fixed_latency = true;
     if ((e = getenv("LEGENDSVR_PREDICT_MS"))) g_predict_ms = (float)atof(e);
     if ((e = getenv("LEGENDSVR_LOG_EYES"))) g_log_from = strtoull(e, NULL, 10);
+    if ((e = getenv("LEGENDSVR_RESOLUTION"))) g_res = (float)atof(e);
     if (g_predict_ms < 0) g_predict_ms = 33.3f * (float)g_latency;
-    const char *ext[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    const char *ext[2] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    uint32_t next = 1;
+    {   // the Steam Frame's controllers have their own profile, behind an extension
+        uint32_t n = 0;
+        static XrExtensionProperties props[256];
+        for (uint32_t i = 0; i < 256; i++) props[i] = (XrExtensionProperties){XR_TYPE_EXTENSION_PROPERTIES};
+        if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, 256, &n, props)))
+            for (uint32_t i = 0; i < n; i++)
+                if (!strcmp(props[i].extensionName, "XR_VALVE_frame_controller_interaction")) ext[next++] = props[i].extensionName, g_frame_ext = true;
+    }
     XrInstanceCreateInfo ci = {XR_TYPE_INSTANCE_CREATE_INFO};
     snprintf(ci.applicationInfo.applicationName, sizeof ci.applicationInfo.applicationName, "LegendsVR");
     snprintf(ci.applicationInfo.engineName, sizeof ci.applicationInfo.engineName, "LegendsRecomp");
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    ci.enabledExtensionCount = 1;
+    ci.enabledExtensionCount = next;
     ci.enabledExtensionNames = ext;
     if (!XR_OK(xrCreateInstance(&ci, &g_inst))) { VLOG("no OpenXR runtime: VR off\n"); g_inst = XR_NULL_HANDLE; return 2; }
     XrSystemGetInfo sg = {XR_TYPE_SYSTEM_GET_INFO, NULL, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};

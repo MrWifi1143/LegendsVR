@@ -54,8 +54,27 @@ follow the arms. Only what's drawn changes: the game's own pose, its animation a
 | `LEGENDSVR_IK` | 1 | 0: the arms as the game animates them |
 | `LEGENDSVR_HIDE_HEAD` | 1 | 0: keep the character's head in first person |
 | `LEGENDSVR_BODY_TURN` | 70 | degrees the chest may turn toward your view (0: never) |
-| `LEGENDSVR_ARM_SCALE` | auto | your hands' distance from your head x this (auto: the character's arm length / 0.62 m, so a stretched arm is a stretched arm; 1: where your hands really are) |
+| `LEGENDSVR_ARM_SCALE` | 1 | your hands' distance from your head x this (1: where your hands really are; 0: scaled to the character's arm over an adult's, 0.62 m) |
+| `LEGENDSVR_RESOLUTION` | 1 | the render height x this of the headset's recommended eye height (0: the game's own setting) |
 | `LEGENDSVR_WRIST_OFFSET` | 0.07 | meters from where the controller is held back to the wrist |
+
+**The controllers are the game's controller** (recomp plugin interface 2), by position as a gamepad maps:
+
+| Steam Frame | Oculus Touch | Valve Index | Switch |
+|---|---|---|---|
+| right b / a / y / x | a / b / y / x | right a / b, left b / a | A / B / X / Y |
+| bumpers | grips | grips | L / R |
+| triggers | triggers | triggers | ZL / ZR |
+| sticks (click) | sticks (click) | sticks (click) | sticks (L / R stick buttons) |
+| menu / view | left menu / - | - | + / - |
+| left d-pad | - | - | d-pad |
+
+Other controllers get SteamVR's remapping of one of these. Your gamepad and keyboard still work alongside.
+
+**Sharp in the headset.** The game renders as many lines as the headset recommends for an eye (SteamVR's resolution
+slider changes that; `LEGENDSVR_RESOLUTION` scales it, 0: the game's Internal resolution setting instead). That's a
+big image (the Steam Frame asks for 3052 lines: 5426 x 3052 at 16:9): lower it if the frame rate drops, since each eye
+gets every other frame.
 
 **The desktop window stays normal.** The game draws its usual 16:9 image, undistorted, with the eye's full height and
 a wider view across (a headset's eye is nearly square); the headset is given just the part its eye sees (about the
@@ -84,6 +103,9 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   body object's turns later than what's seen). The joints it needs (neck, head, the arm chains) are palette slots,
   the same for every human of a game. Z-A's clothes copy the body's bones rather than hang from them: bones that
   stood exactly where a moved one stood move with it. Found with the recomp's `LARECOMP_HWWATCH` on a palette entry.
+- **The arms.** The elbow is a hinge: the upper arm turns to both its new direction and its hinge's new axis (the
+  bind pose's, carried by the bone), so the forearm only bends about it; the wrist bends at most 75°. The twist bones
+  take only the hand's twist about the forearm (the wrist's all of it, the forearm's half).
 - **Which image is which eye.** The time from a camera update to its image varies (2 to 3 presents). So the mod
   matches the view matrix each frame's draws read (the runtime's `cbuf_bound` hook, the per-view constants) to the
   setups it wrote. Every image goes to the eye, pose and field of view it was really drawn with.
@@ -100,6 +122,8 @@ The mod needs from the recomp what `include/plugin.h` describes (ABI 1):
   instance, device and queue (`vk_ready`); a lock around queue use from the plugin's thread.
 - **Frames:** each presented frame's final image with a command buffer of that frame's submission (`frame`), then
   `frame_submitted`; whether that image is stored bottom row first.
+- **Input and resolution (ABI 2, optional):** `set_pad` (the controllers' buttons and sticks, added to the
+  player's own) and `set_render_height`. With an ABI 1 recomp the mod works without them.
 - **Constant buffers:** `cbuf_bound(stage, addr, size)` for every vertex / fragment constant buffer a draw reads,
   whether it's bound in place or copied (the mod matches each image to the camera it was drawn with by its view
   constants; without these calls the head tracking never finds the scene's camera and stays in cinema mode).
