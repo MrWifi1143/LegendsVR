@@ -24,6 +24,7 @@ typedef struct {
     bool valid, tracked;  // (tracked: from hand tracking, each joint its own)
     float bend[5][3];
     float grip;           // (the grip's pull, 0..1: the belt)
+    float trigger;        // (the trigger's, 0..1: the belt's recall)
     bool wrist_valid;     // (hand tracking: the real wrist - its place, and the palm's turn: -z the fingers, -y out of
     VrPose wrist;         // the palm - in the views' space; the hand is put there rather than guessed from the grip)
 } VrFingers;
@@ -38,6 +39,8 @@ typedef struct {
     VrPose hand[2];
     float hand_vel[2][3];  // (their velocity, m/s, when the runtime gives it)
     bool vel_valid[2];
+    float hand_avel[2][3]; // (their turning, rad/s, when the runtime gives it)
+    bool avel_valid[2];
     VrFingers fingers[2];
 } VrViews;
 
@@ -106,6 +109,8 @@ typedef struct {
     float head[3], up[3], forward[3], scale;  // (forward: where you look, level; scale: world units per meter)
     bool hand_valid[2], vel_valid[2];
     float hand[2][3], hand_vel[2][3], grip[2];
+    bool avel_valid[2];
+    float hand_avel[2][3], hand_dir[2][3], trigger[2];  // (turning rad/s; where the hand points: the grip's -z; trigger)
     float feet[3];                // (the player's, from the game)
 } VrThrowIn;
 void vr_throw_install(uint64_t title_id);
@@ -113,6 +118,7 @@ void vr_throw_update(const VrThrowIn *in);
 uint64_t vr_throw_buttons(void);  // (input.c: the game's buttons the belt holds)
 uint64_t vr_throw_mask(void);     // (input.c: and those it keeps from the game)
 bool vr_throw_holding(int hand);  // (camera.c: that hand holds a ball)
+bool vr_throw_stick(int hand, float x);  // (input.c: that hand's stick across - true: the belt took it)
 // input.c: a buzz in a controller (hand 0 left, 1 right; amplitude 0..1, seconds) - any thread, sent with the next poll
 void vr_haptic(int hand, float amplitude, float seconds);
 // camera.c -> body.c: the player character's body object (position at +0x90, rotation matrix at +0x60), 0 not found

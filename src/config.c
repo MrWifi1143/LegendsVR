@@ -63,6 +63,8 @@ static const char k_template[] =
     "# pairs = 1\n"
     "# 0: no Poké Ball belt\n"
     "# belt = 1\n"
+    "# the hand that reaches over its shoulder for an empty ball: left / right\n"
+    "# dominant_hand = right\n"
     "# smooth: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once\n"
     "# turn = snap\n"
     "# degrees a snap turn turns\n"

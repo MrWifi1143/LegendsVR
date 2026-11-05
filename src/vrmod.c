@@ -445,6 +445,9 @@ static void locate_views(XrTime t) {
                     if (hv.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT)
                         v.vel_valid[h] = true, v.hand_vel[h][0] = hv.linearVelocity.x, v.hand_vel[h][1] = hv.linearVelocity.y,
                         v.hand_vel[h][2] = hv.linearVelocity.z;
+                    if (hv.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT)
+                        v.avel_valid[h] = true, v.hand_avel[h][0] = hv.angularVelocity.x, v.hand_avel[h][1] = hv.angularVelocity.y,
+                        v.hand_avel[h][2] = hv.angularVelocity.z;
                 }
             }
         vr_input_poll(g_session, true, g_local, t, v.fingers);

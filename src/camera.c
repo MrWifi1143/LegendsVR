@@ -398,6 +398,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 if (tthrow && h == 1 && (long)present >= tthrow) {
                     long k = (long)present - tthrow;
                     float hip[3] = {hp[0] + 0.25f, hp[1] - 0.75f, hp[2] + 0.05f}, out[3] = {hp[0] + 0.40f, hp[1] - 0.40f, hp[2] - 0.75f};
+                    const char *tg = getenv("LEGENDSVR_TEST_GRAB");  // (slot<k>: party ball k (1..6); shoulder: over the right one)
+                    if (tg && !strncmp(tg, "slot", 4)) {
+                        float th = (75.0f - 30.0f * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
+                        hip[0] = hp[0] + sinf(th) * 0.2f, hip[1] = hp[1] - 0.62f, hip[2] = hp[2] - cosf(th) * 0.2f;
+                    } else if (tg && !strcmp(tg, "shoulder")) hip[0] = hp[0] + 0.15f, hip[1] = hp[1] + 0.05f, hip[2] = hp[2] + 0.18f;
                     float u = k < 40 ? 1.0f : k < 70 ? 1.0f : k < 80 ? (float)(k - 70) / 10.0f : 1.0f;
                     const float *from = k < 70 ? hv.hand[h].p : hip;
                     if (k < 40) for (int i = 0; i < 3; i++) hv.hand[h].p[i] = from[i] + (hip[i] - from[i]) * (float)k / 40.0f;
@@ -417,6 +422,27 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     }
                     memcpy(hv.hand_vel[h], vel, 12);
                     hv.vel_valid[h] = true;
+                }
+                static long trec = -1;  // (LEGENDSVR_TEST_RECALL=<present>: the right hand to the same ball, a grip, forward,
+                // the trigger, a flick of the wrist back - the belt's recall)
+                if (trec < 0) trec = getenv("LEGENDSVR_TEST_RECALL") ? atol(getenv("LEGENDSVR_TEST_RECALL")) : 0;
+                if (trec && h == 1 && (long)present >= trec && (long)present < trec + 110) {
+                    long k = (long)present - trec;
+                    float hip[3] = {hp[0] + 0.25f, hp[1] - 0.75f, hp[2] + 0.05f}, fwd[3] = {hp[0] + 0.2f, hp[1] - 0.3f, hp[2] - 0.45f};
+                    const char *tg = getenv("LEGENDSVR_TEST_GRAB");
+                    if (tg && !strncmp(tg, "slot", 4)) {
+                        float th = (75.0f - 30.0f * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
+                        hip[0] = hp[0] + sinf(th) * 0.2f, hip[1] = hp[1] - 0.62f, hip[2] = hp[2] - cosf(th) * 0.2f;
+                    }
+                    float u = k < 40 ? 0 : k < 60 ? (float)(k - 40) / 20.0f : 1.0f;
+                    if (k < 40) for (int i = 0; i < 3; i++) hv.hand[h].p[i] += (hip[i] - hv.hand[h].p[i]) * (float)k / 40.0f;
+                    else for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (fwd[i] - hip[i]) * u;
+                    hv.hand[h].q[0] = hv.hand[h].q[1] = hv.hand[h].q[2] = 0, hv.hand[h].q[3] = 1;  // (pointing ahead, -z)
+                    hv.fingers[h].grip = k >= 40 && k < 95 ? 1.0f : 0.0f;
+                    hv.fingers[h].trigger = k >= 65 && k < 95 ? 1.0f : 0.0f;
+                    hv.vel_valid[h] = true, memset(hv.hand_vel[h], 0, 12);
+                    hv.avel_valid[h] = k >= 75 && k < 79;
+                    hv.hand_avel[h][0] = 9.0f, hv.hand_avel[h][1] = hv.hand_avel[h][2] = 0;  // (about the right: the tip up and back)
                 }
                 if (getenv("LEGENDSVR_TEST_CURL")) {  // (the fingers closing and opening, the right hand's from the pinky)
                     hv.fingers[h].valid = true;
@@ -468,7 +494,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             for (int h = 0; h < 2; h++) {
                 ti.hand_valid[h] = b.hand_valid[h];
                 memcpy(ti.hand[h], b.hand[h], 12);
-                ti.grip[h] = hv.fingers[h].grip;
+                ti.grip[h] = hv.fingers[h].grip, ti.trigger[h] = hv.fingers[h].trigger;
+                V3 dw = TO_WORLD(qrot(hv.hand[h].q, v3(0, 0, -1)));
+                ti.hand_dir[h][0] = dw.x, ti.hand_dir[h][1] = dw.y, ti.hand_dir[h][2] = dw.z;
+                if (hv.avel_valid[h]) {
+                    V3 aw = TO_WORLD(v3(hv.hand_avel[h][0], hv.hand_avel[h][1], hv.hand_avel[h][2]));
+                    ti.avel_valid[h] = true, ti.hand_avel[h][0] = aw.x, ti.hand_avel[h][1] = aw.y, ti.hand_avel[h][2] = aw.z;
+                }
                 if (hv.vel_valid[h]) {
                     V3 vw = mul(TO_WORLD(v3(hv.hand_vel[h][0], hv.hand_vel[h][1], hv.hand_vel[h][2])), g_scale);
                     ti.vel_valid[h] = true, ti.hand_vel[h][0] = vw.x, ti.hand_vel[h][1] = vw.y, ti.hand_vel[h][2] = vw.z;

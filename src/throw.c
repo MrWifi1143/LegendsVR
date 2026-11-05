@@ -1,5 +1,14 @@
-// The Poke Ball belt (prototype, Legends: Arceus): reach to your hip, squeeze the grip - a ball in your hand - and throw
-// it: the swing presses the game's throw (ZR) as it starts, and the ball the game throws flies the way your hand went.
+// The Poke Ball belt (prototype): a ball for each Pokemon in your party around your waist - grab one (squeeze the grip
+// near it) and throw it to send that Pokemon out; reach over your dominant hand's shoulder for an empty ball to catch with,
+// and while you hold it a flick of that hand's stick sideways picks the next / last kind of ball (no snap turn then). The
+// swing presses the game's throw (ZR) as it starts, and what the game throws flies the way your hand went.
+//
+// What is thrown is the game's own throw wheel (Legends: Arceus): X switches it between Pokemon and items, L / R step it.
+// The wheel object comes from its per-frame function (0x700247ca00, x0; class 0x700415d618): +0x5ac 1 Pokemon / 0 items,
+// +0x6fc the party slot, +0x6f8 the item. Taking party ball k: Pokemon mode (X if needed), slot k - 1 written, R pressed
+// (the game turns the wheel to k itself). The party: the save's party block [[main+0x42BA6B0]+0x200]+0x68, 6 slots of
+// 0x178, the count at +0x8d0 (found with PKHeX-made test saves). In Z-A (its wheel not known yet): your hip, as before -
+// whatever the game has selected.
 //
 // The game throws toward where the camera looks, its ball leaving ~0.13 s after ZR. A thrown object's flight step
 // (f_7001a7191c) reads its velocity each update through 0x7002adbce0 (called from 0x7001a71b98), slows it (drag) and
@@ -40,6 +49,38 @@ static const struct BeltGame {
 };
 static const struct BeltGame *g_bg;
 
+static const struct Wheel {
+    uint64_t title, frame_fn, vtable;              // (called each frame with the wheel as x0; its class)
+    uint32_t mode_off, poke_off, item_off;         // (mode: 1 Pokemon, 0 items; the selected party slot / item)
+    uint64_t save_root;                            // (the party: [[main + save_root] + party_blk] + 0x68, slots of party_slot
+    uint32_t party_blk, party_slot, party_count;   //  bytes, the count byte at data + party_count)
+} k_wheel[] = {
+    {0x01001F5010DFA000ull, 0x700247ca00ull, 0x700415d618ull, 0x5ac, 0x6fc, 0x6f8, 0x42BA6B0, 0x200, 0x178, 0x8d0},
+};
+static const struct Wheel *g_wh;
+static volatile uint64_t g_wheel;  // (the wheel object, kept from its per-frame function)
+static bool g_out[6];              // (party slots the belt sent out and hasn't recalled - the game's own state isn't known:
+                                   //  sent / recalled with the game's buttons, or come back by itself, it doesn't show here)
+static int g_dom = 1;              // LEGENDSVR_DOMINANT_HAND (0 left, 1 right): the shoulder you reach over
+enum { BTN_X = 1 << 2, BTN_L = 1 << 6, BTN_R = 1 << 7, BTN_ZR = 1 << 9 };
+
+static bool gptr(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
+static int party_count(void) {  // (0..6; -1 unknown)
+    if (!g_wh) return -1;
+    uint64_t r = *(const uint64_t *)(uintptr_t)(0x7000000000ull + g_wh->save_root);
+    if (!gptr(r)) return -1;
+    uint64_t b = *(const uint64_t *)(uintptr_t)(r + g_wh->party_blk);
+    if (!gptr(b)) return -1;
+    int n = *(const uint8_t *)(uintptr_t)(b + 0x68 + g_wh->party_count);
+    return n <= 6 ? n : -1;
+}
+static int wheel_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    uint64_t o = XREG(c, 0);
+    if (gptr(o) && *(const uint64_t *)(uintptr_t)o == g_wh->vtable) g_wheel = o;
+    return 0;
+}
+
 typedef struct { float x, y, z; } T3;
 static T3 t3(const float *f) { return (T3){f[0], f[1], f[2]}; }
 static T3 tsub(T3 a, T3 b) { return (T3){a.x - b.x, a.y - b.y, a.z - b.z}; }
@@ -47,8 +88,12 @@ static float tdot(T3 a, T3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static float tlen(T3 a) { return sqrtf(tdot(a, a)); }
 
 enum { IDLE, HOLDING, THROWN };
+enum { K_GAME, K_POKE, K_BALL };  // (held: whatever the game has selected / a party ball / an empty ball)
 static struct {
-    int state;
+    int state, kind, slot;
+    bool recalled;
+    float prev_grip;
+    bool stick_armed;
     uint64_t t_state;      // (present it began)
     T3 hist_v[24];         // (the hand's last velocities, world units / s)
     int nh;
@@ -59,18 +104,66 @@ static struct {
     bool have_prev;
     volatile bool belt;    // (the grip at the belt or a ball in hand: its L / R kept from the game)
 } g_hand[2];
-static volatile uint64_t g_press_until;   // (ZR held until this present)
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static T3 g_last_head, g_last_feet;  // (research log)
 static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, used; T3 hand; bool have_hand; } g_pending;  // (the next new ball
 // takes this; id: the throw it is for, used: the last throw a ball took - one ball a throw)
 
-uint64_t vr_throw_buttons(void) { return vr_present_count < g_press_until ? 1ull << 9 : 0; }  // (bit 9: ZR)
+// Presses for the game, one after another (the input thread sends them each headset frame): the wheel's mode, its
+// party slot, a step to the next / last kind of ball, the throw
+enum { Q_MODE, Q_SLOT, Q_PRESS };
+static struct { int kind, arg; uint64_t b; int n, gap; } g_q[16];
+static int g_qh, g_qt;
+static uint64_t g_q_b, g_q_press, g_q_end;  // (the step running: its buttons, held until g_q_press, then none until g_q_end)
+static void q_push(int kind, int arg, uint64_t b, int n, int gap) {  // (under g_lock)
+    if ((g_qt + 1) % 16 == g_qh) return;
+    g_q[g_qt].kind = kind, g_q[g_qt].arg = arg, g_q[g_qt].b = b, g_q[g_qt].n = n, g_q[g_qt].gap = gap;
+    g_qt = (g_qt + 1) % 16;
+}
+uint64_t vr_throw_buttons(void) {
+    uint64_t now = vr_present_count, out = 0;
+    pthread_mutex_lock(&g_lock);
+    while (now >= g_q_end && g_qh != g_qt) {
+        typeof(g_q[0]) q = g_q[g_qh];
+        g_qh = (g_qh + 1) % 16;
+        uint64_t w = g_wheel;
+        if (q.kind == Q_MODE) {  // (the wheel to Pokemon (1) / items (0): X if it isn't)
+            if (!w || *(const uint32_t *)(uintptr_t)(w + g_wh->mode_off) == (uint32_t)q.arg) continue;
+            q.b = BTN_X, q.n = 8, q.gap = 10;
+        } else if (q.kind == Q_SLOT) {  // (party slot arg: the one before written, then R - the game turns to it)
+            int n = party_count();
+            if (!w || n <= 0 || q.arg >= n) continue;
+            *(volatile uint32_t *)(uintptr_t)(w + g_wh->poke_off) = (uint32_t)((q.arg + n - 1) % n);
+            q.b = BTN_R, q.n = 8, q.gap = 8;
+        }
+        g_q_b = q.b, g_q_press = now + (uint64_t)q.n, g_q_end = now + (uint64_t)q.n + (uint64_t)q.gap;
+    }
+    if (now < g_q_press) out = g_q_b;
+    pthread_mutex_unlock(&g_lock);
+    return out;
+}
 // the buttons kept from the game: a hand's L / R (bits 6, 7) while it grips at the belt or holds a ball - the Touch and
 // Index controllers' grip is the game's L / R too
 // a hand holding a ball (taken at the belt, not thrown yet): camera.c closes its fingers around one
 bool vr_throw_holding(int h) { return h >= 0 && h < 2 && g_hand[h].state == HOLDING; }
 uint64_t vr_throw_mask(void) { return (g_hand[0].belt ? 1ull << 6 : 0) | (g_hand[1].belt ? 1ull << 7 : 0); }
+
+// A hand's stick sideways (input thread): while that hand holds an empty ball, a flick steps the wheel to the next (R) /
+// last (L) kind of ball - true: the stick is the belt's (no snap turn, nothing to the game)
+bool vr_throw_stick(int h, float x) {
+    if (h < 0 || h > 1 || g_hand[h].state != HOLDING || g_hand[h].kind != K_BALL) return false;
+    typeof(g_hand[0]) *s = &g_hand[h];
+    if (fabsf(x) < 0.3f) s->stick_armed = true;
+    else if (s->stick_armed && fabsf(x) > 0.7f) {
+        s->stick_armed = false;
+        pthread_mutex_lock(&g_lock);
+        q_push(Q_PRESS, 0, x > 0 ? BTN_R : BTN_L, 6, 4);
+        pthread_mutex_unlock(&g_lock);
+        VLOG("belt: the %s kind of ball (present %llu)\n", x > 0 ? "next" : "last", (unsigned long long)vr_present_count);
+        vr_haptic(h, 0.3f, 0.02f);
+    }
+    return true;
+}
 
 // Each scene camera update (game thread): the hands in the world, their velocity (world units / s), the grips
 void vr_throw_update(const VrThrowIn *in) {
@@ -103,26 +196,88 @@ void vr_throw_update(const VrThrowIn *in) {
         static int dbg = -1;  // (LEGENDSVR_BELT_DEBUG=1: what the belt sees, every 10th present)
         if (dbg < 0) dbg = getenv("LEGENDSVR_BELT_DEBUG") != NULL;
         if (dbg && in->present % 10 == 0)
-            VLOG("belt debug %llu: hand %d below %.2f across %.2f grip %.2f speed %.2f state %d\n", (unsigned long long)in->present, h,
-                 below, tlen(across) / m, in->grip[h], tlen(v) / m, s->state);
+            VLOG("belt debug %llu: hand %d below %.2f across %.2f grip %.2f speed %.2f state %d party %d wheel %llx\n",
+                 (unsigned long long)in->present, h, below, tlen(across) / m, in->grip[h], tlen(v) / m, s->state, party_count(),
+                 (unsigned long long)g_wheel);
         bool grip = in->grip[h] > 0.6f;
+        bool grabbed = grip && s->prev_grip <= 0.6f;  // (squeezed now - not a grip held while passing by)
+        s->prev_grip = in->grip[h];
         float speed = tlen(v) / m;
-        s->belt = (at_belt && in->grip[h] > 0.2f) || s->state != IDLE;
+        // the party balls: around your waist 0.62 m below your eyes, 0.2 m out, from your dominant side (party 1) across the
+        // front to the other (party 6), 30 degrees apart - one for each Pokemon in the party
+        T3 up = t3(in->up), fw = t3(in->forward);
+        T3 rt = {fw.y * up.z - fw.z * up.y, fw.z * up.x - fw.x * up.z, fw.x * up.y - fw.y * up.x};  // (right: forward x up)
+        float sd = g_dom ? 1.0f : -1.0f;
+        int nparty = party_count(), near_slot = -1;
+        float best = 0.12f;  // (meters: the hand's grip this close to a ball takes it)
+        for (int k = 0; k < nparty && g_wheel; k++) {
+            float th = (75.0f - 30.0f * (float)k) * 3.14159265f / 180.0f;
+            float cf = cosf(th) * 0.2f, cr = sinf(th) * 0.2f * sd;
+            T3 b = {in->head[0] + (-up.x * 0.62f + fw.x * cf + rt.x * cr) * m, in->head[1] + (-up.y * 0.62f + fw.y * cf + rt.y * cr) * m,
+                    in->head[2] + (-up.z * 0.62f + fw.z * cf + rt.z * cr) * m};
+            float d = tlen(tsub(p, b)) / m;
+            if (d < best) best = d, near_slot = k;
+        }
+        // over the shoulder (the dominant hand): behind your head's plane, from 0.25 m below the eyes to 0.35 m above
+        float back = -tdot(rel, fw) / m, side = tdot(rel, rt) / m * sd;
+        bool at_shoulder = h == g_dom && g_wheel && back > 0.0f && below < 0.25f && below > -0.35f && side > -0.1f && side < 0.4f;
+        s->belt = ((at_belt || near_slot >= 0 || at_shoulder) && in->grip[h] > 0.2f) || s->state != IDLE;
         switch (s->state) {
         case IDLE:
-            if (at_belt && grip) {
-                s->state = HOLDING, s->t_state = in->present;
+            if (!grabbed) break;
+            if (near_slot >= 0) {  // (a party ball: the wheel to that Pokemon)
+                s->state = HOLDING, s->kind = K_POKE, s->slot = near_slot, s->t_state = in->present;
+                pthread_mutex_lock(&g_lock);
+                q_push(Q_MODE, 1, 0, 0, 0), q_push(Q_SLOT, near_slot, 0, 0, 0);
+                pthread_mutex_unlock(&g_lock);
+                vr_haptic(h, 0.5f, 0.04f);
+                VLOG("belt: %s hand took party ball %d\n", h ? "right" : "left", near_slot + 1);
+            } else if (at_shoulder) {  // (an empty ball: the wheel to items)
+                s->state = HOLDING, s->kind = K_BALL, s->t_state = in->present, s->stick_armed = false;
+                pthread_mutex_lock(&g_lock);
+                q_push(Q_MODE, 0, 0, 0, 0);
+                pthread_mutex_unlock(&g_lock);
+                vr_haptic(h, 0.5f, 0.04f);
+                VLOG("belt: %s hand took an empty ball from over the shoulder (present %llu)\n", h ? "right" : "left", (unsigned long long)in->present);
+            } else if (at_belt && nparty < 0) {  // (no party known here: the hip, whatever the game has selected)
+                s->state = HOLDING, s->kind = K_GAME, s->t_state = in->present;
                 vr_haptic(h, 0.5f, 0.04f);
                 VLOG("belt: %s hand took a ball\n", h ? "right" : "left");
             }
             break;
         case HOLDING:
             if (!grip && speed < 1.0f) { s->state = IDLE; VLOG("belt: put back\n"); break; }
+            if (s->kind == K_POKE && in->trigger[h] > 0.6f) {
+                // the recall: a party ball pointed ahead, the trigger held, a flick of the wrist back - its tip turning up
+                // and toward you fast (as Half-Life: Alyx's gravity gloves pull) - ZR with that Pokemon out calls it back
+                if (in->avel_valid[h]) {
+                    T3 w = t3(in->hand_avel[h]), d = t3(in->hand_dir[h]);
+                    T3 tip = {w.y * d.z - w.z * d.y, w.z * d.x - w.x * d.z, w.x * d.y - w.y * d.x};  // (the tip's way: w x d)
+                    float wl = tlen(w);
+                    if (wl > 6.0f && tdot(tip, up) > 0.5f * wl && tdot(d, fw) > 0.2f) {
+                        if (g_out[s->slot]) {
+                            pthread_mutex_lock(&g_lock);
+                            q_push(Q_PRESS, 0, BTN_ZR, 6, 0);
+                            pthread_mutex_unlock(&g_lock);
+                            g_out[s->slot] = false;
+                            s->state = THROWN, s->recalled = true, s->t_state = in->present;  // (no ball to steer: only waits)
+                            vr_haptic(h, 0.8f, 0.12f);
+                            VLOG("belt: party Pokemon %d called back\n", s->slot + 1);
+                        } else if (in->present > s->t_state + 30) {
+                            s->t_state = in->present;
+                            vr_haptic(h, 0.2f, 0.03f);
+                            VLOG("belt: party Pokemon %d isn't out (as far as the belt knows)\n", s->slot + 1);
+                        }
+                    }
+                }
+                break;  // (the trigger held: no throw)
+            }
             // the swing: fast and forward - the game's throw starts now (its ball leaves ~0.13 s later)
             if (speed > 1.8f && tdot(v, t3(in->forward)) > 0) {
+                if (s->kind == K_POKE) g_out[s->slot] = true;
                 s->state = THROWN, s->t_state = in->present;
-                g_press_until = in->present + 6;
                 pthread_mutex_lock(&g_lock);
+                q_push(Q_PRESS, 0, BTN_ZR, 6, 0);
                 g_pending.id++;
                 pthread_mutex_unlock(&g_lock);
                 vr_haptic(h, 0.9f, 0.08f);
@@ -130,6 +285,7 @@ void vr_throw_update(const VrThrowIn *in) {
             }
             break;
         case THROWN: {
+            if (s->recalled) { if (in->present > s->t_state + 30) s->state = IDLE, s->recalled = false; break; }
             // the fastest of the swing so far (the last ~0.2 s) - what the ball takes when the game lets it go
             for (int k = 0; k < s->nh && k < 12; k++) {
                 float sp = tlen(s->hist_v[k]) / m;
@@ -242,5 +398,12 @@ void vr_throw_install(uint64_t title_id) {
     if (!g_bg) return;
     vr_api->register_fnhook(g_bg->fn, g_bg->vel_off ? vel_obj_hook : vel_get_hook);
     g_hooked = true;
-    VLOG("belt: reach to your hip and squeeze the grip for a ball, throw it\n");
+    if ((e = getenv("LEGENDSVR_DOMINANT_HAND"))) g_dom = strcmp(e, "left") != 0;
+    for (size_t i = 0; i < sizeof k_wheel / sizeof *k_wheel; i++)
+        if (k_wheel[i].title == title_id) g_wh = &k_wheel[i];
+    if (g_wh) {
+        vr_api->register_fnhook(g_wh->frame_fn, wheel_hook);
+        VLOG("belt: your party's balls around your waist, an empty ball over your %s shoulder (its stick picks the kind)\n",
+             g_dom ? "right" : "left");
+    } else VLOG("belt: reach to your hip and squeeze the grip for a ball, throw it\n");
 }

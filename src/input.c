@@ -327,6 +327,7 @@ static void fingers_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFi
         sm[h].tracked = tracked;
         sm[h].wrist_valid = tracked && want.wrist_valid;
         sm[h].grip = focused && g_fmode >= 0 ? act_float(s, A_GRIP, h) : 0;
+        sm[h].trigger = focused && g_fmode >= 0 ? act_float(s, A_TRIG, h) : 0;
         sm[h].wrist = want.wrist;
         out[h] = sm[h];
     }
@@ -371,13 +372,20 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFingers 
             XrActionStateGetInfo gi = {XR_TYPE_ACTION_STATE_GET_INFO, NULL, g_act[ST_L + k], XR_NULL_PATH};
             if (g_act[ST_L + k] && XR_SUCCEEDED(xrGetActionStateVector2f(s, &gi, &st)) && st.isActive) {
                 float x = st.currentState.x, y = st.currentState.y;
-                if (k == 1 && snap_turn(x)) x = 0;  // (the right stick across: snap turns)
+                if (vr_throw_stick(k, x)) x = 0;      // (the hand holding an empty ball: its stick picks the ball)
+                else if (k == 1 && snap_turn(x)) x = 0;  // (the right stick across: snap turns)
                 ax[k * 2] = (int32_t)(fmaxf(-1.0f, fminf(1.0f, x)) * 32767), ax[k * 2 + 1] = (int32_t)(fmaxf(-1.0f, fminf(1.0f, y)) * 32767);
             }
         }
     }
-    b |= vr_throw_buttons();  // (the belt's throw: ZR)
+    {   // (LEGENDSVR_TEST_FLICK=<present>: two flicks of the right stick then, 20 presents apart - the belt's ball kinds)
+        static long tf = -1;
+        if (tf < 0) tf = getenv("LEGENDSVR_TEST_FLICK") ? atol(getenv("LEGENDSVR_TEST_FLICK")) : 0;
+        long k = (long)vr_present_count - tf;
+        if (tf && k >= -10 && k < 40) vr_throw_stick(1, k >= 0 && (k % 15) < 4 ? 1.0f : 0.0f);
+    }
     b &= ~vr_throw_mask();     // (a grip at the belt isn't the game's L / R)
+    b |= vr_throw_buttons();  // (the belt's presses: the wheel, the throw)
     for (int h = 0; h < 2; h++) {  // (buzzes asked for since the last poll)
         int ms = __atomic_exchange_n(&g_buzz_ms[h], 0, __ATOMIC_RELAXED);
         if (ms <= 0 || !g_act[A_HAPTIC] || !focused) continue;

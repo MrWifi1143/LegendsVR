@@ -94,12 +94,17 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 | `LEGENDSVR_CUTSCENE` | screen | cutscenes and talks on the virtual screen, the game's own camera (`follow`: head-tracked from your character's eyes) |
 | `LEGENDSVR_YAW_STEP` | 20 | snap turning: the game camera's own turns (a cutscene's pan, a gamepad's stick) reach your view in steps of this many degrees, never as a slide (0: as they come) |
 
-**The Poké Ball belt (prototype, both games).** Reach to your hip and squeeze the grip: a ball is in your hand.
-Throw it - the swing starts the game's throw, and the ball flies the way your hand went, faster or slower with how hard
-you threw (0.6x to 1.4x the game's own); thrown within 20° of where the game aims (lock on with ZL), it takes the game's
-aim. Which ball or Pokémon is the one the game has selected (the d-pad as ever).
-The controller buzzes as you take the ball and as you throw, and the hand closes around the ball until you do. Not yet: the ball still leaves from where the game's own
-hand is, not yours. Throw where the game lets you (not in Jubilife Village; in Legends Z-A, the streets and wild zones).
+**The Poké Ball belt (prototype).** In Legends: Arceus:
+- **Your team on your belt:** a ball for each Pokémon in your party around your waist, from your dominant side (party 1)
+  across the front (30° apart). Squeeze the grip near one and throw it: that Pokémon is sent out.
+- **Calling it back:** grab its ball again, point it ahead, hold the trigger and flick your wrist back.
+- **An empty ball over your shoulder:** reach over your dominant hand's shoulder and squeeze; while you hold it, flick that
+  hand's stick sideways for the next / last kind of ball (the stick doesn't snap turn then). Throw it to catch.
+- The ball flies the way your hand went, 0.6x to 1.4x the game's speed with how hard you threw; within 20° of where the game
+  aims (ZL lock) it takes the game's aim. Buzzes as you take, cycle, throw and recall.
+
+In Legends Z-A (its throw wheel isn't mapped yet): reach to your hip, squeeze, throw - whatever the game has selected; the
+ball starts at your hand. Throw where the game lets you (not in Jubilife Village). `dominant_hand = left` for left-handed.
 `LEGENDSVR_BELT=0`: off.
 
 **Snap turning.** A flick of the right controller's stick across turns your view 30° at once (both games): the world never slides past you, which is what makes smooth turning sickening. It turns the
@@ -199,7 +204,8 @@ slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target
 ## Not yet
 
 - Tried on real hardware: everything here was checked with Monado's simulated headset and made-up controllers only.
-- The belt: the ball leaves from the game's own hand, not yours.
+- The belt: in Arceus the ball leaves from the game's own hand, not yours; the belt and the balls aren't drawn yet (you feel
+  them: buzzes); recall only knows what the belt sent out; Z-A has no party belt yet.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
 - Legs and crouching from your real height. (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
   your head is then becomes the character's head.)
