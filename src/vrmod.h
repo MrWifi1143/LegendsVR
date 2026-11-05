@@ -125,7 +125,13 @@ uint64_t vr_throw_mask(void);     // (input.c: and those it keeps from the game)
 bool vr_throw_holding(int hand);  // (camera.c: that hand holds a ball)
 bool vr_throw_stick(int hand, float x);
 // A ball to draw (draw.c): its center (local space, meters), radius, where its button faces, its top half's color
-typedef struct { float p[3], r, face[3], top[3], highlight; int species, form; bool shiny; } VrBall;  // (species: its icon on top, 0 none)
+typedef struct {
+    float p[3], r, face[3], up[3], top[3], highlight;
+    int species, form;  // (its icon on top; 0 none)
+    bool shiny;
+    int model;          // (the game's ball model k - Arceus' item_100 + k; -1: the plain one, colored top)
+} VrBall;
+bool vr_ball_mesh(const char *dir, const char *name, float **verts, uint32_t *nv, uint32_t **idx, uint32_t *ni);
 int vr_belt_balls(const VrShot *s, VrBall *out, int max);  // (throw.c: the belt's balls and those in hand for this setup)
 void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s);
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present);

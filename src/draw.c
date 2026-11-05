@@ -23,9 +23,9 @@ static VkQueue g_queue;
 static VkFormat g_fmt;
 static VkRenderPass g_rp;
 static VkPipelineLayout g_layout;
-static VkPipeline g_pipe;
+static VkPipeline g_pipe, g_mpipe;  // (the ray-traced sphere - a fallback; the game's ball models)
 static bool g_failed;
-static struct { VkImage img; uint32_t w, h; VkFormat fmt; VkImageView view; VkFramebuffer fb; } g_fbs[32];
+static struct { VkImage img; uint32_t w, h; VkFormat fmt; VkImageView view; VkFramebuffer fb; VkImage depth; VkDeviceMemory dmem; VkImageView dview; } g_fbs[32];
 static VkDescriptorSetLayout g_dsl;
 static VkDescriptorPool g_dpool;
 static VkSampler g_samp;
@@ -42,6 +42,8 @@ typedef struct {
 static Icon g_icons[24];  // (slot 0: the blank one - no icon)
 
 typedef struct { float c_r[4], up[4], face[4], tn[4], top[4]; } Push;
+typedef struct { float r0[4], r1[4], r2[4], tn[4], up[4], misc[4]; } MeshPush;
+static uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want);
 
 void vr_draw_init(VkDevice dev, VkPhysicalDevice pd, VkQueue queue) { g_dev = dev, g_pd = pd, g_queue = queue; }
 
@@ -60,22 +62,26 @@ static bool pipeline(VkFormat fmt) {
     VkAttachmentDescription at = {0, fmt, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkSubpassDescription sp = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, NULL, 1, &ref};
-    VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 1, &at, 1, &sp};
+    VkAttachmentDescription ats[2] = {at, {0, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                           VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}};
+    VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dref = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sp = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, NULL, 1, &ref, NULL, &dref};
+    VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 2, ats, 1, &sp};
     if (vkCreateRenderPass(g_dev, &rpi, NULL, &g_rp) != VK_SUCCESS) { g_failed = true; return false; }
     if (!g_layout) {
         VkDescriptorSetLayoutBinding bd = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &bd};
-        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24};
-        VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 24, 1, &ps};
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 40};
+        VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 40, 1, &ps};
         VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        si.magFilter = si.minFilter = VK_FILTER_LINEAR, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;  // (one mip each)
         si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, si.maxLod = 0;
         if (vkCreateDescriptorSetLayout(g_dev, &dli, NULL, &g_dsl) != VK_SUCCESS || vkCreateDescriptorPool(g_dev, &dpi, NULL, &g_dpool) != VK_SUCCESS ||
             vkCreateSampler(g_dev, &si, NULL, &g_samp) != VK_SUCCESS) { g_failed = true; return false; }
-        VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
-        VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_dsl, 1, &pr};
+        VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MeshPush)};
+        VkDescriptorSetLayout sets[2] = {g_dsl, g_dsl};  // (0: the icon, 1: a model's color texture)
+        VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 2, sets, 1, &pr};
         if (vkCreatePipelineLayout(g_dev, &li, NULL, &g_layout) != VK_SUCCESS) { g_failed = true; return false; }
     }
     VkShaderModule vs = module(k_ball_vert, sizeof k_ball_vert), fs = module(k_ball_frag, sizeof k_ball_frag);
@@ -94,15 +100,36 @@ static bool pipeline(VkFormat fmt) {
                                               VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, 0xf};
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1, cb.pAttachments = &ba;
+    VkPipelineDepthStencilStateCreateInfo dss = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};  // (the sphere: none)
     VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};
     VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     pi.stageCount = 2, pi.pStages = st, pi.pVertexInputState = &vi, pi.pInputAssemblyState = &ia, pi.pViewportState = &vp;
     pi.pRasterizationState = &rs, pi.pMultisampleState = &ms, pi.pColorBlendState = &cb, pi.pDynamicState = &ds;
-    pi.layout = g_layout, pi.renderPass = g_rp;
+    pi.pDepthStencilState = &dss, pi.layout = g_layout, pi.renderPass = g_rp;
     VkResult r = vs && fs ? vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_pipe) : VK_ERROR_INITIALIZATION_FAILED;
     if (vs) vkDestroyShaderModule(g_dev, vs, NULL);
     if (fs) vkDestroyShaderModule(g_dev, fs, NULL);
+    if (r == VK_SUCCESS) {  // (the models: their vertices, depth tested, opaque)
+        if (g_mpipe) vkDestroyPipeline(g_dev, g_mpipe, NULL), g_mpipe = VK_NULL_HANDLE;
+        vs = module(k_mesh_vert, sizeof k_mesh_vert), fs = module(k_mesh_frag, sizeof k_mesh_frag);
+        st[0].module = vs, st[1].module = fs;
+        VkVertexInputBindingDescription vb = {0, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription va[3] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+                                                   {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}};
+        VkPipelineVertexInputStateCreateInfo mvi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 1, &vb, 3, va};
+        VkPipelineInputAssemblyStateCreateInfo mia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
+                                                      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+        VkPipelineDepthStencilStateCreateInfo mds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        mds.depthTestEnable = mds.depthWriteEnable = VK_TRUE, mds.depthCompareOp = VK_COMPARE_OP_GREATER;
+        VkPipelineColorBlendAttachmentState mba = {VK_FALSE, 0, 0, 0, 0, 0, 0, 0xf};
+        VkPipelineColorBlendStateCreateInfo mcb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        mcb.attachmentCount = 1, mcb.pAttachments = &mba;
+        pi.pVertexInputState = &mvi, pi.pInputAssemblyState = &mia, pi.pDepthStencilState = &mds, pi.pColorBlendState = &mcb;
+        r = vs && fs ? vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_mpipe) : VK_ERROR_INITIALIZATION_FAILED;
+        if (vs) vkDestroyShaderModule(g_dev, vs, NULL);
+        if (fs) vkDestroyShaderModule(g_dev, fs, NULL);
+    }
     if (r != VK_SUCCESS) { VLOG("draw: no pipeline (%d)\n", (int)r); g_failed = true; return false; }
     g_fmt = fmt;
     VLOG("draw: the belt's balls drawn in the headset's images (format %d)\n", (int)fmt);
@@ -120,10 +147,27 @@ static VkFramebuffer framebuffer(VkImage img, VkFormat fmt, uint32_t w, uint32_t
                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     VkImageView view;
     if (vkCreateImageView(g_dev, &vi, NULL, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
-    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, g_rp, 1, &view, w, h, 1};
+    // (its depth: the balls' own, cleared each draw - not the game's)
+    VkImageCreateInfo di = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_D32_SFLOAT, {w, h, 1}, 1, 1,
+                            VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT};
+    VkImage depth;
+    VkDeviceMemory dmem;
+    VkImageView dview;
+    VkMemoryRequirements mr;
+    if (vkCreateImage(g_dev, &di, NULL, &depth) != VK_SUCCESS) return VK_NULL_HANDLE;
+    vkGetImageMemoryRequirements(g_dev, depth, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_dev, &ai, NULL, &dmem) != VK_SUCCESS) return VK_NULL_HANDLE;
+    vkBindImageMemory(g_dev, depth, dmem, 0);
+    VkImageViewCreateInfo dvi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, depth, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT, {0},
+                                 {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    if (vkCreateImageView(g_dev, &dvi, NULL, &dview) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkImageView views[2] = {view, dview};
+    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, g_rp, 2, views, w, h, 1};
     VkFramebuffer fb;
     if (vkCreateFramebuffer(g_dev, &fi, NULL, &fb) != VK_SUCCESS) { vkDestroyImageView(g_dev, view, NULL); return VK_NULL_HANDLE; }
     g_fbs[freei].img = img, g_fbs[freei].w = w, g_fbs[freei].h = h, g_fbs[freei].fmt = fmt, g_fbs[freei].view = view, g_fbs[freei].fb = fb;
+    g_fbs[freei].depth = depth, g_fbs[freei].dmem = dmem, g_fbs[freei].dview = dview;
     return fb;
 }
 
@@ -176,31 +220,8 @@ static uint8_t *icon_blocks(const char *path, uint32_t *w, uint32_t *h) {
     return out;
 }
 
-// The icon of (species, form, shiny), uploaded on cb the first time (slot 0: blank)
-static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
-    int fr = -1;
-    for (int i = 0; i < 24; i++) {
-        Icon *c = &g_icons[i];
-        if ((c->ready || c->failed) && c->sp == sp && c->form == form && c->shiny == shiny) return c->ready ? c : &g_icons[0];
-        if (fr < 0 && i > 0 && !c->ready && !c->failed) fr = i;
-    }
-    if (sp && fr < 0) return &g_icons[0];
-    Icon *c = sp ? &g_icons[fr] : &g_icons[0];
-    c->sp = sp, c->form = form, c->shiny = shiny, c->failed = true;
-    uint8_t *blocks = NULL;
-    uint32_t w = 4, h = 4;
-    if (sp) {
-        const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
-        char path[1200];
-        for (int tryi = 0; tryi < 4 && !blocks; tryi++) {  // (its form, its shininess; then plainer)
-            int fm = tryi & 1 ? 0 : form;
-            char rare = tryi < 2 && shiny ? 'r' : 'n';
-            snprintf(path, sizeof path, "%s/extracted/romfs/bin/appli/res_pokemon/icon_pokemon_s/pokeicon_s_%04d_%03d_000_n_00000000_fn_%c.bntx",
-                     root && *root ? root : ".", sp, fm, rare);
-            blocks = icon_blocks(path, &w, &h);
-        }
-        if (!blocks) { VLOG("draw: no icon for species %d form %d\n", sp, form); return &g_icons[0]; }
-    } else blocks = calloc(1, 16);  // (a blank: one BC7 block of zeros - transparent)
+// BC7 blocks (rows) into c's new image, uploaded on cb; its descriptor set made (blocks freed)
+static bool upload(VkCommandBuffer cb, Icon *c, uint8_t *blocks, uint32_t w, uint32_t h) {
     size_t bytes = (size_t)(w / 4) * (h / 4) * 16;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_BC7_SRGB_BLOCK, {w, h, 1}, 1, 1,
@@ -230,7 +251,7 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
         VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_dpool, 1, &g_dsl};
         ok = vkCreateImageView(g_dev, &vi, NULL, &c->view) == VK_SUCCESS && vkAllocateDescriptorSets(g_dev, &da, &c->set) == VK_SUCCESS;
     }
-    if (!ok) { VLOG("draw: an icon couldn't be made\n"); return &g_icons[0]; }
+    if (!ok) { VLOG("draw: a texture couldn't be made\n"); return false; }
     VkDescriptorImageInfo di = {g_samp, c->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, c->set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di};
     vkUpdateDescriptorSets(g_dev, 1, &wd, 0, NULL);
@@ -244,8 +265,82 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     c->w = w, c->h = h, c->ready = true, c->failed = false;
+    return true;
+}
+
+// The icon of (species, form, shiny), uploaded on cb the first time (slot 0: blank)
+static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
+    int fr = -1;
+    for (int i = 0; i < 24; i++) {
+        Icon *c = &g_icons[i];
+        if ((c->ready || c->failed) && c->sp == sp && c->form == form && c->shiny == shiny) return c->ready ? c : &g_icons[0];
+        if (fr < 0 && i > 0 && !c->ready && !c->failed) fr = i;
+    }
+    if (sp && fr < 0) return &g_icons[0];
+    Icon *c = sp ? &g_icons[fr] : &g_icons[0];
+    c->sp = sp, c->form = form, c->shiny = shiny, c->failed = true;
+    uint8_t *blocks = NULL;
+    uint32_t w = 4, h = 4;
+    if (sp) {
+        const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
+        char path[1200];
+        for (int tryi = 0; tryi < 4 && !blocks; tryi++) {  // (its form, its shininess; then plainer)
+            int fm = tryi & 1 ? 0 : form;
+            char rare = tryi < 2 && shiny ? 'r' : 'n';
+            snprintf(path, sizeof path, "%s/extracted/romfs/bin/appli/res_pokemon/icon_pokemon_s/pokeicon_s_%04d_%03d_000_n_00000000_fn_%c.bntx",
+                     root && *root ? root : ".", sp, fm, rare);
+            blocks = icon_blocks(path, &w, &h);
+        }
+        if (!blocks) { VLOG("draw: no icon for species %d form %d\n", sp, form); return &g_icons[0]; }
+    } else blocks = calloc(1, 16);  // (a blank: one BC7 block of zeros - transparent)
+    if (!upload(cb, c, blocks, w, h)) return &g_icons[0];
     if (sp) VLOG("draw: icon of species %d%s (%ux%u)\n", sp, shiny ? " (shiny)" : "", w, h);
     return c;
+}
+
+// ---- the game's ball models (model.c reads them): Legends: Arceus' item_100 + k, k in the order of the ball item ids
+typedef struct { bool tried, ok; VkBuffer vb, ib; VkDeviceMemory vm, im; uint32_t ni; float radius; Icon alb; } Model;
+static Model g_models[10];
+static bool host_buffer(VkBufferUsageFlags use, const void *data, size_t bytes, VkBuffer *b, VkDeviceMemory *m) {
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes, use};
+    if (vkCreateBuffer(g_dev, &bi, NULL, b) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(g_dev, *b, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size,
+                               mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+    void *p = NULL;
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_dev, &ai, NULL, m) != VK_SUCCESS || vkBindBufferMemory(g_dev, *b, *m, 0) != VK_SUCCESS ||
+        vkMapMemory(g_dev, *m, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return false;
+    memcpy(p, data, bytes);
+    vkUnmapMemory(g_dev, *m);
+    return true;
+}
+static Model *model(VkCommandBuffer cb, int k) {
+    if (k < 0 || k >= 10) return NULL;
+    Model *m = &g_models[k];
+    if (m->tried) return m->ok ? m : NULL;
+    m->tried = true;
+    const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
+    char dir[1200], name[32], tex[1300];
+    snprintf(name, sizeof name, "item_%03d", 100 + k);
+    snprintf(dir, sizeof dir, "%s/extracted/romfs/bin/chara/data/item/%s", root && *root ? root : ".", name);
+    float *v;
+    uint32_t *ix, nv, ni;
+    if (!vr_ball_mesh(dir, name, &v, &nv, &ix, &ni)) { VLOG("draw: no ball model %s (the plain ball drawn)\n", name); return NULL; }
+    for (uint32_t i = 0; i < nv; i++) {
+        float r = sqrtf(v[i * 8] * v[i * 8] + v[i * 8 + 1] * v[i * 8 + 1] + v[i * 8 + 2] * v[i * 8 + 2]);
+        if (r > m->radius) m->radius = r;
+    }
+    bool ok = m->radius > 0 && host_buffer(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, v, (size_t)nv * 8 * sizeof(float), &m->vb, &m->vm) &&
+              host_buffer(VK_BUFFER_USAGE_INDEX_BUFFER_BIT, ix, (size_t)ni * 4, &m->ib, &m->im);
+    free(v), free(ix);
+    uint32_t w = 0, h = 0;
+    snprintf(tex, sizeof tex, "%s/%s_obj_alb.bntx", dir, name);
+    uint8_t *blocks = ok ? icon_blocks(tex, &w, &h) : NULL;
+    if (!blocks || !upload(cb, &m->alb, blocks, w, h)) { VLOG("draw: ball model %s not usable\n", name); return NULL; }
+    m->ni = ni, m->ok = true;
+    VLOG("draw: ball model %s (%u vertices, %u triangles, radius %.3f m)\n", name, nv, ni / 3, m->radius);
+    return m;
 }
 
 // The balls into dst (in COLOR_ATTACHMENT_OPTIMAL, as copy_eye leaves it)
@@ -259,11 +354,16 @@ void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, ui
     Icon *ic[12];  // (outside the render pass: a new icon's upload)
     Icon *blank = icon(cb, 0, 0, false);
     if (!blank->ready) return;
-    for (int i = 0; i < n; i++) ic[i] = balls[i].species ? icon(cb, balls[i].species, balls[i].form, balls[i].shiny) : blank;
+    Model *md[12];
+    for (int i = 0; i < n; i++) {
+        ic[i] = balls[i].species ? icon(cb, balls[i].species, balls[i].form, balls[i].shiny) : blank;
+        md[i] = g_mpipe ? model(cb, balls[i].model) : NULL;
+    }
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, g_rp, fb, {{0, 0}, {w, h}}, 0, NULL};
+    VkClearValue clear[2] = {{{{0, 0, 0, 0}}}, {.depthStencil = {0.0f, 0}}};  // (depth reversed: 0 far)
+    VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, g_rp, fb, {{0, 0}, {w, h}}, 2, clear};
     vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe);
     VkViewport v = {0, 0, (float)w, (float)h, 0, 1};
@@ -271,8 +371,35 @@ void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, ui
     vkCmdSetViewport(cb, 0, 1, &v);
     vkCmdSetScissor(cb, 0, 1, &sc);
     static const float up[3] = {0, 1, 0};
-    for (int i = 0; i < n; i++) {
+    float ue[3];
+    inv_rot(s->pose.q, up, ue);
+    bool mp = false;
+    for (int i = 0; i < n; i++) {  // (the models first: their pipeline)
         const VrBall *b = &balls[i];
+        if (!md[i]) continue;
+        float rel[3] = {b->p[0] - s->pose.p[0], b->p[1] - s->pose.p[1], b->p[2] - s->pose.p[2]}, c[3];
+        inv_rot(s->pose.q, rel, c);
+        if (-c[2] < b->r * 1.5f) continue;
+        // (its axes: +y its up, +z where the button faces, +x = y x z; to the eye, scaled to the ball's radius)
+        float Y[3] = {b->up[0], b->up[1], b->up[2]}, Z[3] = {b->face[0], b->face[1], b->face[2]};
+        float X[3] = {Y[1] * Z[2] - Y[2] * Z[1], Y[2] * Z[0] - Y[0] * Z[2], Y[0] * Z[1] - Y[1] * Z[0]}, xe[3], ye[3], ze[3];
+        float k = b->r / md[i]->radius;
+        inv_rot(s->pose.q, X, xe), inv_rot(s->pose.q, Y, ye), inv_rot(s->pose.q, Z, ze);
+        MeshPush p = {{xe[0] * k, ye[0] * k, ze[0] * k, c[0]}, {xe[1] * k, ye[1] * k, ze[1] * k, c[1]}, {xe[2] * k, ye[2] * k, ze[2] * k, c[2]},
+                      {s->rx, s->ry, 0.01f, 0}, {ue[0], ue[1], ue[2], 0}, {b->highlight, ic[i] != blank ? 1.0f : 0.0f, 0, 0}};
+        if (!mp) mp = true, vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_mpipe);
+        VkDescriptorSet sets[2] = {ic[i]->set, md[i]->alb.set};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 2, sets, 0, NULL);
+        vkCmdPushConstants(cb, g_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cb, 0, 1, &md[i]->vb, &zero);
+        vkCmdBindIndexBuffer(cb, md[i]->ib, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cb, md[i]->ni, 1, 0, 0, 0);
+    }
+    if (mp) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe);
+    for (int i = 0; i < n; i++) {  // (the plain balls: no model for them)
+        const VrBall *b = &balls[i];
+        if (md[i]) continue;
         float rel[3] = {b->p[0] - s->pose.p[0], b->p[1] - s->pose.p[1], b->p[2] - s->pose.p[2]}, c[3], u[3], f[3];
         inv_rot(s->pose.q, rel, c);
         if (-c[2] < b->r * 1.5f) continue;  // (behind the eye, or too close to draw)

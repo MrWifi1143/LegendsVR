@@ -431,6 +431,12 @@ static void kind_color(uint32_t item, float c[3]) {  // (Legends: Arceus' balls 
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (k[i].id == item) c[0] = k[i].r, c[1] = k[i].g, c[2] = k[i].b;
 }
+static int ball_model(uint32_t item) {  // (Arceus' ball items -> their model item_100 + k; -1 none)
+    static const uint16_t ids[] = {1710, 1711, 1712, 1713, 1746, 1747, 1748, 1749, 1750, 1785};
+    for (int k = 0; k < 10; k++)
+        if (ids[k] == item) return g_wh ? k : -1;
+    return -1;
+}
 static uint32_t selected_item(void) {  // (the wheel's item: its visible ring +0x664 - 12-byte entries: index, count<<16|id)
     uint64_t w = g_wheel;
     if (!w || !g_wh) return 0;
@@ -466,7 +472,9 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         VrBall *b = &out[n++];
         for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * 0.2f;
         b->p[1] -= 0.62f;
-        b->r = 0.03f;
+        b->up[0] = 0, b->up[1] = 1, b->up[2] = 0;
+        b->model = ball_model(1710);  // (TODO: the ball the Pokemon was caught in)
+        b->r = b->model >= 0 ? 0.035f : 0.03f;
         kind_color(1710, b->top);
         b->highlight = 0;
         b->species = 0;
@@ -481,12 +489,15 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
     for (int h = 0; h < 2 && n < max; h++) {  // (a ball in hand: in the palm, its button ahead)
         if (g_hand[h].state != HOLDING || !s->hand_ok[h]) continue;
         VrBall *b = &out[n++];
-        float off[3] = {0, 0, -0.035f}, o[3], fwd[3] = {0, 0, -1};
+        float off[3] = {0, 0, -0.035f}, o[3], fwd[3] = {0, 0, -1}, upv[3] = {0, 1, 0};
         qrot3(s->hand[h].q, off, o);
         qrot3(s->hand[h].q, fwd, b->face);
+        qrot3(s->hand[h].q, upv, b->up);
         for (int i = 0; i < 3; i++) b->p[i] = s->hand[h].p[i] + o[i];
-        b->r = 0.037f;
-        kind_color(g_hand[h].kind == K_BALL ? selected_item() : 1710, b->top);
+        uint32_t item = g_hand[h].kind == K_BALL ? selected_item() : 1710;
+        b->model = ball_model(item);
+        b->r = b->model >= 0 ? 0.05f : 0.037f;
+        kind_color(item, b->top);
         b->highlight = 0;
         b->species = 0;
         bool sh;
