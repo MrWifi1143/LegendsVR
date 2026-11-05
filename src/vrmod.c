@@ -244,7 +244,9 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
         // the eye's part of the image as many lines as the headset wants: the whole height when the eye is narrower than
         // the image (16:9 and a near-square eye), more when it's wider
         float hy = fmaxf(shot.fov.u, -shot.fov.d);
-        uint32_t want = (uint32_t)(g_rec_h * g_res * (hy > 0 ? shot.ry / hy : 1.0f) + 0.5f);
+        static int es = -1;  // (eye-shaped: the image is the eye's shape, its height the eye's - not first a 16:9 one's)
+        if (es < 0) es = !(getenv("LEGENDSVR_EYE_SHAPED") && atoi(getenv("LEGENDSVR_EYE_SHAPED")) == 0) && vr_api->abi >= 7;
+        uint32_t want = (uint32_t)(g_rec_h * g_res * (hy > 0 && !es ? shot.ry / hy : 1.0f) + 0.5f);
         static uint32_t asked;
         if (!asked || want > asked * 1.03f || want < asked * 0.97f) {
             asked = want;
