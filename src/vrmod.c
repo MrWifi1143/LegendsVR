@@ -252,6 +252,22 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
             VLOG("render height %u (the headset's %u x %.2f)\n", want, g_rec_h, g_res);
         }
     }
+    // Eye-shaped (plugin interface 7; LEGENDSVR_EYE_SHAPED=0: 16:9): the game's image in the eye's own shape - the headset
+    // uses all of it (at 16:9 about half was drawn for nothing: at the Steam Frame's 3053 lines with both eyes, 34.8 ->
+    // 68.6 frames a second) - the window then shows that shape, fitted; the 2D overlay is squeezed in it
+    static int eye_shaped = -1;
+    if (eye_shaped < 0) eye_shaped = !(getenv("LEGENDSVR_EYE_SHAPED") && atoi(getenv("LEGENDSVR_EYE_SHAPED")) == 0);
+    if (eye_shaped && shot.valid && vr_api->abi >= 7 && vr_api->set_render_shape) {
+        float hx = fmaxf(-shot.fov.l, shot.fov.r), hy = fmaxf(shot.fov.u, -shot.fov.d);
+        if (shot.pair) hx = fmaxf(hx, fmaxf(-shot.fov1.l, shot.fov1.r)), hy = fmaxf(hy, fmaxf(shot.fov1.u, -shot.fov1.d));
+        float want = hy > 0 ? hx / hy : 0;
+        static float asked;
+        if (want > 0 && (!asked || fabsf(want - asked) > 0.02f * asked)) {
+            asked = want;
+            vr_api->set_render_shape(want);
+            VLOG("render shape %.3f (the eye's)\n", want);
+        }
+    }
     if (g_log_from && present >= g_log_from && present <= g_log_from + 16)  // LEGENDSVR_LOG_EYES=<present>
         VLOG("present %llu: drew the setup of %llu (eye %d%s, its field of view's tangents l %.3f r %.3f u %.3f d %.3f, drawn %.3f x %.3f), image %ux%u\n",
              (unsigned long long)present, (unsigned long long)vr_camera_drawn(), shot.valid ? shot.eye : -2, shot.pair ? " + 1" : "",
@@ -520,6 +536,20 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     }
     XrSystemProperties sp = {XR_TYPE_SYSTEM_PROPERTIES};
     if (XR_OK(xrGetSystemProperties(g_inst, g_system, &sp))) VLOG("headset: %s\n", sp.systemName);
+    {   // the headset's eye size, asked for at once: a recomp that fixes its screen size when the game starts (Legends Z-A)
+        // takes it from there; others follow frame_shot's finer request later
+        XrViewConfigurationView vc[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+        uint32_t nv = 0;
+        const char *es = getenv("LEGENDSVR_EYE_SHAPED");
+        if (XR_SUCCEEDED(xrEnumerateViewConfigurationViews(g_inst, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &nv, vc)) && nv &&
+            vc[0].recommendedImageRectHeight) {
+            uint32_t h = (uint32_t)(vc[0].recommendedImageRectHeight * g_res + 0.5f);
+            if (api->abi >= 2 && api->set_render_height && g_res > 0) api->set_render_height(h);
+            if (api->abi >= 7 && api->set_render_shape && !(es && atoi(es) == 0))
+                api->set_render_shape((float)vc[0].recommendedImageRectWidth / (float)vc[0].recommendedImageRectHeight);
+            VLOG("eyes %ux%u: render height %u asked for at start\n", vc[0].recommendedImageRectWidth, vc[0].recommendedImageRectHeight, h);
+        }
+    }
     xrGetInstanceProcAddr(g_inst, "xrGetVulkanInstanceExtensionsKHR", (PFN_xrVoidFunction *)&pGetInstExt);
     xrGetInstanceProcAddr(g_inst, "xrGetVulkanDeviceExtensionsKHR", (PFN_xrVoidFunction *)&pGetDevExt);
     xrGetInstanceProcAddr(g_inst, "xrGetVulkanGraphicsDeviceKHR", (PFN_xrVoidFunction *)&pGetDevice);

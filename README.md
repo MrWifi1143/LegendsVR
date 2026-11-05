@@ -74,6 +74,7 @@ no lag on quick moves), and a tracked hand sits at your real wrist, so it shows 
 | `LEGENDSVR_BODY_TURN` | 70 | degrees the chest may turn toward your view (0: never) |
 | `LEGENDSVR_ARM_SCALE` | 1 | your hands' distance from your head x this (1: where your hands really are; 0: scaled to the character's arm over an adult's, 0.62 m) |
 | `LEGENDSVR_RESOLUTION` | 1 | the render height x this of the headset's recommended eye height (0: the game's own setting) |
+| `LEGENDSVR_EYE_SHAPED` | 1 | 0: the game's image 16:9 (the desktop window normal; about half of it drawn for nothing) |
 | `LEGENDSVR_WRIST_OFFSET` | 0.07 | meters from where the controller is held back to the wrist |
 | `LEGENDSVR_PALM_OFFSET` | 0.025 | meters from the handle's middle (the grip pose) to the hand, toward its back |
 | `LEGENDSVR_PAIRS` | 1 | 0: one eye per frame, alternating (as with a recomp before plugin interface 6) |
@@ -105,9 +106,11 @@ chain (LZ&A Recomp after 2026-11-04): an older one runs its own mouse-look hook 
 Other controllers get SteamVR's remapping of one of these. Your gamepad and keyboard still work alongside.
 
 **Sharp in the headset.** The game renders as many lines as the headset recommends for an eye (SteamVR's resolution
-slider changes that; `LEGENDSVR_RESOLUTION` scales it, 0: the game's Internal resolution setting instead). That's a
-big image (the Steam Frame asks for 3052 lines: 5426 x 3052 at 16:9): lower it if the frame rate drops, since each eye
-gets every other frame.
+slider changes that; `LEGENDSVR_RESOLUTION` scales it, 0: the game's Internal resolution setting instead), in the eye's
+own near-square shape (plugin interface 7) - the headset uses all of it. At the Steam Frame's 3052 lines with both eyes
+drawn that's twice the frame rate of a 16:9 image (Legends: Arceus, Jubilife: 68.6 vs 34.8 a second on an RTX 4090 -
+the GPU is what limits VR there: lower SteamVR's resolution for 90). The desktop window shows the eye's image fitted
+(narrower than 16:9, the HUD squeezed); `LEGENDSVR_EYE_SHAPED=0`: 16:9 again.
 
 **The desktop window stays normal.** The game draws its usual 16:9 image, undistorted, with the eye's full height and
 a wider view across (a headset's eye is nearly square); the headset is given just the part its eye sees (about the
