@@ -84,8 +84,8 @@ no lag on quick moves), and a tracked hand sits at your real wrist, so it shows 
 **The Poké Ball belt (prototype, Legends: Arceus).** Reach to your hip and squeeze the grip: a ball is in your hand.
 Throw it - the swing starts the game's throw, and the ball flies the way your hand went, faster or slower with how hard
 you threw (0.6x to 1.4x the game's own). Which ball or Pokémon is the one the game has selected (the d-pad as ever).
-Not yet: the ball still leaves from where the game's own hand is, not yours; with Touch / Index controllers the grip is
-also the game's L / R. `LEGENDSVR_BELT=0`: off.
+The controller buzzes as you take the ball and as you throw. Not yet: the ball still leaves from where the game's own
+hand is, not yours. `LEGENDSVR_BELT=0`: off.
 
 **Snap turning.** A flick of the right controller's stick across turns your view 30° at once (both games): the world never slides past you, which is what makes smooth turning sickening. It turns the
 game's own camera, so walking follows. Your gamepad's stick still turns it smoothly. Needs a recomp whose plugin hooks
