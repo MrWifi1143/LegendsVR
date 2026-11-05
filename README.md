@@ -87,6 +87,7 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 | `LEGENDSVR_PALM_OFFSET` | 0.025 | meters from the handle's middle (the grip pose) to the hand, toward its back |
 | `LEGENDSVR_PAIRS` | 1 | 0: one eye per frame, alternating (as with a recomp before plugin interface 6) |
 | `LEGENDSVR_BELT` | 1 | 0: no Poké Ball belt |
+| `LEGENDSVR_AIM_ASSIST` | 20 | belt: a throw within this many degrees of the game's aim (its ZL lock on a Pokémon) takes the game's direction (0: never) |
 | `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
 | `LEGENDSVR_SNAP_DEG` | 30 | degrees a snap turn turns |
 | `LEGENDSVR_CUTSCENE` | screen | cutscenes and talks on the virtual screen, the game's own camera (`follow`: head-tracked from your character's eyes) |
@@ -94,7 +95,8 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 
 **The Poké Ball belt (prototype, Legends: Arceus).** Reach to your hip and squeeze the grip: a ball is in your hand.
 Throw it - the swing starts the game's throw, and the ball flies the way your hand went, faster or slower with how hard
-you threw (0.6x to 1.4x the game's own). Which ball or Pokémon is the one the game has selected (the d-pad as ever).
+you threw (0.6x to 1.4x the game's own); thrown within 20° of where the game aims (lock on with ZL), it takes the game's
+aim. Which ball or Pokémon is the one the game has selected (the d-pad as ever).
 The controller buzzes as you take the ball and as you throw, and the hand closes around the ball until you do. Not yet: the ball still leaves from where the game's own
 hand is, not yours. `LEGENDSVR_BELT=0`: off.
 

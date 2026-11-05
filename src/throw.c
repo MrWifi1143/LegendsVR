@@ -22,6 +22,7 @@
 
 static bool g_on = true;
 static bool g_hooked;
+static float g_assist = 20.0f;  // LEGENDSVR_AIM_ASSIST (degrees; 0: the hand's way always)
 static const uint64_t k_vel_get = 0x7002adbce0ull, k_vel_from = 0x7001a71b9cull;  // (Legends: Arceus 1.1.1)
 
 typedef struct { float x, y, z; } T3;
@@ -129,10 +130,17 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
     pthread_mutex_lock(&g_lock);
     if (fresh && g_pending.armed && vr_present_count <= g_pending.until) {
         float gx = VREG_F(c, 0, 0), gy = VREG_F(c, 0, 1), gz = VREG_F(c, 0, 2);
-        float sp = sqrtf(gx * gx + gy * gy + gz * gz) * g_pending.scale;
-        VREG_F(c, 0, 0) = g_pending.dir.x * sp, VREG_F(c, 0, 1) = g_pending.dir.y * sp, VREG_F(c, 0, 2) = g_pending.dir.z * sp;
-        VLOG("belt: thrown - the game's %.1f %.1f %.1f, the hand's way %.1f %.1f %.1f (x%.2f)\n", gx, gy, gz, VREG_F(c, 0, 0),
-             VREG_F(c, 0, 1), VREG_F(c, 0, 2), g_pending.scale);
+        float gl = sqrtf(gx * gx + gy * gy + gz * gz), sp = gl * g_pending.scale;
+        T3 d = g_pending.dir;
+        // aim assist: a swing within LEGENDSVR_AIM_ASSIST degrees of where the game aims (its lock on a Pokemon with ZL,
+        // or the view) takes the game's direction - its aim is what catching is tuned for
+        float cosang = gl > 0 ? (d.x * gx + d.y * gy + d.z * gz) / gl : -1;
+        bool assisted = g_assist > 0 && cosang > cosf(g_assist * 3.14159265f / 180.0f);
+        if (assisted) d = (T3){gx / gl, gy / gl, gz / gl};
+        VREG_F(c, 0, 0) = d.x * sp, VREG_F(c, 0, 1) = d.y * sp, VREG_F(c, 0, 2) = d.z * sp;
+        VLOG("belt: thrown - the game's %.1f %.1f %.1f, %s %.1f %.1f %.1f (x%.2f, %.0f degrees off)\n", gx, gy, gz,
+             assisted ? "its aim (assisted)" : "the hand's way", VREG_F(c, 0, 0), VREG_F(c, 0, 1), VREG_F(c, 0, 2), g_pending.scale,
+             acosf(fminf(fmaxf(cosang, -1.0f), 1.0f)) * 57.29578f);
         g_pending.armed = false;
     }
     pthread_mutex_unlock(&g_lock);
@@ -142,6 +150,7 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
 void vr_throw_install(uint64_t title_id) {
     const char *e = getenv("LEGENDSVR_BELT");
     if (e && !strcmp(e, "0")) g_on = false;
+    if ((e = getenv("LEGENDSVR_AIM_ASSIST"))) g_assist = (float)atof(e);
     if (!g_on || title_id != 0x01001F5010DFA000ull) return;  // (Legends: Arceus only, for now)
     vr_api->register_fnhook(k_vel_get, vel_hook);
     g_hooked = true;
