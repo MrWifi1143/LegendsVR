@@ -547,6 +547,19 @@ static uint32_t selected_item(void) {  // (the wheel's item: its visible ring +0
     }
     return 0;
 }
+// Z-A's picked ball (the aim's picker, ZR held: Left / Right; kept when it closes): the item id in a singleton's +0x40,
+// [0x700610db60] while the u32 at 0x700610dc00 is set (2.0.2: written by 0x70002bb7dc from the picker's item list
+// +0x50 at its index +0x4c) -> its ball number (1..16 the item ids, the Apricorns 492..499 17..24, Dream 25, Beast 26);
+// 0 none
+static int za_selected_ball(void) {
+    if (!*(const uint32_t *)(uintptr_t)0x700610dc00ull) return 0;
+    uint64_t o = *(const uint64_t *)(uintptr_t)0x700610db60ull;
+    if (!gptr(o)) return 0;
+    uint32_t item = *(const uint32_t *)(uintptr_t)(o + 0x40);
+    if (item >= 1 && item <= 16) return (int)item;
+    if (item >= 492 && item <= 499) return (int)item - 492 + 17;
+    return item == 576 ? 25 : item == 851 ? 26 : 0;
+}
 static void qrot3(const float q[4], const float v[3], float o[3]) {
     float x = q[0], y = q[1], z = q[2], w = q[3];
     float tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
@@ -601,7 +614,8 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         qrot3(s->hand[h].q, upv, b->up);
         for (int i = 0; i < 3; i++) b->p[i] = s->hand[h].p[i] + o[i];
         uint32_t item = g_hand[h].kind == K_BALL ? selected_item() : 1710;
-        b->model = g_za ? 14 : ball_model(item);  // (Z-A: the picker's kind not known - its Poke Ball)
+        int zb = g_za && g_hand[h].kind == K_BALL ? za_selected_ball() : 0;
+        b->model = g_za ? (zb ? 10 + zb : 14) : ball_model(item);  // (Z-A: the picker's ball, else its Poke Ball)
         b->species = 0;
         bool sh;
         int ball = 28;
