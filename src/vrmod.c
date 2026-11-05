@@ -491,7 +491,10 @@ static void *xr_thread(void *arg) {
                 quad.subImage.swapchain = e0->sc;
                 quad.subImage.imageRect = (XrRect2Di){{0, 0}, {(int32_t)e0->w, (int32_t)e0->h}};
                 quad.pose = (XrPosef){{0, 0, 0, 1}, {0, 0, -g_distance}};
-                quad.size = (XrExtent2Df){g_screen_w, g_screen_w * (float)e0->h / (float)e0->w};
+                {   // (a 16:9 screen LEGENDSVR_SCREEN_M wide; a narrower image - the eye's shape - as tall, narrower: not a wall)
+                    float a = (float)e0->w / (float)e0->h, hgt = a >= 16.0f / 9.0f ? g_screen_w / a : g_screen_w * 9.0f / 16.0f;
+                    quad.size = (XrExtent2Df){hgt * a, hgt};
+                }
                 layers[nl++] = (const XrCompositionLayerBaseHeader *)&quad;
                 g_n_quad++;
             }
