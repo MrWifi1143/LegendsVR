@@ -585,7 +585,7 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     xrGetInstanceProcAddr(g_inst, "xrGetVulkanGraphicsRequirementsKHR", (PFN_xrVoidFunction *)&pGetReq);
     uint64_t title = api->title_id();
     g_camera = vr_camera_install(title);
-    if (g_camera) vr_throw_install(title);
+    if (g_camera) vr_throw_install(title), vr_realball_install(title);
     VLOG("title %016llx: %s\n", (unsigned long long)title, g_camera ? "head-tracked camera" : "cinema mode (virtual screen)");
     hooks->vk_instance_extensions = hook_instance_ext;
     hooks->vk_physical_device = hook_physical_device;

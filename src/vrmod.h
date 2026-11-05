@@ -119,6 +119,9 @@ typedef struct {
     float feet[3];                // (the player's, from the game)
 } VrThrowIn;
 void vr_throw_install(uint64_t title_id);
+bool vr_throw_head(float head[3], float fwd[3]);  // (throw.c: the head in the game's world, its level forward)
+void vr_realball_install(uint64_t title_id);       // (realball.c: the game's own balls placed in the world - Arceus)
+void vr_realball_want(int n, const float (*pos)[3]);  // (n balls wanted, each at pos[i] - the game's world)
 void vr_throw_update(const VrThrowIn *in);
 uint64_t vr_throw_buttons(void);  // (input.c: the game's buttons the belt holds)
 uint64_t vr_throw_mask(void);     // (input.c: and those it keeps from the game)

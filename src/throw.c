@@ -128,7 +128,7 @@ static struct {
     volatile bool belt;    // (the grip at the belt or a ball in hand: its L / R kept from the game)
 } g_hand[2];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static T3 g_last_head, g_last_feet;  // (research log)
+static T3 g_last_head, g_last_feet, g_last_fwd;  // (research log; realball.c's test placement)
 static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, used; T3 hand; bool have_hand; } g_pending;  // (the next new ball
 // takes this; id: the throw it is for, used: the last throw a ball took - one ball a throw)
 
@@ -197,7 +197,7 @@ bool vr_throw_stick(int h, float x) {
 void vr_throw_update(const VrThrowIn *in) {
     if (!g_on || !g_hooked) return;
     float m = in->scale > 0 ? in->scale : 1;  // (world units per meter)
-    g_last_head = t3(in->head), g_last_feet = t3(in->feet);
+    g_last_head = t3(in->head), g_last_feet = t3(in->feet), g_last_fwd = t3(in->forward);
     for (int h = 0; h < 2; h++) {
         typeof(g_hand[0]) *s = &g_hand[h];
         if (!in->hand_valid[h]) { s->state = IDLE, s->have_prev = false, s->acc_dt = 0; continue; }
@@ -672,4 +672,12 @@ void vr_throw_install(uint64_t title_id) {
         VLOG("belt: your party's balls around your waist, an empty ball over your %s shoulder (its stick picks the kind)\n",
              g_dom ? "right" : "left");
     } else VLOG("belt: reach to your hip and squeeze the grip for a ball, throw it\n");
+}
+
+// The head's last place in the game's world and where it looks (level) - false before the first camera update
+bool vr_throw_head(float head[3], float fwd[3]) {
+    if (g_last_head.x == 0 && g_last_head.y == 0 && g_last_head.z == 0) return false;
+    head[0] = g_last_head.x, head[1] = g_last_head.y, head[2] = g_last_head.z;
+    fwd[0] = g_last_fwd.x, fwd[1] = g_last_fwd.y, fwd[2] = g_last_fwd.z;
+    return true;
 }

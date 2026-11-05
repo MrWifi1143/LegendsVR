@@ -1,0 +1,145 @@
+// Real Poke Balls in the world (Legends: Arceus 1.1.1): the game's own ball objects - drawn, lit, shadowed - placed
+// where the mod wants them (the belt's party balls, the ball in hand), instead of drawn over the image.
+//
+// The player's throw component keeps one spare ball ready (built by 0x7001a8dc64(spawner, owner, owner ref, params,
+// 1), called every frame; the item ball's spawner is the component's +0x2f0, from 0x7001a8c504): state +0 2 = ready,
+// the ball = [[spawner+0x1e0]+0x18] - 0x50 (class vtable 0x7004137538). Taking one:
+//   launch 0x7001a748b0(ball, {+0 position, +0x10 rotation, +0x30 speeds, +0x40 0.04 0.01 0.444}, 4, 1),
+//   release the spawner 0x7001a91e50(spawner) - it builds itself a new spare (no item is used: the count is the
+//   throw's, at ZR) -, show it 0x7001a76b84(ball, 1) (what the aim does at ZR; 0 hides).
+// Then each step its flight step's velocity setter 0x7002adb28c (from 0x7001a71bf8; x19 = the ball, x1 = the velocity
+// on the stack) steers it to its place - the position from the body's transform getter 0x7002adbdc4 - and its life
+// counter (the u16 at [ball+0x5f0]+0x1f0, down from 900) is kept full. Research: claude-handoff/vr-kit/inworld.
+// LEGENDSVR_REALBALL_TEST=<n>: n balls side by side 1.2 m before your eyes (a test).
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "vrmod.h"
+
+#define XREG(c, i) (((uint64_t *)(c))[i])
+#define VREG_F(c, n, k) (((float *)((uint8_t *)(c) + 512 + 16 * (n)))[k])
+
+#define RB_SPAWN 0x7001a8dc64ull       // (the throw component's per-frame spare call)
+#define RB_SPAWN_ITEM_LR 0x7001a8c508ull
+#define RB_LAUNCH 0x7001a748b0ull
+#define RB_RELEASE 0x7001a91e50ull
+#define RB_SHOW 0x7001a76b84ull
+#define RB_VEL_SET 0x7002adb28cull
+#define RB_VEL_SET_LR 0x7001a71bfcull
+#define RB_BODY_XFORM 0x7002adbdc4ull
+#define RB_BALL_VT 0x7004137538ull
+#define RB_MAX 8
+
+static bool g_on;
+static pthread_mutex_t g_lk = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t ball; float tg[3]; } g_b[RB_MAX];
+static int g_nb;                 // (balls taken)
+static int g_want;               // (balls wanted)
+static float g_want_pos[RB_MAX][3];
+static int g_test;
+static float g_params[0x40];     // (launch params: guest-readable - the plugin's memory is the guest's)
+
+static bool gp(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
+static uint64_t rd64(uint64_t a) { return *(const uint64_t *)(uintptr_t)a; }
+
+void vr_realball_want(int n, const float (*pos)[3]) {
+    if (n > RB_MAX) n = RB_MAX;
+    pthread_mutex_lock(&g_lk);
+    g_want = n;
+    for (int i = 0; i < n; i++) memcpy(g_want_pos[i], pos[i], 12);
+    pthread_mutex_unlock(&g_lk);
+}
+
+static void call(struct Cpu *c, uint64_t fn, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3) {
+    XREG(c, 0) = x0, XREG(c, 1) = x1, XREG(c, 2) = x2, XREG(c, 3) = x3;
+    vr_api->guest_call(c, fn);
+}
+
+// the throw component's spare call (a game thread): after the game's, a ready spare is ours when one more is wanted
+static int spawn_hook(struct Cpu *c, uint64_t addr) {
+    if (XREG(c, 30) != RB_SPAWN_ITEM_LR) return 0;
+    uint64_t sp = XREG(c, 0);
+    vr_api->call_original(c, addr);
+    if (g_test) {  // (the test placement: n balls side by side, 1.2 m before your eyes, 0.2 m below them - set once)
+        float h[3], f[3];
+        static bool placed;
+        if (!placed && vr_throw_head(h, f)) {
+            float fl = sqrtf(f[0] * f[0] + f[2] * f[2]), pos[RB_MAX][3];
+            if (fl > 0.1f) {
+                for (int i = 0; i < g_test && i < RB_MAX; i++) {
+                    float side = 0.35f * ((float)i - (float)(g_test - 1) / 2);
+                    pos[i][0] = h[0] + f[0] / fl * 1.2f - f[2] / fl * side, pos[i][1] = h[1] - 0.2f, pos[i][2] = h[2] + f[2] / fl * 1.2f + f[0] / fl * side;
+                }
+                vr_realball_want(g_test, (const float (*)[3])pos);
+                placed = true;
+            }
+        }
+    }
+    pthread_mutex_lock(&g_lk);
+    for (int i = 0; i < g_nb; i++)  // (one the game destroyed: forgotten)
+        if (!gp(g_b[i].ball) || rd64(g_b[i].ball) != RB_BALL_VT) {
+            VLOG("realball: ball %d gone\n", i);
+            g_b[i] = g_b[--g_nb], i--;
+        }
+    for (int i = 0; i < g_nb && i < g_want; i++) memcpy(g_b[i].tg, g_want_pos[i], 12);
+    int need = g_nb < g_want ? g_nb : -1;
+    float tg[3];
+    if (need >= 0) memcpy(tg, g_want_pos[need], 12);
+    pthread_mutex_unlock(&g_lk);
+    if (need < 0 || !gp(sp) || *(const uint32_t *)(uintptr_t)sp != 2) return 1;
+    uint64_t ref = rd64(sp + 0x1e0), m = gp(ref) ? rd64(ref + 0x18) : 0, ball = m > 0x50 ? m - 0x50 : 0;
+    if (!gp(ball) || rd64(ball) != RB_BALL_VT) return 1;
+    uint8_t save[1024];
+    memcpy(save, c, sizeof save);
+    memset(g_params, 0, sizeof g_params);
+    g_params[0] = tg[0], g_params[1] = tg[1], g_params[2] = tg[2], g_params[7] = 1;  // (+0 position, +0x10 rotation 0 0 0 1)
+    g_params[12] = 1, g_params[13] = 1, g_params[16] = 0.04f, g_params[17] = 0.01f, g_params[18] = 0.444f;
+    call(c, RB_LAUNCH, ball, (uint64_t)(uintptr_t)g_params, 4, 1);
+    call(c, RB_RELEASE, sp, 0, 0, 0);
+    call(c, RB_SHOW, ball, 1, 0, 0);
+    memcpy(c, save, sizeof save);
+    pthread_mutex_lock(&g_lk);
+    if (g_nb < RB_MAX) g_b[g_nb].ball = ball, memcpy(g_b[g_nb].tg, tg, 12), g_nb++;
+    pthread_mutex_unlock(&g_lk);
+    VLOG("realball: ball %d (%llx) placed at %.2f %.2f %.2f\n", g_nb - 1, (unsigned long long)ball, tg[0], tg[1], tg[2]);
+    return 1;
+}
+
+// a ball's flight step setting its velocity: ours steered to their places, kept alive
+static int vel_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (XREG(c, 30) != RB_VEL_SET_LR || !gp(XREG(c, 1))) return 0;
+    uint64_t ball = XREG(c, 19);
+    float tg[3];
+    int k = -1;
+    pthread_mutex_lock(&g_lk);
+    for (int i = 0; i < g_nb; i++) if (g_b[i].ball == ball) k = i, memcpy(tg, g_b[i].tg, 12);
+    pthread_mutex_unlock(&g_lk);
+    if (k < 0) return 0;
+    uint64_t life = rd64(ball + 0x5f0);
+    if (gp(life)) *(uint16_t *)(uintptr_t)(life + 0x1f0) = 900;
+    float *q = (float *)(uintptr_t)XREG(c, 1);
+    uint8_t save[1024];
+    memcpy(save, c, sizeof save);
+    vr_api->guest_call(c, RB_BODY_XFORM);  // (x0: the body, as the setter got it)
+    float p[3] = {VREG_F(c, 0, 0), VREG_F(c, 0, 1), VREG_F(c, 0, 2)};
+    memcpy(c, save, sizeof save);
+    if (!(isfinite(p[0]) && isfinite(p[1]) && isfinite(p[2]))) return 0;
+    const float dt = 1.0f / 60, k_gain = 0.3f;
+    for (int i = 0; i < 3; i++) q[i] = (tg[i] - p[i]) / dt * k_gain + (i == 1 ? 9.8f * dt : 0);
+    return 0;  // (the setter runs with it)
+}
+
+void vr_realball_install(uint64_t title_id) {
+    if (title_id != 0x01001F5010DFA000ull || !vr_api->guest_call || vr_api->abi < 4) return;
+    const char *e = getenv("LEGENDSVR_REALBALL_TEST");
+    g_test = e ? atoi(e) : 0;
+    if (!g_test) return;  // (only the test for now - the belt asks once it's ready)
+    g_on = true;
+    vr_api->register_fnhook(RB_SPAWN, spawn_hook);
+    vr_api->register_fnhook(RB_VEL_SET, vel_hook);
+    VLOG("realball: on (test: %d balls)\n", g_test);
+}
