@@ -96,8 +96,9 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 
 **The Poké Ball belt (prototype).** In Legends: Arceus:
 - **Your team on your belt:** a ball for each Pokémon in your party around your waist, from your dominant side (party 1)
-  across the front (30° apart), its Pokémon's icon on top (the game's own, read from `extracted/romfs`); the one your
-  hand can take glows. Squeeze the grip near one and throw it: that Pokémon is sent out.
+  across the front (30° apart), each the game's own model of the ball its Pokémon was caught in, with a streak of paint in
+  that Pokémon's color (the color its icon shows most; `belt_marks = icon` for the icon instead, `both`, `none`); the
+  one your hand can take glows. Squeeze the grip near one and throw it: that Pokémon is sent out.
 - **Calling it back:** grab its ball again, point it ahead, hold the trigger and flick your wrist back.
 - **An empty ball over your shoulder:** reach over your dominant hand's shoulder and squeeze; while you hold it, flick that
   hand's stick sideways for the next / last kind of ball (the stick doesn't snap turn then; the ball in your hand takes

@@ -38,14 +38,23 @@ typedef struct {
     VkImageView view;
     VkDescriptorSet set;
     uint32_t w, h;
+    bool has_paint;
+    float paint[3];  // (the color it shows most - the belt's paint streak)
 } Icon;
 static Icon g_icons[24];  // (slot 0: the blank one - no icon)
 
 typedef struct { float c_r[4], up[4], face[4], tn[4], top[4]; } Push;
-typedef struct { float r0[4], r1[4], r2[4], tn[4], up[4], misc[4]; } MeshPush;
+typedef struct { float r0[4], r1[4], r2[4], tn[4], up[4], misc[4], paint[4]; } MeshPush;
 static uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want);
 
-void vr_draw_init(VkDevice dev, VkPhysicalDevice pd, VkQueue queue) { g_dev = dev, g_pd = pd, g_queue = queue; }
+// LEGENDSVR_BELT_MARKS (belt_marks): a party ball's mark - "paint" (the default: a streak of the color its Pokemon's
+// icon shows most), "icon" (the icon on top), "both", "none"
+static int g_marks = 2;  // (1 the icon, 2 the paint)
+void vr_draw_init(VkDevice dev, VkPhysicalDevice pd, VkQueue queue) {
+    g_dev = dev, g_pd = pd, g_queue = queue;
+    const char *e = getenv("LEGENDSVR_BELT_MARKS");
+    if (e) g_marks = !strcmp(e, "icon") ? 1 : !strcmp(e, "both") ? 3 : !strcmp(e, "none") ? 0 : 2;
+}
 
 static VkShaderModule module(const uint32_t *code, size_t bytes) {
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, bytes, code};
@@ -292,6 +301,7 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
             blocks = icon_blocks(path, &w, &h);
         }
         if (!blocks) { VLOG("draw: no icon for species %d form %d\n", sp, form); return &g_icons[0]; }
+        c->has_paint = vr_icon_color(blocks, w, h, c->paint);
     } else blocks = calloc(1, 16);  // (a blank: one BC7 block of zeros - transparent)
     if (!upload(cb, c, blocks, w, h)) return &g_icons[0];
     if (sp) VLOG("draw: icon of species %d%s (%ux%u)\n", sp, shiny ? " (shiny)" : "", w, h);
@@ -386,7 +396,9 @@ void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, ui
         float k = b->r / md[i]->radius;
         inv_rot(s->pose.q, X, xe), inv_rot(s->pose.q, Y, ye), inv_rot(s->pose.q, Z, ze);
         MeshPush p = {{xe[0] * k, ye[0] * k, ze[0] * k, c[0]}, {xe[1] * k, ye[1] * k, ze[1] * k, c[1]}, {xe[2] * k, ye[2] * k, ze[2] * k, c[2]},
-                      {s->rx, s->ry, 0.01f, 0}, {ue[0], ue[1], ue[2], 0}, {b->highlight, ic[i] != blank ? 1.0f : 0.0f, 0, 0}};
+                      {s->rx, s->ry, 0.01f, 0}, {ue[0], ue[1], ue[2], 0},
+                      {b->highlight, ic[i] != blank && (g_marks & 1) ? 1.0f : 0.0f, ic[i] != blank && ic[i]->has_paint && (g_marks & 2) ? 1.0f : 0.0f, 0},
+                      {ic[i]->paint[0], ic[i]->paint[1], ic[i]->paint[2], 1}};
         if (!mp) mp = true, vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_mpipe);
         VkDescriptorSet sets[2] = {ic[i]->set, md[i]->alb.set};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 2, sets, 0, NULL);

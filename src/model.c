@@ -147,3 +147,146 @@ bool vr_ball_mesh(const char *dir, const char *name, float **verts, uint32_t *nv
     if (!ok || !*nv || !*ni) { free(*verts), free(*idx); *verts = NULL, *idx = NULL, *nv = *ni = 0; return false; }
     return true;
 }
+
+// ---- BC7 decoding (all eight modes; as Legends Studio's texture.cpp): the paint streak's color comes from the icon
+typedef struct { const uint8_t *b; int pos; } Bits;
+static uint32_t bits_get(Bits *r, int n) {
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++, r->pos++) v |= (uint32_t)((r->b[r->pos >> 3] >> (r->pos & 7)) & 1) << i;
+    return v;
+}
+static const uint16_t part2[64] = {
+    0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80, 0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000,
+    0xF710, 0x008E, 0x7100, 0x08CE, 0x008C, 0x7310, 0x3100, 0x8CCE, 0x088C, 0x3110, 0x6666, 0x366C, 0x17E8, 0x0FF0, 0x718E, 0x399C,
+    0xaaaa, 0xf0f0, 0x5a5a, 0x33cc, 0x3c3c, 0x55aa, 0x9696, 0xa55a, 0x73ce, 0x13c8, 0x324c, 0x3bdc, 0x6996, 0xc33c, 0x9966, 0x0660,
+    0x0272, 0x04e4, 0x4e40, 0x2720, 0xc936, 0x936c, 0x39c6, 0x639c, 0x9336, 0x9cc6, 0x817e, 0xe718, 0xccf0, 0x0fcc, 0x7744, 0xee22};
+
+static const uint8_t part3[64][16] = {
+    {0,0,1,1,0,0,1,1,0,2,2,1,2,2,2,2},{0,0,0,1,0,0,1,1,2,2,1,1,2,2,2,1},{0,0,0,0,2,0,0,1,2,2,1,1,2,2,1,1},{0,2,2,2,0,0,2,2,0,0,1,1,0,1,1,1},
+    {0,0,0,0,0,0,0,0,1,1,2,2,1,1,2,2},{0,0,1,1,0,0,1,1,0,0,2,2,0,0,2,2},{0,0,2,2,0,0,2,2,1,1,1,1,1,1,1,1},{0,0,1,1,0,0,1,1,2,2,1,1,2,2,1,1},
+    {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2},{0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2},{0,0,0,0,1,1,1,1,2,2,2,2,2,2,2,2},{0,0,1,2,0,0,1,2,0,0,1,2,0,0,1,2},
+    {0,1,1,2,0,1,1,2,0,1,1,2,0,1,1,2},{0,1,2,2,0,1,2,2,0,1,2,2,0,1,2,2},{0,0,1,1,0,1,1,2,1,1,2,2,1,2,2,2},{0,0,1,1,2,0,0,1,2,2,0,0,2,2,2,0},
+    {0,0,0,1,0,0,1,1,0,1,1,2,1,1,2,2},{0,1,1,1,0,0,1,1,2,0,0,1,2,2,0,0},{0,0,0,0,1,1,2,2,1,1,2,2,1,1,2,2},{0,0,2,2,0,0,2,2,0,0,2,2,1,1,1,1},
+    {0,1,1,1,0,1,1,1,0,2,2,2,0,2,2,2},{0,0,0,1,0,0,0,1,2,2,2,1,2,2,2,1},{0,0,0,0,0,0,1,1,0,1,2,2,0,1,2,2},{0,0,0,0,1,1,0,0,2,2,1,0,2,2,1,0},
+    {0,1,2,2,0,1,2,2,0,0,1,1,0,0,0,0},{0,0,1,2,0,0,1,2,1,1,2,2,2,2,2,2},{0,1,1,0,1,2,2,1,1,2,2,1,0,1,1,0},{0,0,0,0,0,1,1,0,1,2,2,1,1,2,2,1},
+    {0,0,2,2,1,1,0,2,1,1,0,2,0,0,2,2},{0,1,1,0,0,1,1,0,2,0,0,2,2,2,2,2},{0,0,1,1,0,1,2,2,0,1,2,2,0,0,1,1},{0,0,0,0,2,0,0,0,2,2,1,1,2,2,2,1},
+    {0,0,0,0,0,0,0,2,1,1,2,2,1,2,2,2},{0,2,2,2,0,0,2,2,0,0,1,2,0,0,1,1},{0,0,1,1,0,0,1,2,0,0,2,2,0,2,2,2},{0,1,2,0,0,1,2,0,0,1,2,0,0,1,2,0},
+    {0,0,0,0,1,1,1,1,2,2,2,2,0,0,0,0},{0,1,2,0,1,2,0,1,2,0,1,2,0,1,2,0},{0,1,2,0,2,0,1,2,1,2,0,1,0,1,2,0},{0,0,1,1,2,2,0,0,1,1,2,2,0,0,1,1},
+    {0,0,1,1,1,1,2,2,2,2,0,0,0,0,1,1},{0,1,0,1,0,1,0,1,2,2,2,2,2,2,2,2},{0,0,0,0,0,0,0,0,2,1,2,1,2,1,2,1},{0,0,2,2,1,1,2,2,0,0,2,2,1,1,2,2},
+    {0,0,2,2,0,0,1,1,0,0,2,2,0,0,1,1},{0,2,2,0,1,2,2,1,0,2,2,0,1,2,2,1},{0,1,0,1,2,2,2,2,2,2,2,2,0,1,0,1},{0,0,0,0,2,1,2,1,2,1,2,1,2,1,2,1},
+    {0,1,0,1,0,1,0,1,0,1,0,1,2,2,2,2},{0,2,2,2,0,1,1,1,0,2,2,2,0,1,1,1},{0,0,0,2,1,1,1,2,0,0,0,2,1,1,1,2},{0,0,0,0,2,1,1,2,2,1,1,2,2,1,1,2},
+    {0,2,2,2,0,1,1,1,0,1,1,1,0,2,2,2},{0,0,0,2,1,1,1,2,1,1,1,2,0,0,0,2},{0,1,1,0,0,1,1,0,0,1,1,0,2,2,2,2},{0,0,0,0,0,0,0,0,2,1,1,2,2,1,1,2},
+    {0,1,1,0,0,1,1,0,2,2,2,2,2,2,2,2},{0,0,2,2,0,0,1,1,0,0,1,1,0,0,2,2},{0,0,2,2,1,1,2,2,1,1,2,2,0,0,2,2},{0,0,0,0,0,0,0,0,0,0,0,0,2,1,1,2},
+    {0,0,0,2,0,0,0,1,0,0,0,2,0,0,0,1},{0,2,2,2,1,2,2,2,0,2,2,2,1,2,2,2},{0,1,0,1,2,2,2,2,2,2,2,2,2,2,2,2},{0,1,1,1,2,0,1,1,2,2,0,1,2,2,2,0}};
+
+static const uint8_t anchor2[64] = {15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,2,8,2,2,8,8,15,2,8,2,2,8,8,2,2,
+                                    15,15,6,8,2,8,15,15,2,8,2,2,2,15,15,6,6,2,6,8,15,15,2,2,15,15,15,15,15,2,2,15};
+static const uint8_t anchor3a[64] = {3,3,15,15,8,3,15,15,8,8,6,6,6,5,3,3,3,3,8,15,3,3,6,10,5,8,8,6,8,5,15,15,
+                                     8,15,3,5,6,10,8,15,15,3,15,5,15,15,15,15,3,15,5,5,5,8,5,10,5,10,8,13,15,12,3,3};
+static const uint8_t anchor3b[64] = {15,8,8,3,15,15,3,8,15,15,15,15,15,15,15,8,15,8,15,3,15,8,15,8,3,15,6,10,15,15,10,8,
+                                     15,3,15,10,10,8,9,10,6,15,8,15,3,6,6,8,15,3,15,15,15,15,15,15,15,15,15,15,3,15,15,8};
+
+static const uint8_t w2[4] = {0, 21, 43, 64}, w3[8] = {0, 9, 18, 27, 37, 46, 55, 64},
+                     w4[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+
+static int interp(int a, int b, int idx, int bits) {
+    const uint8_t *w = bits == 2 ? w2 : bits == 3 ? w3 : w4;
+    return (a * (64 - w[idx]) + b * w[idx] + 32) >> 6;
+}
+void vr_bc7_block(const uint8_t *src, uint8_t out[64]) {
+    Bits r = {src, 0};
+    int mode = 0;
+    while (mode < 8 && !bits_get(&r, 1)) mode++;
+    if (mode == 8) { memset(out, 0, 64); return; }
+    static const int ns[8] = {3, 2, 3, 2, 1, 1, 1, 2}, pb[8] = {4, 6, 6, 6, 0, 0, 0, 6}, cb[8] = {4, 6, 5, 7, 5, 7, 7, 5},
+                     ab[8] = {0, 0, 0, 0, 6, 8, 7, 5}, epb[8] = {1, 0, 0, 1, 0, 0, 1, 1}, spb[8] = {0, 1, 0, 0, 0, 0, 0, 0},
+                     ib[8] = {3, 3, 2, 2, 2, 2, 4, 2}, ib2[8] = {0, 0, 0, 0, 3, 2, 0, 0};
+    int part = (int)bits_get(&r, pb[mode]), rot = mode == 4 || mode == 5 ? (int)bits_get(&r, 2) : 0, isel = mode == 4 ? (int)bits_get(&r, 1) : 0;
+    int n = ns[mode];
+    int ep[6][4] = {{0}};
+    for (int c = 0; c < 3; c++)
+        for (int e = 0; e < n * 2; e++) ep[e][c] = (int)bits_get(&r, cb[mode]);
+    for (int e = 0; e < n * 2; e++) ep[e][3] = ab[mode] ? (int)bits_get(&r, ab[mode]) : 255;
+    int cbits = cb[mode], abits = ab[mode];
+    if (epb[mode]) {
+        for (int e = 0; e < n * 2; e++) {
+            int p = (int)bits_get(&r, 1);
+            for (int c = 0; c < 4; c++) ep[e][c] = ep[e][c] << 1 | p;
+        }
+        cbits++, abits = abits ? abits + 1 : 0;
+    } else if (spb[mode]) {
+        for (int s = 0; s < n; s++) {
+            int p = (int)bits_get(&r, 1);
+            for (int e = s * 2; e < s * 2 + 2; e++)
+                for (int c = 0; c < 4; c++) ep[e][c] = ep[e][c] << 1 | p;
+        }
+        cbits++, abits = abits ? abits + 1 : 0;
+    }
+    for (int e = 0; e < n * 2; e++) {
+        for (int c = 0; c < 3; c++) ep[e][c] = (ep[e][c] << (8 - cbits)) | (ep[e][c] >> (2 * cbits - 8));
+        if (abits) ep[e][3] = (ep[e][3] << (8 - abits)) | (ep[e][3] >> (2 * abits - 8));
+    }
+    int idx[16], idx2[16] = {0}, b1 = ib[mode], b2 = ib2[mode];
+    for (int p = 0; p < 16; p++) {
+        bool a = p == 0 || (n == 2 && p == anchor2[part]) || (n == 3 && (p == anchor3a[part] || p == anchor3b[part]));
+        idx[p] = (int)bits_get(&r, a ? b1 - 1 : b1);
+    }
+    if (b2)
+        for (int p = 0; p < 16; p++) idx2[p] = (int)bits_get(&r, p == 0 ? b2 - 1 : b2);
+    for (int p = 0; p < 16; p++) {
+        int s = n == 1 ? 0 : n == 2 ? (part2[part] >> p) & 1 : part3[part][p];
+        const int *e0 = ep[s * 2], *e1 = ep[s * 2 + 1];
+        int px[4];
+        if (b2) {
+            int ci = isel ? idx2[p] : idx[p], ai = isel ? idx[p] : idx2[p], cbi = isel ? b2 : b1, abi = isel ? b1 : b2;
+            for (int c = 0; c < 3; c++) px[c] = interp(e0[c], e1[c], ci, cbi);
+            px[3] = interp(e0[3], e1[3], ai, abi);
+        } else
+            for (int c = 0; c < 4; c++) px[c] = interp(e0[c], e1[c], idx[p], b1);
+        if (rot) { int t = px[3]; px[3] = px[rot - 1]; px[rot - 1] = t; }
+        for (int c = 0; c < 4; c++) out[p * 4 + c] = (uint8_t)px[c];
+    }
+}
+
+// The color an icon shows most (BC7 blocks in rows, w x h pixels): its pixels' colors binned coarsely - the background
+// (transparent), the outline (near black) and highlights (near white) left out, a saturated color counting a little more
+// - the fullest bin's average (sRGB 0..1); false: nothing left to count
+bool vr_icon_color(const uint8_t *blocks, uint32_t w, uint32_t h, float out[3]) {
+    static float sum[4096][3], cnt[4096];
+    memset(sum, 0, sizeof sum), memset(cnt, 0, sizeof cnt);
+    uint8_t px[64];
+    for (uint32_t by = 0; by < h / 4; by++)
+        for (uint32_t bx = 0; bx < w / 4; bx++) {
+            vr_bc7_block(blocks + ((size_t)by * (w / 4) + bx) * 16, px);
+            for (int p = 0; p < 16; p++) {
+                const uint8_t *c = px + 4 * p;
+                if (c[3] < 160) continue;
+                int mx = c[0] > c[1] ? (c[0] > c[2] ? c[0] : c[2]) : (c[1] > c[2] ? c[1] : c[2]);
+                int mn = c[0] < c[1] ? (c[0] < c[2] ? c[0] : c[2]) : (c[1] < c[2] ? c[1] : c[2]);
+                float v = mx / 255.0f, sat = mx ? (float)(mx - mn) / mx : 0;
+                if (v < 0.22f || (v > 0.88f && sat < 0.12f)) continue;
+                int bin = (c[0] >> 4) << 8 | (c[1] >> 4) << 4 | (c[2] >> 4);
+                float wgt = 1.0f + sat;
+                cnt[bin] += wgt, sum[bin][0] += c[0] * wgt, sum[bin][1] += c[1] * wgt, sum[bin][2] += c[2] * wgt;
+            }
+        }
+    int best = -1;
+    for (int i = 0; i < 4096; i++) {  // (a bin with its neighbors: shades of one color together)
+        if (!cnt[i]) continue;
+        if (best < 0 || cnt[i] > cnt[best]) best = i;
+    }
+    if (best < 0) return false;
+    // (the neighbors of the fullest bin join it - one color's shades split across bins)
+    float s[3] = {0, 0, 0}, n = 0;
+    int r0 = best >> 8, g0 = (best >> 4) & 15, b0 = best & 15;
+    for (int dr = -1; dr <= 1; dr++)
+        for (int dg = -1; dg <= 1; dg++)
+            for (int db = -1; db <= 1; db++) {
+                int r = r0 + dr, g = g0 + dg, b = b0 + db;
+                if (r < 0 || g < 0 || b < 0 || r > 15 || g > 15 || b > 15) continue;
+                int i = r << 8 | g << 4 | b;
+                n += cnt[i], s[0] += sum[i][0], s[1] += sum[i][1], s[2] += sum[i][2];
+            }
+    for (int k = 0; k < 3; k++) out[k] = s[k] / n / 255.0f;
+    return true;
+}

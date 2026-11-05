@@ -132,6 +132,8 @@ typedef struct {
     int model;          // (the game's ball model k - Arceus' item_100 + k; -1: the plain one, colored top)
 } VrBall;
 bool vr_ball_mesh(const char *dir, const char *name, float **verts, uint32_t *nv, uint32_t **idx, uint32_t *ni);
+void vr_bc7_block(const uint8_t *src, uint8_t out[64]);
+bool vr_icon_color(const uint8_t *blocks, uint32_t w, uint32_t h, float out[3]);  // (the color an icon shows most, sRGB)
 int vr_belt_balls(const VrShot *s, VrBall *out, int max);  // (throw.c: the belt's balls and those in hand for this setup)
 void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s);
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present);

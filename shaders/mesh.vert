@@ -5,7 +5,8 @@ layout(push_constant) uniform Mesh {
     vec4 r0, r1, r2;  // model -> eye
     vec4 tn;          // rx, ry, near, unused
     vec4 up;          // the world's up in eye space
-    vec4 misc;        // x: highlight, y: 1 the icon on top
+    vec4 misc;        // x: highlight, y: 1 the icon on top, z: 1 the paint streak
+    vec4 paint;       // the streak's color (sRGB)
 } p;
 layout(location = 0) in vec3 pos;
 layout(location = 1) in vec3 nrm;
