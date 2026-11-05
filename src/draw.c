@@ -200,6 +200,8 @@ static uint32_t rd32(const uint8_t *b, size_t at) { uint32_t v; memcpy(&v, b + a
 
 // The icon's BC7 blocks, in rows (Tegra block linear undone: 64-byte x 8-row GOBs, block_height GOBs high) - NULL: not one
 static uint8_t *blocks_mem(const uint8_t *file, size_t n, uint32_t *w, uint32_t *h);
+static int g_blk_bpb = 16;                              // (the last blocks_mem's: bytes a block, its Vulkan format)
+static VkFormat g_blk_fmt = VK_FORMAT_BC7_SRGB_BLOCK;
 static uint8_t *icon_blocks(const char *path, uint32_t *w, uint32_t *h) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -216,11 +218,19 @@ static uint8_t *blocks_mem(const uint8_t *file, size_t n, uint32_t *w, uint32_t 
     if (t + 0x78 > n || memcmp(file + t, "BRTI", 4)) return NULL;
     uint32_t fmt = rd32(file, t + 0x1c), tile = file[t + 0x12] | file[t + 0x13] << 8;
     *w = rd32(file, t + 0x24), *h = rd32(file, t + 0x28);
-    if ((fmt >> 8) != 0x20 || tile == 1 || *w > 1024 || *h > 1024 || (*w & 3) || (*h & 3)) return NULL;  // (BC7, block linear)
+    // (BC1 / BC2 / BC3 / BC7 - as sRGB: colors), block linear
+    int bpb = (fmt >> 8) == 0x1a ? 8 : (fmt >> 8) == 0x1b || (fmt >> 8) == 0x1c || (fmt >> 8) == 0x20 ? 16 : 0;
+    if (!bpb || tile == 1 || *w > 2048 || *h > 2048 || (*w & 3) || (*h & 3)) {
+        VLOG("draw: a texture of format %x (%ux%u, tiling %u) not taken\n", fmt, *w, *h, tile);
+        return NULL;
+    }
+    g_blk_bpb = bpb;
+    g_blk_fmt = (fmt >> 8) == 0x1a ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : (fmt >> 8) == 0x1b ? VK_FORMAT_BC2_SRGB_BLOCK
+              : (fmt >> 8) == 0x1c ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC7_SRGB_BLOCK;
     uint64_t mp = rd64(file, t + 0x70);
     if (mp + 8 > n) return NULL;
     uint64_t base = rd64(file, mp);
-    size_t wb = *w / 4, hb = *h / 4, row = wb * 16, bh = (size_t)1 << rd32(file, t + 0x34);
+    size_t wb = *w / 4, hb = *h / 4, row = wb * (size_t)bpb, bh = (size_t)1 << rd32(file, t + 0x34);
     while (bh > 1 && hb <= (bh / 2) * 8) bh /= 2;
     size_t wg = (row + 63) / 64, size = wg * 512 * bh * ((hb + 8 * bh - 1) / (8 * bh));
     if (base + size > n) return NULL;
@@ -233,11 +243,12 @@ static uint8_t *blocks_mem(const uint8_t *file, size_t n, uint32_t *w, uint32_t 
     return out;
 }
 
-// BC7 blocks (rows) into c's new image, uploaded on cb; its descriptor set made (blocks freed)
+// Blocks (rows; the last blocks_mem's format) into c's new image, uploaded on cb; its descriptor set made (blocks freed)
 static bool upload(VkCommandBuffer cb, Icon *c, uint8_t *blocks, uint32_t w, uint32_t h) {
-    size_t bytes = (size_t)(w / 4) * (h / 4) * 16;
+    size_t bytes = (size_t)(w / 4) * (h / 4) * (size_t)g_blk_bpb;
+    VkFormat vf = g_blk_fmt;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
-    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_BC7_SRGB_BLOCK, {w, h, 1}, 1, 1,
+    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, vf, {w, h, 1}, 1, 1,
                             VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     VkMemoryRequirements mr;
     void *m = NULL;
@@ -259,7 +270,7 @@ static bool upload(VkCommandBuffer cb, Icon *c, uint8_t *blocks, uint32_t w, uin
              vkBindImageMemory(g_dev, c->img, c->mem, 0) == VK_SUCCESS;
     }
     if (ok) {
-        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, c->img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_BC7_SRGB_BLOCK, {0},
+        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, c->img, VK_IMAGE_VIEW_TYPE_2D, vf, {0},
                                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_dpool, 1, &g_dsl};
         ok = vkCreateImageView(g_dev, &vi, NULL, &c->view) == VK_SUCCESS && vkAllocateDescriptorSets(g_dev, &da, &c->set) == VK_SUCCESS;
@@ -306,7 +317,7 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
         }
         blocks = blocks_mem(zd, zn, &w, &h);
         if (!blocks) { VLOG("draw: species %d's icon isn't BC7\n", sp); return &g_icons[0]; }
-        c->has_paint = vr_icon_color(blocks, w, h, c->paint);
+        c->has_paint = g_blk_fmt == VK_FORMAT_BC7_SRGB_BLOCK && vr_icon_color(blocks, w, h, c->paint);
     } else if (sp) {
         const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
         char path[1200];
@@ -318,8 +329,8 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
             blocks = icon_blocks(path, &w, &h);
         }
         if (!blocks) { VLOG("draw: no icon for species %d form %d\n", sp, form); return &g_icons[0]; }
-        c->has_paint = vr_icon_color(blocks, w, h, c->paint);
-    } else blocks = calloc(1, 16);  // (a blank: one BC7 block of zeros - transparent)
+        c->has_paint = g_blk_fmt == VK_FORMAT_BC7_SRGB_BLOCK && vr_icon_color(blocks, w, h, c->paint);
+    } else blocks = calloc(1, 16), g_blk_bpb = 16, g_blk_fmt = VK_FORMAT_BC7_SRGB_BLOCK;  // (a blank: one BC7 block of zeros)
     if (!upload(cb, c, blocks, w, h)) return &g_icons[0];
     if (sp) VLOG("draw: icon of species %d%s (%ux%u)\n", sp, shiny ? " (shiny)" : "", w, h);
     return c;

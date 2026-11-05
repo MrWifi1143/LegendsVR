@@ -573,6 +573,10 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * 0.2f;
         b->p[1] -= 0.62f;
         b->up[0] = 0, b->up[1] = 1, b->up[2] = 0;
+        {   // (turned so its back - the paint's side - faces your head: its button away from you)
+            float dx = b->p[0] - s->head.p[0], dz = b->p[2] - s->head.p[2], dl = sqrtf(dx * dx + dz * dz);
+            if (dl > 1e-3f) b->face[0] = dx / dl, b->face[1] = 0, b->face[2] = dz / dl;
+        }
         kind_color(1710, b->top);
         b->highlight = 0;
         b->species = 0;

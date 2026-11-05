@@ -31,12 +31,12 @@ void main() {
         }
     }
     if (p.misc.z > 0.5) {  // (a short dry-brush dab of paint on its upper side toward you - clear of the top's knob and the button)
-        vec3 cn = normalize(vec3(0.3, 0.65, -0.7));  // (on your side of it, looking down)
+        vec3 cn = normalize(vec3(0.0, 0.75, -0.66));  // (centered on the face toward you, between the knob and the band)
         vec3 t = normalize(cross(vec3(0.0, 1.0, 0.0), cn)), b = cross(cn, t);
         float on = dot(mn, cn);
         if (on > 0.6) {
             float u = dot(mn, t), v = dot(mn, b);                      // (along the stroke, across it)
-            float L = 0.36, W = 0.09;
+            float L = 0.27, W = 0.075;  // (inside the plain face - clear of the balls' own stripes)
             float k = clamp(u / L * 0.5 + 0.5, 0.0, 1.0);             // (0 its start, 1 its dry end)
             float w = W * (1.05 - 0.35 * k * k) + 0.012 * (vnoise(vec2(u * 26.0, 3.1)) - 0.5);
             float endL = L + 0.05 * (vnoise(vec2(v * 34.0, 7.7)) - 0.5) - 0.06 * k * vnoise(vec2(v * 90.0, 1.3));
