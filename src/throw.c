@@ -54,13 +54,15 @@ static struct {
     int nh;
     T3 best_v;             // (the swing's fastest, at the throw)
     float best_speed;      // (meters / s)
-    T3 prev_p;
+    T3 prev_p, last_v;     // (the hand's place and velocity when it last moved - without the runtime's velocity)
+    float acc_dt;
     bool have_prev;
     volatile bool belt;    // (the grip at the belt or a ball in hand: its L / R kept from the game)
 } g_hand[2];
 static volatile uint64_t g_press_until;   // (ZR held until this present)
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, used; } g_pending;  // (the next new ball
+static T3 g_last_head, g_last_feet;  // (research log)
+static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, used; T3 hand; bool have_hand; } g_pending;  // (the next new ball
 // takes this; id: the throw it is for, used: the last throw a ball took - one ball a throw)
 
 uint64_t vr_throw_buttons(void) { return vr_present_count < g_press_until ? 1ull << 9 : 0; }  // (bit 9: ZR)
@@ -74,15 +76,22 @@ uint64_t vr_throw_mask(void) { return (g_hand[0].belt ? 1ull << 6 : 0) | (g_hand
 void vr_throw_update(const VrThrowIn *in) {
     if (!g_on || !g_hooked) return;
     float m = in->scale > 0 ? in->scale : 1;  // (world units per meter)
+    g_last_head = t3(in->head), g_last_feet = t3(in->feet);
     for (int h = 0; h < 2; h++) {
         typeof(g_hand[0]) *s = &g_hand[h];
-        if (!in->hand_valid[h]) { s->state = IDLE, s->have_prev = false; continue; }
+        if (!in->hand_valid[h]) { s->state = IDLE, s->have_prev = false, s->acc_dt = 0; continue; }
         T3 p = t3(in->hand[h]), v = t3(in->hand_vel[h]);
-        if (!in->vel_valid[h]) {  // (no velocity from the runtime: from the places)
-            v = s->have_prev && in->dt > 0 ? (T3){(p.x - s->prev_p.x) / in->dt, (p.y - s->prev_p.y) / in->dt, (p.z - s->prev_p.z) / in->dt}
-                                           : (T3){0, 0, 0};
+        if (!in->vel_valid[h]) {  // (no velocity from the runtime: from the places - over the time since the hand last moved:
+            // the game can update more often than the headset reports hands)
+            s->acc_dt += in->dt;
+            bool moved = !s->have_prev || p.x != s->prev_p.x || p.y != s->prev_p.y || p.z != s->prev_p.z;
+            if (moved && s->have_prev && s->acc_dt > 0)
+                s->last_v = (T3){(p.x - s->prev_p.x) / s->acc_dt, (p.y - s->prev_p.y) / s->acc_dt, (p.z - s->prev_p.z) / s->acc_dt};
+            if (moved) s->acc_dt = 0;
+            v = s->have_prev ? s->last_v : (T3){0, 0, 0};
         }
-        s->prev_p = p, s->have_prev = true;
+        if (!s->have_prev || p.x != s->prev_p.x || p.y != s->prev_p.y || p.z != s->prev_p.z) s->prev_p = p;
+        s->have_prev = true;
         memmove(s->hist_v + 1, s->hist_v, sizeof s->hist_v - sizeof *s->hist_v);
         s->hist_v[0] = v;
         if (s->nh < 24) s->nh++;
@@ -132,6 +141,7 @@ void vr_throw_update(const VrThrowIn *in) {
                 g_pending.armed = true, g_pending.until = in->present + 45;
                 g_pending.dir = (T3){s->best_v.x / l, s->best_v.y / l, s->best_v.z / l};
                 g_pending.scale = fminf(fmaxf(s->best_speed / 4.0f, 0.6f), 1.4f);
+                g_pending.hand = p, g_pending.have_hand = true;  // (where the hand is now: the ball starts there - Z-A)
             }
             pthread_mutex_unlock(&g_lock);
             if (in->present > s->t_state + 45) s->state = IDLE;
@@ -184,16 +194,41 @@ static int vel_get_hook(struct Cpu *c, uint64_t addr) {
     return 1;  // (the game's function already ran)
 }
 
-// Z-A: the ball's step - the projectile's velocity replaced before the step uses it
+// Z-A: the ball's step - the projectile's velocity replaced before the step uses it. The step adds gravity to the
+// velocity, then moves the ball by velocity x dt (s0) - it keeps no position of its own (+0xb0 is where it started): to
+// start the ball at the hand, its first step's velocity also carries (hand - start) / dt, taken out again at the next
 static int vel_obj_hook(struct Cpu *c, uint64_t addr) {
     (void)addr;
     if (XREG(c, 30) != g_bg->from) return 0;
     uint64_t o = XREG(c, 0);
     if (o <= 0x10000) return 0;
     float *v = (float *)(uintptr_t)(o + g_bg->vel_off);
+    static uint64_t moved;  // (the projectile whose first step carried the hand offset)
+    static float after[3];  // (its velocity from then on, without the offset)
+    if (o == moved) {
+        moved = 0;
+        float g = *(const float *)(uintptr_t)(o + 0x60), dt = VREG_F(c, 0, 0);
+        if (dt > 0 && dt < 0.1f) v[0] = after[0], v[1] = after[1] - g * dt, v[2] = after[2];
+        return 0;
+    }
     float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (!(l > 1.0f && l < 200.0f)) return 0;  // (a ball at rest / not ours)
-    take_throw(o, v);
+    if (!take_throw(o, v)) return 0;
+    float dt = VREG_F(c, 0, 0);
+    const float *st = (const float *)(uintptr_t)(o + 0xb0);
+    pthread_mutex_lock(&g_lock);
+    T3 hp = g_pending.hand;
+    bool have = g_pending.have_hand;
+    g_pending.have_hand = false;
+    pthread_mutex_unlock(&g_lock);
+    T3 off = {hp.x - st[0], hp.y - st[1], hp.z - st[2]};
+    if (have && dt > 0 && dt < 0.1f && tlen(off) < 1.5f) {  // (far: something's off - the game's start kept)
+        memcpy(after, v, sizeof after);
+        v[0] += off.x / dt, v[1] += off.y / dt, v[2] += off.z / dt;
+        moved = o;
+        VLOG("belt: the ball starts at your hand (%.2f m from the game's)\n", tlen(off));
+    } else VLOG("belt: the ball starts where the game has it (hand %s %.2f %.2f %.2f, the game's %.2f %.2f %.2f, head %.2f %.2f %.2f, feet %.2f %.2f %.2f, dt %.4f)\n",
+                have ? "at" : "unknown", hp.x, hp.y, hp.z, st[0], st[1], st[2], g_last_head.x, g_last_head.y, g_last_head.z, g_last_feet.x, g_last_feet.y, g_last_feet.z, dt);
     return 0;  // (the step runs, with the hand's velocity)
 }
 

@@ -106,6 +106,7 @@ typedef struct {
     float head[3], up[3], forward[3], scale;  // (forward: where you look, level; scale: world units per meter)
     bool hand_valid[2], vel_valid[2];
     float hand[2][3], hand_vel[2][3], grip[2];
+    float feet[3];                // (the player's, from the game)
 } VrThrowIn;
 void vr_throw_install(uint64_t title_id);
 void vr_throw_update(const VrThrowIn *in);
