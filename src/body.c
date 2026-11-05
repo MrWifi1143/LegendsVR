@@ -15,7 +15,7 @@
 //
 // Legends Z-A (main build id B1F12FD919EAE86A) the same: 0x700188e920(Skeleton *sk), its palette's maker 0x7000e79680
 // (the same arguments); the skeleton's parents at +0xb0, bones at +0x1b0, world matrix at +0x280 (position +0x2b0); its
-// humans' joints in another order (Game.slot below: neck 4, head 6, the left arm 8, 9, 10, the right 35, 36, 37).
+// humans' joints in another order (Game.slot below: neck 4, head 6, the left arm 8, 9, 10, the right 36, 37, 38).
 //
 // The player's skeleton: the one whose world position is the player body's (camera.c's vr_player_body()).
 #include <math.h>
@@ -213,8 +213,11 @@ static const Game k_games[] = {
     // Legends: Arceus: spine_02, neck, head; arm_01, arm_02, hand, hand_roll, arm_02_roll (left, right) - the trskl's
     {0x01001F5010DFA000ull, 0x7002a6ba60ull, 0x70029c983cull, 0x100, 0x2a8, 0x410,
      {3, 5, 7, 10, 36, 11, 37, 12, 38, 30, 56, 32, 58}},
+    // Legends Z-A: the right arm's are one further than the left's (35 is its collarbone, as 7 the left's): checked by
+    // where each sits in the bind pose (the right arm had been posed a joint too high: collarbone, upper arm, forearm
+    // as upper arm, forearm, hand)
     {0x0100F43008C44000ull, 0x700188e920ull, 0x7000e79680ull, 0xb0, 0x1b0, 0x280,
-     {2, 4, 6, 8, 35, 9, 36, 10, 37, 31, 58, 30, 57}},
+     {2, 4, 6, 8, 36, 9, 37, 10, 38, 31, 59, 30, 58}},
 };
 static const Game *g_game;
 
@@ -424,6 +427,20 @@ static void set_bone(float *b, const M3 *r, V3 p) {
     b[12] = p.x, b[13] = p.y, b[14] = p.z, b[15] = 1;
 }
 
+// The bone the fingers hang from, at or below `b`: the one with the most children that have children of their own (the
+// finger chains). Legends: Arceus' hand joint is it; in Legends Z-A the joint table's "hand" is the forearm (its
+// children: the hand and four twist bones along the forearm) - a whole forearm was drawn with the hand.
+static int finger_root(Pose *ps, int b) {
+    static int nch[MAXB], ngr[MAXB];
+    memset(nch, 0, sizeof nch), memset(ngr, 0, sizeof ngr);
+    for (int i = 0; i < ps->n; i++) if (ps->parent[i] >= 0 && ps->parent[i] < ps->n) nch[ps->parent[i]]++;
+    for (int i = 0; i < ps->n; i++) if (nch[i] && ps->parent[i] >= 0 && ps->parent[i] < ps->n) ngr[ps->parent[i]]++;
+    mark_tree(ps, b);
+    int best = b;
+    for (int i = 0; i < ps->n; i++) if (ps->under[i] == 1 && ngr[i] > ngr[best]) best = i;
+    return best;
+}
+
 // Hands only (first person, LEGENDSVR_BODY=hands): what's drawn of the player is its two hands, held as the
 // controllers are and where they are from the eyes (camera.c's world places of them), in the model's own still pose
 // (the bind pose: the fingers straight). The game's animated skeleton isn't touched - movement, attachments, physics
@@ -444,8 +461,10 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
     for (int i = 0; i < ps->n; i++) fold_at[i] = nk;
     for (int h = 0; h < 2; h++) {
         int side = h == 0 ? 1 : -1;  // (your left hand is the character's left: its +x)
-        int a0 = bone_at(ps, S_ARM_01 + h), be = bone_at(ps, S_ARM_02 + h), bh = bone_at(ps, S_HAND + h);
-        if (a0 < 0 || be < 0 || bh < 0 || !vb->hand_valid[h]) continue;  // (no controller: that hand folded too)
+        int a0 = bone_at(ps, S_ARM_01 + h), be, bh = bone_at(ps, S_HAND + h);
+        if (a0 < 0 || bh < 0 || !vb->hand_valid[h]) continue;  // (no controller: that hand folded too)
+        bh = finger_root(ps, bh), be = ps->parent[bh];
+        if (be < 0) continue;
         V3 cx = at3(vb->hand_rot[h]), cz = at3(vb->hand_rot[h] + 6);
         V3 fingers = DIR_MODEL(mul(cz, -1.0f)), palm = DIR_MODEL(mul(cx, (float)side));
         V3 grip = POS_MODEL(at3(vb->hand[h]));
@@ -467,6 +486,14 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
     M3 zero = {{0}};
     for (int i = 0; i < ps->n; i++)
         if (!keep[i]) { M3 r = zero; set_bone(ps->b + i * 16, &r, fold_at[i]); }
+    if (getenv("LEGENDSVR_HANDS_LOG") && vr_present_count % 600 == 0) {
+        int nk = 0;
+        for (int i = 0; i < ps->n; i++) nk += keep[i];
+        VLOG("hands: skeleton of %d bones, slots hand %d %d arm %d %d, kept %d:", ps->n, bone_at(ps, S_HAND), bone_at(ps, S_HAND + 1),
+             bone_at(ps, S_ARM_02), bone_at(ps, S_ARM_02 + 1), nk);
+        for (int i = 0; i < ps->n; i++) if (keep[i]) vr_api->log(" %d", i);
+        vr_api->log("\n");
+    }
 #undef DIR_MODEL
 #undef POS_MODEL
 }

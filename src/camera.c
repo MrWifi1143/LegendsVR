@@ -170,13 +170,17 @@ typedef struct {
     uint64_t body_fn, body_vtable;    // (a function given the player's body as x0, and its class; 0 none)
     const char *name;
     uint64_t turn_fn, yaw_off;        // (the free camera's input turn, x0 = that camera, and its yaw in radians: snap turns; 0 none)
+    uint64_t turn_lr;                 // (the turn only when called from there; 0: any call)
 } Game;
 static const Game k_games[] = {
     {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, 0x320, 0x234, 0x7002fee4e0ull, 0x7004187048ull, "Legends: Arceus 1.1.1",
-     0x700193d16cull, 0x360},
+     0x700193d16cull, 0x360, 0},
     // Legends Z-A (main build id B1F12FD919EAE86A): 0x70018cff60 also computes the projection from the field of
     // view, and serves several cameras a frame (shadows, reflections...) - the scene's is found by its view (below)
-    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0, 0, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A", 0, 0},
+    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0, 0, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A",
+     // (the gameplay camera's angles 0x7000371af0 (camera, yaw, pitch), from its update: +0x158 a yaw added once
+     // and cleared - the recomp's mouse look writes it too)
+     0x7000371af0ull, 0x158, 0x700037106cull},
 };
 static const Game *g_game;
 
@@ -384,6 +388,7 @@ void vr_camera_snap(int dir) {
 static uint64_t g_test_snap;  // LEGENDSVR_TEST_SNAP=<present>: one snap turn right from then (tests: no controllers)
 static int turn_hook(struct Cpu *c, uint64_t addr) {
     (void)addr;
+    if (g_game->turn_lr && XREG(c, 30) != g_game->turn_lr) return 0;
     if (g_test_snap && vr_present_count >= g_test_snap) g_test_snap = 0, vr_camera_snap(1), VLOG("test: snap turn at present %llu\n", (unsigned long long)vr_present_count);
     int n = __atomic_exchange_n(&g_snap_steps, 0, __ATOMIC_RELAXED);
     if (!n || vr_present_count > g_snap_present + 30) return 0;

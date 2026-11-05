@@ -26,7 +26,8 @@ both eyes at the character's head: the head joint as it's drawn, so crouching, r
 it (its animated bobbing is smoothed away). The head, hair and hat are folded away so they don't block the view. Both
 eyes see the same moment: the game draws the left eye, and the recomp draws that same frame again from the right eye
 (plugin interface 6: LZ&A Recomp after 2026-11-04; an older one gets one eye per frame, alternating -
-`LEGENDSVR_PAIRS=0` too). Legends: Arceus' Jubilife walk: both eyes 135 times a second uncapped (1% lows 98). Each image is shown with the exact pose and field of view
+`LEGENDSVR_PAIRS=0` too). Uncapped, both eyes: Legends: Arceus' Jubilife walk 135 times a second (1% lows 98), Legends Z-A's Lumiose
+benchmark walk 113 (1% lows 85). Each image is shown with the exact pose and field of view
 it was drawn with, so the world stays put while your head moves (the compositor reprojects between frames). The
 game's camera gives the direction: the right stick still turns it. Its pitch is dropped so the horizon stays level
 and your head does the looking up and down. The field of view is the headset's own. `LEGENDSVR_FIRST_PERSON=0`: the
@@ -66,8 +67,7 @@ where you look; `LEGENDSVR_BODY=game`: as the game animates it.
 | `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
 | `LEGENDSVR_SNAP_DEG` | 30 | degrees a snap turn turns |
 
-**Snap turning.** A flick of the right controller's stick across turns your view 30° at once (Legends: Arceus; Legends
-Z-A turns smoothly for now): the world never slides past you, which is what makes smooth turning sickening. It turns the
+**Snap turning.** A flick of the right controller's stick across turns your view 30° at once (both games): the world never slides past you, which is what makes smooth turning sickening. It turns the
 game's own camera, so walking follows. Your gamepad's stick still turns it smoothly. Needs a recomp whose plugin hooks
 chain (LZ&A Recomp after 2026-11-04): an older one runs its own mouse-look hook there instead.
 
