@@ -155,11 +155,16 @@ static VrShot shot_for(uint64_t present) {
 
 // Where your head was at the start (the first valid views): first person puts that at the character's head, so only
 // your head's movement from there moves the eyes
+static volatile bool g_origin_have;
+void vr_camera_recenter(void) { g_origin_have = false; }  // (vrmod.c: the headset's space was recentered)
 static V3 head_origin(void) {
-    static bool have;
+    bool have = g_origin_have;
     static V3 o;
     pthread_mutex_lock(&g_lock);
-    if (!have && g_views.valid && !g_no_head) have = true, o = v3(g_views.head.p[0], g_views.head.p[1], g_views.head.p[2]);
+    if (!have && g_views.valid && !g_no_head) {
+        g_origin_have = true, o = v3(g_views.head.p[0], g_views.head.p[1], g_views.head.p[2]);
+        VLOG("first person: your head here is the character's\n");
+    }
     pthread_mutex_unlock(&g_lock);
     return o;
 }

@@ -200,5 +200,6 @@ slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target
 - Tried on real hardware: everything here was checked with Monado's simulated headset and made-up controllers only.
 - The belt: the ball leaves from the game's own hand, not yours; Legends Z-A has no belt yet.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
-- Legs and crouching from your real height; recentering.
+- Legs and crouching from your real height. (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
+  your head is then becomes the character's head.)
 - Legends Z-A's near plane (the first-person arms close to the eyes may clip).

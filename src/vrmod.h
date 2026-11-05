@@ -71,6 +71,8 @@ bool vr_event_active(void);
 void vr_camera_snap(int dir);
 // vrmod.c -> camera.c: the views the next game frames should render
 void vr_camera_set_views(const VrViews *v);
+// vrmod.c -> camera.c: the headset's space moved (a recenter): where your head is next becomes the character's head
+void vr_camera_recenter(void);
 // camera.c -> vrmod.c: the setup of the frame whose camera was set while vr_present_count was `present`
 bool vr_camera_shot(uint64_t present, VrShot *out);
 // runtime -> camera.c: a constant buffer read by a draw (finds which setup the frame being recorded draws with)

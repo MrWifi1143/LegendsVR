@@ -367,7 +367,10 @@ static void hook_frame_submitted(void) {
 static void handle_events(void) {
     XrEventDataBuffer ev = {XR_TYPE_EVENT_DATA_BUFFER};
     while (xrPollEvent(g_inst, &ev) == XR_SUCCESS) {
-        if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+        if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {  // (a recenter - SteamVR's Reset View...)
+            const XrEventDataReferenceSpaceChangePending *e = (const XrEventDataReferenceSpaceChangePending *)&ev;
+            if (e->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) vr_camera_recenter(), VLOG("recentered\n");
+        } else if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             XrEventDataSessionStateChanged *e = (XrEventDataSessionStateChanged *)&ev;
             g_state = e->state;
             VLOG("session state %d\n", g_state);
