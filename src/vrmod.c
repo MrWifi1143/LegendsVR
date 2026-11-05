@@ -403,10 +403,15 @@ static void locate_views(XrTime t) {
         XrActionsSyncInfo si = {XR_TYPE_ACTIONS_SYNC_INFO, NULL, 1, &as};
         if (XR_SUCCEEDED(xrSyncActions(g_session, &si)))
             for (int h = 0; h < 2; h++) {
-                XrSpaceLocation hl = {XR_TYPE_SPACE_LOCATION};
+                XrSpaceVelocity hv = {XR_TYPE_SPACE_VELOCITY};
+                XrSpaceLocation hl = {XR_TYPE_SPACE_LOCATION, &hv};
                 if (g_hand_space[h] && XR_SUCCEEDED(xrLocateSpace(g_hand_space[h], g_local, t, &hl)) &&
-                    (hl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && (hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+                    (hl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && (hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
                     v.hand_valid[h] = true, v.hand[h] = pose_of(hl.pose);
+                    if (hv.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT)
+                        v.vel_valid[h] = true, v.hand_vel[h][0] = hv.linearVelocity.x, v.hand_vel[h][1] = hv.linearVelocity.y,
+                        v.hand_vel[h][2] = hv.linearVelocity.z;
+                }
             }
         vr_input_poll(g_session, true, g_local, t, v.fingers);
     } else vr_input_poll(g_session, false, g_local, t, v.fingers);
@@ -521,6 +526,7 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     xrGetInstanceProcAddr(g_inst, "xrGetVulkanGraphicsRequirementsKHR", (PFN_xrVoidFunction *)&pGetReq);
     uint64_t title = api->title_id();
     g_camera = vr_camera_install(title);
+    if (g_camera) vr_throw_install(title);
     VLOG("title %016llx: %s\n", (unsigned long long)title, g_camera ? "head-tracked camera" : "cinema mode (virtual screen)");
     hooks->vk_instance_extensions = hook_instance_ext;
     hooks->vk_physical_device = hook_physical_device;

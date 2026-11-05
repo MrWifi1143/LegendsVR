@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "vrmod.h"
 
@@ -331,6 +332,19 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                                                     hp[2] - 0.4f + 0.1f * cosf(t * 0.7f + h)}};
                 if (hv.fingers[h].wrist_valid) memcpy(hv.fingers[h].wrist.p, hv.hand[h].p, 12);  // (LEGENDSVR_TEST_TRACK: put there)
                 if (getenv("LEGENDSVR_TEST_ONEHAND") && atoi(getenv("LEGENDSVR_TEST_ONEHAND")) != h) hv.hand_valid[h] = false;  // (only that one)
+                static long tthrow = -1;  // (LEGENDSVR_TEST_THROW=<present>: the right hand to the hip, a grip, a swing ahead and right)
+                if (tthrow < 0) tthrow = getenv("LEGENDSVR_TEST_THROW") ? atol(getenv("LEGENDSVR_TEST_THROW")) : 0;
+                if (tthrow && h == 1 && (long)present >= tthrow) {
+                    long k = (long)present - tthrow;
+                    float hip[3] = {hp[0] + 0.25f, hp[1] - 0.75f, hp[2] + 0.05f}, out[3] = {hp[0] + 0.45f, hp[1] - 0.05f, hp[2] - 0.55f};
+                    float u = k < 40 ? 1.0f : k < 70 ? 1.0f : k < 80 ? (float)(k - 70) / 10.0f : 1.0f;
+                    const float *from = k < 70 ? hv.hand[h].p : hip;
+                    if (k < 40) for (int i = 0; i < 3; i++) hv.hand[h].p[i] = from[i] + (hip[i] - from[i]) * (float)k / 40.0f;
+                    else if (k < 70) memcpy(hv.hand[h].p, hip, 12);
+                    else for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (out[i] - hip[i]) * fminf(u, 1.0f);
+                    hv.fingers[h].grip = k >= 40 && k < 80 ? 1.0f : 0.0f;
+                    hv.vel_valid[h] = false;
+                }
                 if (getenv("LEGENDSVR_TEST_CURL")) {  // (the fingers closing and opening, the right hand's from the pinky)
                     hv.fingers[h].valid = true;
                     for (int f = 0; f < 5; f++)
@@ -363,6 +377,27 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             for (int k = 0; k < 3; k++) b.hand_rot[h][k * 3] = ax[k].x, b.hand_rot[h][k * 3 + 1] = ax[k].y, b.hand_rot[h][k * 3 + 2] = ax[k].z;
         }
         vr_body_set(&b);
+        {   // the belt (throw.c): the hands, their velocity, the grips - world units
+            static struct timespec last;
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            float dt = last.tv_sec ? (float)(now.tv_sec - last.tv_sec) + (float)(now.tv_nsec - last.tv_nsec) * 1e-9f : 0;
+            last = now;
+            V3 fw = TO_WORLD(qrot(hv.head.q, v3(0, 0, -1)));
+            fw = norm(sub(fw, mul(Yb, dot(fw, Yb))));
+            VrThrowIn ti = {.present = present, .dt = dt, .head = {b.head[0], b.head[1], b.head[2]}, .up = {Yb.x, Yb.y, Yb.z},
+                            .forward = {fw.x, fw.y, fw.z}, .scale = g_scale};
+            for (int h = 0; h < 2; h++) {
+                ti.hand_valid[h] = b.hand_valid[h];
+                memcpy(ti.hand[h], b.hand[h], 12);
+                ti.grip[h] = hv.fingers[h].grip;
+                if (hv.vel_valid[h]) {
+                    V3 vw = mul(TO_WORLD(v3(hv.hand_vel[h][0], hv.hand_vel[h][1], hv.hand_vel[h][2])), g_scale);
+                    ti.vel_valid[h] = true, ti.hand_vel[h][0] = vw.x, ti.hand_vel[h][1] = vw.y, ti.hand_vel[h][2] = vw.z;
+                }
+            }
+            vr_throw_update(&ti);
+        }
     }
     {   // (LEGENDSVR_TEST_CAM="x,y,z": the picture drawn from there - meters in the character's frame, -z ahead - while
         // everything else stays first person: a mirror to see the body; with LEGENDSVR_TEST_YAW=180 it looks back at it)

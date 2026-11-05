@@ -23,6 +23,7 @@ typedef struct { float l, r, u, d; } VrFov;
 typedef struct {
     bool valid, tracked;  // (tracked: from hand tracking, each joint its own)
     float bend[5][3];
+    float grip;           // (the grip's pull, 0..1: the belt)
     bool wrist_valid;     // (hand tracking: the real wrist - its place, and the palm's turn: -z the fingers, -y out of
     VrPose wrist;         // the palm - in the views' space; the hand is put there rather than guessed from the grip)
 } VrFingers;
@@ -35,6 +36,8 @@ typedef struct {
     VrFov fov[2];
     bool hand_valid[2];  // (the controllers' grip poses: 0 left, 1 right - where they are held)
     VrPose hand[2];
+    float hand_vel[2][3];  // (their velocity, m/s, when the runtime gives it)
+    bool vel_valid[2];
     VrFingers fingers[2];
 } VrViews;
 
@@ -88,6 +91,18 @@ typedef struct {
     float wrist[2][3], wrist_rot[2][9];
 } VrBody;
 void vr_body_install(uint64_t title_id);
+
+// The Poke Ball belt (throw.c): the hands each scene camera update, world units (camera.c)
+typedef struct {
+    uint64_t present;
+    float dt;                     // (seconds since the last)
+    float head[3], up[3], forward[3], scale;  // (forward: where you look, level; scale: world units per meter)
+    bool hand_valid[2], vel_valid[2];
+    float hand[2][3], hand_vel[2][3], grip[2];
+} VrThrowIn;
+void vr_throw_install(uint64_t title_id);
+void vr_throw_update(const VrThrowIn *in);
+uint64_t vr_throw_buttons(void);  // (input.c: the game's buttons the belt holds)
 // camera.c -> body.c: the player character's body object (position at +0x90, rotation matrix at +0x60), 0 not found
 uint64_t vr_player_body(void);
 void vr_body_set(const VrBody *b);

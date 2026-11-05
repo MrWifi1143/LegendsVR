@@ -320,6 +320,7 @@ static void fingers_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFi
         sm[h].valid = g_fmode > 0;
         sm[h].tracked = tracked;
         sm[h].wrist_valid = tracked && want.wrist_valid;
+        sm[h].grip = focused && g_fmode >= 0 ? act_float(s, A_GRIP, h) : 0;
         sm[h].wrist = want.wrist;
         out[h] = sm[h];
     }
@@ -361,5 +362,6 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFingers 
             }
         }
     }
+    b |= vr_throw_buttons();  // (the belt's throw: ZR)
     vr_api->set_pad(b, ax[0], ax[1], ax[2], ax[3]);
 }
