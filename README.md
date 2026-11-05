@@ -51,7 +51,11 @@ no lag on quick moves), and a tracked hand sits at your real wrist, so it shows 
 
 **Everything else (and loading screens): cinema mode.** The game's picture on a big screen in front of you.
 
-## Settings (environment variables)
+## Settings
+
+`legendsvr.ini` in the game folder (written on the first start with every setting below, commented out at its default):
+`body = arms`, `snap_deg = 45`... - the names without `LEGENDSVR_`, any case. An environment variable of the same name
+(`LEGENDSVR_BODY=arms`) wins over the file.
 
 | Variable | Default | Meaning |
 |---|---|---|

@@ -499,6 +499,7 @@ static void hook_shutdown(void) {
 int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hooks) {
     vr_api = api;
     if (api->abi < 1) return 1;  // (ABI 1: no controller buttons, the game's own resolution; 2: both)
+    vr_config_load(api);  // (legendsvr.ini: before any setting is read)
     const char *e = getenv("LEGENDSVR");
     if (e && !strcmp(e, "0")) return 1;
     if ((e = getenv("LEGENDSVR_SCREEN_M"))) g_screen_w = (float)atof(e);

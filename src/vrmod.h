@@ -92,6 +92,9 @@ typedef struct {
 } VrBody;
 void vr_body_install(uint64_t title_id);
 
+// config.c: legendsvr.ini in the game folder -> the settings' environment variables (not overriding set ones)
+void vr_config_load(const LarecompPluginApi *api);
+
 // The Poke Ball belt (throw.c): the hands each scene camera update, world units (camera.c)
 typedef struct {
     uint64_t present;
