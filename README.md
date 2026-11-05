@@ -106,8 +106,10 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 - The ball flies the way your hand went, 0.6x to 1.4x the game's speed with how hard you threw; within 20° of where the game
   aims (ZL lock) it takes the game's aim. Buzzes as you take, cycle, throw and recall.
 
-In Legends Z-A (its throw wheel isn't mapped yet): reach to your hip, squeeze, throw - whatever the game has selected; the
-ball starts at your hand. Throw where the game lets you (not in Jubilife Village). `dominant_hand = left` for left-handed.
+The ball starts at your hand (it's carried there in its first steps of flight; `LEGENDSVR_HAND_START=0`: from the
+game's hand). In Legends Z-A the same belt: your party's balls (their Pokémon picked on the party bar), the empty ball
+over your shoulder is the aim's picker - its stick flick steps through your balls and the one in your hand is the one
+picked. Throw where the game lets you (not in Jubilife Village). `dominant_hand = left` for left-handed.
 `LEGENDSVR_BELT=0`: off.
 
 **Snap turning.** A flick of the right controller's stick across turns your view 30° at once (both games): the world never slides past you, which is what makes smooth turning sickening. It turns the
@@ -207,8 +209,8 @@ slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target
 ## Not yet
 
 - Tried on real hardware: everything here was checked with Monado's simulated headset and made-up controllers only.
-- The belt: in Arceus the ball leaves from the game's own hand, not yours; the balls are drawn over the game's image (no
-  depth from the game: your game hands don't hide them) and only in the headset (not the desktop window); recall only knows what the belt sent out; Z-A has no party belt yet.
+- The belt: the balls are drawn over the game's image (no depth from the game: your game hands don't hide them) and only
+  in the headset (not the desktop window); recall only knows what the belt sent out.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
 - Legs and crouching from your real height. (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
   your head is then becomes the character's head.)
