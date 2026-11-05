@@ -41,7 +41,7 @@ static XrAction g_grip = XR_NULL_HANDLE;
 static XrPath g_hand_path[2];
 static XrSpace g_hand_space[2];
 static bool g_frame_ext;  // XR_VALVE_frame_controller_interaction enabled (the Steam Frame's controllers)
-static uint32_t g_rec_h;   // the headset's recommended eye image height
+static uint32_t g_rec_h, g_rec_w;  // the headset's recommended eye image height, width
 static float g_res = 1.0f; // LEGENDSVR_RESOLUTION: the game's render height x this of what the headset recommends (0: the game's setting)
 static XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
 static bool g_running;  // between xrBeginSession and xrEndSession
@@ -166,7 +166,7 @@ static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev
     XrViewConfigurationView vc[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
     uint32_t nv = 0;
     if (XR_OK(xrEnumerateViewConfigurationViews(g_inst, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &nv, vc)) && nv) {
-        g_rec_h = vc[0].recommendedImageRectHeight;
+        g_rec_h = vc[0].recommendedImageRectHeight, g_rec_w = vc[0].recommendedImageRectWidth;
         VLOG("headset eyes: %ux%u recommended\n", vc[0].recommendedImageRectWidth, vc[0].recommendedImageRectHeight);
     }
     {   // the controllers' grips (no controllers, or a runtime without them: the hands stay not valid)
@@ -260,9 +260,9 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     static int eye_shaped = -1;
     if (eye_shaped < 0) eye_shaped = !(getenv("LEGENDSVR_EYE_SHAPED") && atoi(getenv("LEGENDSVR_EYE_SHAPED")) == 0);
     if (eye_shaped && shot.valid && vr_api->abi >= 7 && vr_api->set_render_shape) {
-        float hx = fmaxf(-shot.fov.l, shot.fov.r), hy = fmaxf(shot.fov.u, -shot.fov.d);
-        if (shot.pair) hx = fmaxf(hx, fmaxf(-shot.fov1.l, shot.fov1.r)), hy = fmaxf(hy, fmaxf(shot.fov1.u, -shot.fov1.d));
-        float want = hy > 0 ? hx / hy : 0;
+        // (the headset's recommended eye size's shape - as asked at the start, which a recomp that fixes its screen size then
+        // kept: asking for the field of view's own ratio later stretched Z-A's desktop window)
+        float want = g_rec_w && g_rec_h ? (float)g_rec_w / (float)g_rec_h : 0;
         static float asked;
         if (want > 0 && (!asked || fabsf(want - asked) > 0.02f * asked)) {
             asked = want;

@@ -45,7 +45,8 @@ static struct {
 } g_hand[2];
 static volatile uint64_t g_press_until;   // (ZR held until this present)
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { bool armed; uint64_t until; T3 dir; float scale; } g_pending;  // (the next new ball takes this)
+static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, used; } g_pending;  // (the next new ball
+// takes this; id: the throw it is for, used: the last throw a ball took - one ball a throw)
 
 uint64_t vr_throw_buttons(void) { return vr_present_count < g_press_until ? 1ull << 9 : 0; }  // (bit 9: ZR)
 // the buttons kept from the game: a hand's L / R (bits 6, 7) while it grips at the belt or holds a ball - the Touch and
@@ -92,6 +93,9 @@ void vr_throw_update(const VrThrowIn *in) {
             if (speed > 1.8f && tdot(v, t3(in->forward)) > 0) {
                 s->state = THROWN, s->t_state = in->present;
                 g_press_until = in->present + 6;
+                pthread_mutex_lock(&g_lock);
+                g_pending.id++;
+                pthread_mutex_unlock(&g_lock);
                 vr_haptic(h, 0.9f, 0.08f);
                 s->best_speed = 0;
             }
@@ -104,7 +108,7 @@ void vr_throw_update(const VrThrowIn *in) {
             }
             pthread_mutex_lock(&g_lock);
             float l = tlen(s->best_v);
-            if (l > 0) {
+            if (l > 0 && g_pending.used != g_pending.id) {  // (until a ball took it)
                 g_pending.armed = true, g_pending.until = in->present + 45;
                 g_pending.dir = (T3){s->best_v.x / l, s->best_v.y / l, s->best_v.z / l};
                 g_pending.scale = fminf(fmaxf(s->best_speed / 4.0f, 0.6f), 1.4f);
@@ -120,13 +124,17 @@ void vr_throw_update(const VrThrowIn *in) {
 // The flight step's velocity read: a new object's first one, while a throw is pending, takes the hand's
 static int vel_hook(struct Cpu *c, uint64_t addr) {
     if (XREG(c, 30) != k_vel_from) return 0;
-    static uint64_t seen[8];
-    static unsigned ring;
-    uint64_t o = XREG(c, 0);
+    // (new: not read in the last 10 presents - a ball still flying from before isn't, a pooled one at an old address is)
+    static uint64_t seen[16], seen_at[16];
+    uint64_t o = XREG(c, 0), now = vr_present_count;
     vr_api->call_original(c, addr);
     bool fresh = true;
-    for (int i = 0; i < 8; i++) if (seen[i] == o) fresh = false;
-    if (fresh) seen[ring++ & 7] = o;
+    int slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (seen[i] == o) { fresh = now > seen_at[i] + 10; slot = i; break; }
+        if (slot < 0 || seen_at[i] < seen_at[slot]) slot = i;
+    }
+    seen[slot] = o, seen_at[slot] = now;
     pthread_mutex_lock(&g_lock);
     if (fresh && g_pending.armed && vr_present_count <= g_pending.until) {
         float gx = VREG_F(c, 0, 0), gy = VREG_F(c, 0, 1), gz = VREG_F(c, 0, 2);
@@ -141,7 +149,7 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
         VLOG("belt: thrown - the game's %.1f %.1f %.1f, %s %.1f %.1f %.1f (x%.2f, %.0f degrees off)\n", gx, gy, gz,
              assisted ? "its aim (assisted)" : "the hand's way", VREG_F(c, 0, 0), VREG_F(c, 0, 1), VREG_F(c, 0, 2), g_pending.scale,
              acosf(fminf(fmaxf(cosang, -1.0f), 1.0f)) * 57.29578f);
-        g_pending.armed = false;
+        g_pending.armed = false, g_pending.used = g_pending.id;
     }
     pthread_mutex_unlock(&g_lock);
     return 1;  // (the game's function already ran)

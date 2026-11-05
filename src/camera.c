@@ -649,11 +649,17 @@ int vr_camera_stereo_cbuf(int stage, uint64_t addr, uint32_t size, const void *i
     if (stage != 0 || size != 0x100) return 0;
     const float *c = (const float *)in, *v = c + 16;
     if (v[15] != 1.0f || v[3] != 0.0f || v[7] != 0.0f) return 0;
+    float v1buf[16];
     const float *v1 = NULL;
+    pthread_mutex_lock(&g_lock);  // (the game thread writes the ring)
     for (int i = 0; i < RING && !v1; i++)
         if (g_ring[i].shot.pair)
             for (int k = 0; k < g_ring[i].nsig && k < NSIG; k++)
-                if (sig_match(v, g_ring[i].sig[k]) && g_ring[i].view1[k][15] == 1.0f) { v1 = g_ring[i].view1[k]; break; }
+                if (sig_match(v, g_ring[i].sig[k]) && g_ring[i].view1[k][15] == 1.0f) {
+                    memcpy(v1buf, g_ring[i].view1[k], sizeof v1buf), v1 = v1buf;
+                    break;
+                }
+    pthread_mutex_unlock(&g_lock);
     if (!v1) return 0;
     static int layout = -1;  // (1: checked; 0: not as expected - left alone)
     if (layout < 0) {
