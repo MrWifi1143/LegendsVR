@@ -197,7 +197,9 @@ static const Game k_games[] = {
      0x70015ba460ull, 15},
     // Legends Z-A (main build id B1F12FD919EAE86A): 0x70018cff60 also computes the projection from the field of
     // view, and serves several cameras a frame (shadows, reflections...) - the scene's is found by its view (below)
-    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0, 0, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A",
+    // (its body function is given every character's body - people, Pokemon - not only the player's: the player's is the
+    // nearest to the scene camera's look-at point +0x280, ~1.8 m over the feet, as in Arceus)
+    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0x280, 0, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A",
      // (the gameplay camera's angles 0x7000371af0 (camera, yaw, pitch), from its update: +0x158 a yaw added once
      // and cleared - the recomp's mouse look writes it too)
      0x7000371af0ull, 0x158, 0x700037106cull,
@@ -249,7 +251,7 @@ static int body_seen(struct Cpu *c, uint64_t addr) {
     (void)addr;
     uint64_t o = XREG(c, 0);
     if (o <= 0x10000 || *(const uint64_t *)(uintptr_t)o != g_game->body_vtable) return 0;
-    if (!g_game->target_off) { g_body = o; return 0; }  // (Z-A: the function is called for the player's body only)
+    if (!g_game->target_off) { g_body = o; return 0; }  // (a game whose function sees the player's body only)
     static uint64_t frame;
     static float best;
     uint64_t cam = g_main;
@@ -395,14 +397,26 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 if (tthrow < 0) tthrow = getenv("LEGENDSVR_TEST_THROW") ? atol(getenv("LEGENDSVR_TEST_THROW")) : 0;
                 if (tthrow && h == 1 && (long)present >= tthrow) {
                     long k = (long)present - tthrow;
-                    float hip[3] = {hp[0] + 0.25f, hp[1] - 0.75f, hp[2] + 0.05f}, out[3] = {hp[0] + 0.45f, hp[1] - 0.05f, hp[2] - 0.55f};
+                    float hip[3] = {hp[0] + 0.25f, hp[1] - 0.75f, hp[2] + 0.05f}, out[3] = {hp[0] + 0.40f, hp[1] - 0.40f, hp[2] - 0.75f};
                     float u = k < 40 ? 1.0f : k < 70 ? 1.0f : k < 80 ? (float)(k - 70) / 10.0f : 1.0f;
                     const float *from = k < 70 ? hv.hand[h].p : hip;
                     if (k < 40) for (int i = 0; i < 3; i++) hv.hand[h].p[i] = from[i] + (hip[i] - from[i]) * (float)k / 40.0f;
                     else if (k < 70) memcpy(hv.hand[h].p, hip, 12);
                     else for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (out[i] - hip[i]) * fminf(u, 1.0f);
                     hv.fingers[h].grip = k >= 40 && k < 80 ? 1.0f : 0.0f;
-                    hv.vel_valid[h] = false;
+                    // its velocity as a runtime gives it (tracking space): per headset frame, over the time between them
+                    static long last_k = -1;
+                    static float prev[3], vel[3];
+                    static struct timespec pt;
+                    struct timespec nt;
+                    clock_gettime(CLOCK_MONOTONIC, &nt);
+                    if (k != last_k) {
+                        float d = (float)(nt.tv_sec - pt.tv_sec) + (float)(nt.tv_nsec - pt.tv_nsec) * 1e-9f;
+                        for (int i = 0; i < 3; i++) vel[i] = last_k >= 0 && d > 0 && d < 0.2f ? (hv.hand[h].p[i] - prev[i]) / d : 0;
+                        memcpy(prev, hv.hand[h].p, 12), pt = nt, last_k = k;
+                    }
+                    memcpy(hv.hand_vel[h], vel, 12);
+                    hv.vel_valid[h] = true;
                 }
                 if (getenv("LEGENDSVR_TEST_CURL")) {  // (the fingers closing and opening, the right hand's from the pinky)
                     hv.fingers[h].valid = true;
@@ -460,6 +474,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     ti.vel_valid[h] = true, ti.hand_vel[h][0] = vw.x, ti.hand_vel[h][1] = vw.y, ti.hand_vel[h][2] = vw.z;
                 }
             }
+            ti.feet[0] = pf.x, ti.feet[1] = pf.y, ti.feet[2] = pf.z;
             vr_throw_update(&ti);
         }
     }
