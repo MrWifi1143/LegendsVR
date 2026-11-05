@@ -395,7 +395,7 @@ static const uint8_t k_pos[32 * 4] = {
     2, 0, 1, 3, 3, 0, 1, 2, 2, 0, 3, 1, 3, 0, 2, 1, 1, 2, 0, 3, 1, 3, 0, 2, 2, 1, 0, 3, 3, 1, 0, 2,
     2, 3, 0, 1, 3, 2, 0, 1, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2, 0, 2, 3, 1, 0, 3, 2, 1, 0,
     0, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2, 0, 2, 3, 1, 0, 3, 2, 1, 1, 0, 2, 3, 1, 0, 3, 2};
-bool vr_party_mon(int k, int *species, int *form, bool *shiny) {
+bool vr_party_mon(int k, int *species, int *form, bool *shiny, int *ball) {
     if (!g_wh || k < 0 || k >= 6 || k >= party_count()) return false;
     uint64_t r = *(const uint64_t *)(uintptr_t)(0x7000000000ull + g_wh->save_root);
     uint64_t b = gptr(r) ? *(const uint64_t *)(uintptr_t)(r + g_wh->party_blk) : 0;
@@ -418,6 +418,7 @@ bool vr_party_mon(int k, int *species, int *form, bool *shiny) {
     uint32_t pid = (uint32_t)d[0x1c] | (uint32_t)d[0x1d] << 8 | (uint32_t)d[0x1e] << 16 | (uint32_t)d[0x1f] << 24;
     uint32_t tid = (uint32_t)(d[0x0c] | d[0x0d] << 8), sid = (uint32_t)(d[0x0e] | d[0x0f] << 8);
     *shiny = (tid ^ sid ^ (pid >> 16) ^ (pid & 0xffff)) < 16;
+    *ball = d[0x137];  // (the ball it was caught in: PKHeX's Ball - Arceus' 27 Strange, 28..36 Poke .. Gigaton, 37 Origin)
     return *species > 0 && *species < 1100;
 }
 
@@ -430,6 +431,9 @@ static void kind_color(uint32_t item, float c[3]) {  // (Legends: Arceus' balls 
     c[0] = c[1] = c[2] = 0.55f;
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (k[i].id == item) c[0] = k[i].r, c[1] = k[i].g, c[2] = k[i].b;
+}
+static int caught_model(int ball) {  // (a Pokemon's ball -> its model; -1 none)
+    return !g_wh ? -1 : ball >= 28 && ball <= 36 ? ball - 28 : ball == 27 ? 9 : -1;
 }
 static int ball_model(uint32_t item) {  // (Arceus' ball items -> their model item_100 + k; -1 none)
     static const uint16_t ids[] = {1710, 1711, 1712, 1713, 1746, 1747, 1748, 1749, 1750, 1785};
@@ -473,13 +477,15 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * 0.2f;
         b->p[1] -= 0.62f;
         b->up[0] = 0, b->up[1] = 1, b->up[2] = 0;
-        b->model = ball_model(1710);  // (TODO: the ball the Pokemon was caught in)
-        b->r = b->model >= 0 ? 0.035f : 0.03f;
         kind_color(1710, b->top);
         b->highlight = 0;
         b->species = 0;
         bool sh;
-        if (vr_party_mon(k, &b->species, &b->form, &sh)) b->shiny = sh;
+        int ball = 28;
+        if (vr_party_mon(k, &b->species, &b->form, &sh, &ball)) b->shiny = sh;
+        b->model = caught_model(ball);  // (the ball it was caught in)
+        if (b->model < 0) b->model = ball_model(1710);
+        b->r = b->model >= 0 ? 0.035f : 0.03f;
         for (int h = 0; h < 2; h++) {  // (a free hand close enough to take it: it lights up)
             if (!s->hand_ok[h] || g_hand[h].state != IDLE) continue;
             float dx = s->hand[h].p[0] - b->p[0], dy = s->hand[h].p[1] - b->p[1], dz = s->hand[h].p[2] - b->p[2];
@@ -496,12 +502,14 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         for (int i = 0; i < 3; i++) b->p[i] = s->hand[h].p[i] + o[i];
         uint32_t item = g_hand[h].kind == K_BALL ? selected_item() : 1710;
         b->model = ball_model(item);
+        b->species = 0;
+        bool sh;
+        int ball = 28;
+        if (g_hand[h].kind == K_POKE && vr_party_mon(g_hand[h].slot, &b->species, &b->form, &sh, &ball)) b->shiny = sh, b->model = caught_model(ball);
+        if (b->model < 0 && g_hand[h].kind != K_BALL) b->model = ball_model(1710);
         b->r = b->model >= 0 ? 0.05f : 0.037f;
         kind_color(item, b->top);
         b->highlight = 0;
-        b->species = 0;
-        bool sh;
-        if (g_hand[h].kind == K_POKE && vr_party_mon(g_hand[h].slot, &b->species, &b->form, &sh)) b->shiny = sh;
     }
     return n;
 }
