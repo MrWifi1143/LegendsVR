@@ -50,7 +50,10 @@ static float g_near = 0.03f;        // LEGENDSVR_NEAR: the near plane in first p
 // eyes are that far above and in front of it instead, the head's animated bobbing smoothed away
 static float g_eye_up = 0.08f;      // LEGENDSVR_EYE_UP: meters above the head joint (it's at the top of the neck)
 static float g_eye_fwd = 0.06f;     // LEGENDSVR_EYE_FORWARD: meters in front of it
-static float g_head_smooth = 0.12f; // LEGENDSVR_HEAD_SMOOTH: how much of the head's move from the feet is followed a frame
+// LEGENDSVR_HEAD_SETTLE: seconds the eyes take to follow the head's move from the feet (a time constant: 0.5 lets through
+// under a tenth of a running stride's bob - measured ±7 cm of the head joint at 3.3 a second in Legends: Arceus, of which
+// the old 12 % a frame let ±5 cm into your eyes; crouching or swimming still come within about half a second; 0: at once)
+static float g_head_settle = 0.5f;
 static bool g_test_hands;           // LEGENDSVR_TEST_HANDS=1: made-up controllers in front of you (tests without them)
 
 // The setups by present count, with the view each camera update of that frame wrote (its first column and
@@ -307,8 +310,16 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (vr_body_head(hp, hf, hu)) {
             V3 r = sub(v3(hp[0], hp[1], hp[2]), feet);
             if (!have_rel || dot(sub(r, rel), sub(r, rel)) > 1.0f * g_scale * g_scale) rel = r, have_rel = true;  // (a jump: taken at once)
-            else rel = add(rel, mul(sub(r, rel), g_head_smooth));
+            else {  // (followed with a time constant: the stride's bob - ±7 cm, 3.3 a second running - stays out of your eyes)
+                static struct timespec last;
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                float dt = last.tv_sec ? (float)(now.tv_sec - last.tv_sec) + (float)(now.tv_nsec - last.tv_nsec) * 1e-9f : 0.016f;
+                last = now;
+                rel = add(rel, mul(sub(r, rel), g_head_settle > 0 ? fminf(dt, 0.1f) / (g_head_settle + fminf(dt, 0.1f)) : 1.0f));
+            }
             eye = add(add(add(feet, rel), v3(0, g_eye_up * g_scale, 0)), mul(fwd, g_eye_fwd * g_scale));
+            if (getenv("LEGENDSVR_EYE_LOG")) VLOG("eyelog %llu head %.4f eye %.4f\n", (unsigned long long)present, r.y, rel.y);  // (research: the head joint's height over the feet, and the eye's)
         } else {
             have_rel = false;
             eye = add(add(feet, v3(0, g_eye_height * g_scale, 0)), mul(fwd, g_face * g_scale));
@@ -481,7 +492,7 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_NEAR"))) g_near = (float)atof(e);
     if ((e = getenv("LEGENDSVR_EYE_UP"))) g_eye_up = (float)atof(e);
     if ((e = getenv("LEGENDSVR_EYE_FORWARD"))) g_eye_fwd = (float)atof(e);
-    if ((e = getenv("LEGENDSVR_HEAD_SMOOTH"))) g_head_smooth = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_HEAD_SETTLE"))) g_head_settle = (float)atof(e);
     if ((e = getenv("LEGENDSVR_TEST_HANDS"))) g_test_hands = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_SNAP_DEG"))) g_snap_deg = (float)atof(e);
     if ((e = getenv("LEGENDSVR_TEST_SNAP"))) g_test_snap = strtoull(e, NULL, 10);

@@ -23,7 +23,7 @@ and the game runs as usual. `LEGENDSVR=0` turns it off.
 
 **Legends: Arceus and Legends Z-A, head-tracked, in first person.** The game draws from your headset's view, with
 both eyes at the character's head: the head joint as it's drawn, so crouching, riding and swimming move your eyes with
-it (its animated bobbing is smoothed away). The head, hair and hat are folded away so they don't block the view. Both
+it (its animated bobbing kept out of your eyes). The head, hair and hat are folded away so they don't block the view. Both
 eyes see the same moment: the game draws the left eye, and the recomp draws that same frame again from the right eye
 (plugin interface 6: LZ&A Recomp after 2026-11-04; an older one gets one eye per frame, alternating -
 `LEGENDSVR_PAIRS=0` too). Uncapped, both eyes: Legends: Arceus' Jubilife walk 135 times a second (1% lows 98), Legends Z-A's Lumiose
@@ -63,7 +63,7 @@ no lag on quick moves), and a tracked hand sits at your real wrist, so it shows 
 | `LEGENDSVR_SCREEN_M` / `LEGENDSVR_DISTANCE_M` | 3.2 / 2.2 | cinema screen width and distance, meters |
 | `LEGENDSVR_FIRST_PERSON` | 1 | 0: the game's third-person camera (head-tracked around it) |
 | `LEGENDSVR_EYE_UP` / `LEGENDSVR_EYE_FORWARD` | 0.08 / 0.06 | the eyes above / in front of the head joint, meters |
-| `LEGENDSVR_HEAD_SMOOTH` | 0.12 | how much of the head's animated move is followed per frame (1: all of it, 0: none) |
+| `LEGENDSVR_HEAD_SETTLE` | 0.5 | seconds the eyes take to follow the character's head (a running stride's bob stays out: 12 cm of it reached the eyes before, 2.4 cm now; 0: at once) |
 | `LEGENDSVR_EYE_HEIGHT` / `LEGENDSVR_FACE_OFFSET` | 1.45 / 0.12 | before the head is known: eyes this high above the feet, this far ahead |
 | `LEGENDSVR_NEAR` | 0.03 | the near plane in first person, meters (Legends: Arceus) |
 | `LEGENDSVR_BODY` | hands | first person: `hands` (just them, at the controllers), `arms` (the body, arms reaching for the controllers), `game` |
