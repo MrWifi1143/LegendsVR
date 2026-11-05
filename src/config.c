@@ -67,6 +67,8 @@ static const char k_template[] =
     "# dominant_hand = right\n"
     "# a party ball's mark: paint (a streak of its Pokemon's color), icon, both, none\n"
     "# belt_marks = paint\n"
+    "# the belt's party balls: drawn (over the image), or real (the game's own balls in the world - Arceus, testing)\n"
+    "# belt_balls = drawn\n"
     "# smooth: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once\n"
     "# turn = snap\n"
     "# degrees a snap turn turns\n"

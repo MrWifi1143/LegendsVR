@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "vrmod.h"
 
@@ -41,11 +42,13 @@
 
 static bool g_on;
 static pthread_mutex_t g_lk = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t ball; float tg[3]; } g_b[RB_MAX];
+static struct { uint64_t ball; float tg[3], vff[3]; bool shown; } g_b[RB_MAX];
 static int g_nb;                 // (balls taken)
 static int g_want;               // (balls wanted)
 static float g_want_pos[RB_MAX][3];
 static uint16_t g_want_item[RB_MAX];  // (0: whatever the spare is)
+static bool g_want_vis[RB_MAX];
+static float g_want_vff[RB_MAX][3];     // (how fast its place moves: fed forward, so it keeps up as you walk)
 static uint16_t g_test_item[RB_MAX];
 static int g_test;
 static float g_params[0x40];     // (launch params: guest-readable - the plugin's memory is the guest's)
@@ -53,11 +56,22 @@ static float g_params[0x40];     // (launch params: guest-readable - the plugin'
 static bool gp(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
 static uint64_t rd64(uint64_t a) { return *(const uint64_t *)(uintptr_t)a; }
 
-void vr_realball_want(int n, const float (*pos)[3], const uint16_t *item) {
+bool vr_realball_on(void) { return g_on; }
+void vr_realball_want(int n, const float (*pos)[3], const uint16_t *item, const bool *visible) {
     if (n > RB_MAX) n = RB_MAX;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    static double last;
+    float dt = last > 0 ? (float)(now - last) : 0;
+    last = now;
     pthread_mutex_lock(&g_lk);
+    for (int i = 0; i < n; i++) {
+        bool ok = i < g_want && dt > 0.001f && dt < 0.2f;
+        for (int k = 0; k < 3; k++) g_want_vff[i][k] = ok ? (pos[i][k] - g_want_pos[i][k]) / dt : 0;
+        memcpy(g_want_pos[i], pos[i], 12), g_want_item[i] = item ? item[i] : 0, g_want_vis[i] = visible ? visible[i] : true;
+    }
     g_want = n;
-    for (int i = 0; i < n; i++) memcpy(g_want_pos[i], pos[i], 12), g_want_item[i] = item ? item[i] : 0;
     pthread_mutex_unlock(&g_lk);
 }
 
@@ -88,7 +102,7 @@ static int spawn_hook(struct Cpu *c, uint64_t addr) {
                     float side = 0.35f * ((float)i - (float)(g_test - 1) / 2);
                     pos[i][0] = h[0] + f[0] / fl * 1.2f - f[2] / fl * side, pos[i][1] = h[1] - 0.2f, pos[i][2] = h[2] + f[2] / fl * 1.2f + f[0] / fl * side;
                 }
-                vr_realball_want(g_test, (const float (*)[3])pos, g_test_item);
+                vr_realball_want(g_test, (const float (*)[3])pos, g_test_item, NULL);
                 placed = true;
             }
         }
@@ -99,11 +113,29 @@ static int spawn_hook(struct Cpu *c, uint64_t addr) {
             VLOG("realball: ball %d gone\n", i);
             g_b[i] = g_b[--g_nb], i--;
         }
-    for (int i = 0; i < g_nb && i < g_want; i++) memcpy(g_b[i].tg, g_want_pos[i], 12);
+    bool vis[RB_MAX];
+    for (int i = 0; i < g_nb; i++) {
+        if (i < g_want) memcpy(g_b[i].tg, g_want_pos[i], 12), memcpy(g_b[i].vff, g_want_vff[i], 12);
+        vis[i] = i < g_want && g_want_vis[i];
+    }
+    int nb = g_nb;
+    uint64_t balls[RB_MAX];
+    bool shown[RB_MAX];
+    for (int i = 0; i < nb; i++) balls[i] = g_b[i].ball, shown[i] = g_b[i].shown;
     int need = g_nb < g_want ? g_nb : -1;
     float tg[3];
     if (need >= 0) memcpy(tg, g_want_pos[need], 12);
     pthread_mutex_unlock(&g_lk);
+    for (int i = 0; i < nb; i++)  // (shown / hidden as wanted: a slot's ball in your hand hides the one on the belt)
+        if (vis[i] != shown[i]) {
+            uint8_t sv[1024];
+            memcpy(sv, c, sizeof sv);
+            call(c, RB_SHOW, balls[i], vis[i] ? 1 : 0, 0, 0);
+            memcpy(c, sv, sizeof sv);
+            pthread_mutex_lock(&g_lk);
+            if (i < g_nb && g_b[i].ball == balls[i]) g_b[i].shown = vis[i];
+            pthread_mutex_unlock(&g_lk);
+        }
     if (need < 0 || !gp(sp) || *(const uint32_t *)(uintptr_t)sp != 2) return 1;
     if (want_item && *(const uint16_t *)(uintptr_t)(sp + 0x20) != want_item) return 1;  // (not rebuilt yet)
     uint64_t ref = rd64(sp + 0x1e0), m = gp(ref) ? rd64(ref + 0x18) : 0, ball = m > 0x50 ? m - 0x50 : 0;
@@ -118,7 +150,7 @@ static int spawn_hook(struct Cpu *c, uint64_t addr) {
     call(c, RB_SHOW, ball, 1, 0, 0);
     memcpy(c, save, sizeof save);
     pthread_mutex_lock(&g_lk);
-    if (g_nb < RB_MAX) g_b[g_nb].ball = ball, memcpy(g_b[g_nb].tg, tg, 12), g_nb++;
+    if (g_nb < RB_MAX) g_b[g_nb].ball = ball, memcpy(g_b[g_nb].tg, tg, 12), memset(g_b[g_nb].vff, 0, 12), g_b[g_nb].shown = true, g_nb++;
     pthread_mutex_unlock(&g_lk);
     VLOG("realball: ball %d (%llx, item %u) placed at %.2f %.2f %.2f\n", g_nb - 1, (unsigned long long)ball,
          *(const uint16_t *)(uintptr_t)(sp + 0x20), tg[0], tg[1], tg[2]);
@@ -142,10 +174,10 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
     (void)addr;
     if (XREG(c, 30) != RB_VEL_SET_LR || !gp(XREG(c, 1))) return 0;
     uint64_t ball = XREG(c, 19);
-    float tg[3];
+    float tg[3], vff[3];
     int k = -1;
     pthread_mutex_lock(&g_lk);
-    for (int i = 0; i < g_nb; i++) if (g_b[i].ball == ball) k = i, memcpy(tg, g_b[i].tg, 12);
+    for (int i = 0; i < g_nb; i++) if (g_b[i].ball == ball) k = i, memcpy(tg, g_b[i].tg, 12), memcpy(vff, g_b[i].vff, 12);
     pthread_mutex_unlock(&g_lk);
     if (k < 0) return 0;
     uint64_t life = rd64(ball + 0x5f0);
@@ -163,20 +195,22 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
         *(uint8_t *)(uintptr_t)(body + 0x3f0) = 1;
     }
     const float dt = 1.0f / 60, k_gain = 0.3f;
-    for (int i = 0; i < 3; i++) q[i] = (tg[i] - p[i]) / dt * k_gain + (i == 1 ? 9.8f * dt : 0);
+    for (int i = 0; i < 3; i++) q[i] = vff[i] + (tg[i] - p[i]) / dt * k_gain + (i == 1 ? 9.8f * dt : 0);
     return 0;  // (the setter runs with it)
 }
 
 void vr_realball_install(uint64_t title_id) {
     if (title_id != 0x01001F5010DFA000ull || !vr_api->guest_call || vr_api->abi < 4) return;
-    const char *e = getenv("LEGENDSVR_REALBALL_TEST");
+    const char *e = getenv("LEGENDSVR_REALBALL_TEST"), *bb = getenv("LEGENDSVR_BELT_BALLS");
     g_test = e ? atoi(e) : 0;
+    bool belt = bb && !strcmp(bb, "real");
     const char *it = e ? strchr(e, ':') : NULL;
     for (int i = 0; it && i < RB_MAX; i++) { g_test_item[i] = (uint16_t)atoi(it + 1); it = strchr(it + 1, ','); }
-    if (!g_test) return;  // (only the test for now - the belt asks once it's ready)
+    if (!g_test && !belt) return;  // (belt_balls = real: the belt's party balls; or the test)
     g_on = true;
     vr_api->register_fnhook(RB_SPAWN, spawn_hook);
     vr_api->register_fnhook(RB_VEL_SET, vel_hook);
     vr_api->register_fnhook(RB_ITEM_DESC, desc_hook);
-    VLOG("realball: on (test: %d balls)\n", g_test);
+    if (g_test) VLOG("realball: on (test: %d balls)\n", g_test);
+    else VLOG("realball: on - the belt's party balls are the game's own\n");
 }

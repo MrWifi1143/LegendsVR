@@ -193,11 +193,39 @@ bool vr_throw_stick(int h, float x) {
     return true;
 }
 
+// The belt's party balls as the game's own (realball.c, belt_balls = real): each slot's place as vr_belt_balls draws
+// it (0.62 m below the eyes, 0.2 m out, 30 degrees apart from your dominant side) in the game's world, the ball it
+// was caught in, hidden while that ball is in your hand
+static uint16_t caught_item(int ball);
+bool vr_party_mon(int k, int *species, int *form, bool *shiny, int *ball);
+static void belt_real(const VrThrowIn *in, float m) {
+    float fw[3] = {in->forward[0], 0, in->forward[2]}, fl = sqrtf(fw[0] * fw[0] + fw[2] * fw[2]);
+    int np = ctl_ready() ? party_count() : -1;
+    if (fl < 1e-3f || np < 0) return;
+    fw[0] /= fl, fw[2] /= fl;
+    float rt[3] = {-fw[2], 0, fw[0]}, sd = g_dom ? 1.0f : -1.0f, pos[6][3];
+    uint16_t item[6];
+    bool vis[6];
+    for (int k = 0; k < np && k < 6; k++) {
+        float th = (75.0f - 30.0f * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
+        for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * cf + rt[i] * cr) * 0.2f * m;
+        pos[k][1] -= 0.62f * m;
+        int sp, fm, ball = 28;
+        bool sh;
+        item[k] = vr_party_mon(k, &sp, &fm, &sh, &ball) ? caught_item(ball) : 0;
+        if (!item[k]) item[k] = 1710;
+        vis[k] = true;
+        for (int h = 0; h < 2; h++) if (g_hand[h].state == HOLDING && g_hand[h].kind == K_POKE && g_hand[h].slot == k) vis[k] = false;
+    }
+    vr_realball_want(np < 6 ? np : 6, (const float (*)[3])pos, item, vis);
+}
+
 // Each scene camera update (game thread): the hands in the world, their velocity (world units / s), the grips
 void vr_throw_update(const VrThrowIn *in) {
     if (!g_on || !g_hooked) return;
     float m = in->scale > 0 ? in->scale : 1;  // (world units per meter)
     g_last_head = t3(in->head), g_last_feet = t3(in->feet), g_last_fwd = t3(in->forward);
+    if (!g_za && vr_realball_on()) belt_real(in, m);  // (the belt's party balls: the game's own, at their places)
     for (int h = 0; h < 2; h++) {
         typeof(g_hand[0]) *s = &g_hand[h];
         if (!in->hand_valid[h]) { s->state = IDLE, s->have_prev = false, s->acc_dt = 0; continue; }
@@ -553,6 +581,10 @@ static int caught_model(int ball) {  // (a Pokemon's ball -> its model; -1 none 
     if (g_za) return ball >= 1 && ball <= 27 ? 10 + ball : -1;
     return !g_wh ? -1 : ball >= 28 && ball <= 36 ? ball - 28 : ball == 27 ? 9 : -1;
 }
+static uint16_t caught_item(int ball) {  // (Arceus: a Pokemon's ball (PA8 28..37, 27) -> its item id; 0 none)
+    static const uint16_t ids[] = {1710, 1711, 1712, 1713, 1746, 1747, 1748, 1749, 1750, 1771};
+    return ball >= 28 && ball <= 37 ? ids[ball - 28] : ball == 27 ? 1785 : 0;
+}
 static int ball_model(uint32_t item) {  // (Arceus' ball items -> their model item_100 + k; -1 none)
     static const uint16_t ids[] = {1710, 1711, 1712, 1713, 1746, 1747, 1748, 1749, 1750, 1785};
     for (int k = 0; k < 10; k++)
@@ -598,7 +630,7 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
     if (fl < 1e-3f) return 0;
     fw[0] /= fl, fw[2] /= fl;
     float rt[3] = {-fw[2], 0, fw[0]}, sd = g_dom ? 1.0f : -1.0f;  // (forward x up)
-    int np = ctl_ready() ? party_count() : -1;
+    int np = ctl_ready() && !(vr_realball_on() && !g_za) ? party_count() : -1;  // (real balls: the game draws them)
     for (int k = 0; k < np && n < max; k++) {
         bool taken = false;
         for (int h = 0; h < 2; h++) taken |= g_hand[h].state == HOLDING && g_hand[h].kind == K_POKE && g_hand[h].slot == k;
