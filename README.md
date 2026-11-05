@@ -85,6 +85,7 @@ no lag on quick moves), and a tracked hand sits at your real wrist, so it shows 
 | `LEGENDSVR_BELT` | 1 | 0: no Poké Ball belt |
 | `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
 | `LEGENDSVR_SNAP_DEG` | 30 | degrees a snap turn turns |
+| `LEGENDSVR_YAW_STEP` | 20 | snap turning: the game camera's own turns (a cutscene's pan, a gamepad's stick) reach your view in steps of this many degrees, never as a slide (0: as they come) |
 
 **The Poké Ball belt (prototype, Legends: Arceus).** Reach to your hip and squeeze the grip: a ball is in your hand.
 Throw it - the swing starts the game's throw, and the ball flies the way your hand went, faster or slower with how hard
@@ -94,7 +95,8 @@ hand is, not yours. `LEGENDSVR_BELT=0`: off.
 
 **Snap turning.** A flick of the right controller's stick across turns your view 30° at once (both games): the world never slides past you, which is what makes smooth turning sickening. It turns the
 game's own camera, so walking follows. Your gamepad's stick still turns it smoothly. Needs a recomp whose plugin hooks
-chain (LZ&A Recomp after 2026-11-04): an older one runs its own mouse-look hook there instead.
+chain (LZ&A Recomp after 2026-11-04): an older one runs its own mouse-look hook there instead. When the game turns the camera itself (a cutscene's pan, a gamepad's stick), your view follows in steps
+(`LEGENDSVR_YAW_STEP`, 20°) rather than sliding, and catches up with the rest once it stops.
 
 **The controllers are the game's controller** (recomp plugin interface 2), by position as a gamepad maps:
 

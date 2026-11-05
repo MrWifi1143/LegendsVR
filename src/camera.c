@@ -65,6 +65,8 @@ static volatile uint64_t g_drawn = 0;  // the present count of the setup the fra
 
 typedef struct { float x, y, z; } V3;
 static V3 g_test_cam;               // (LEGENDSVR_TEST_CAM: the mirror camera's offset, world)
+static float g_yaw_step = 20.0f;    // LEGENDSVR_YAW_STEP (render_cam: the game camera's own turns in steps)
+static bool g_snap_on = true;       // (LEGENDSVR_TURN: snap turning chosen)
 static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
 static V3 add(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
 static V3 mul(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
@@ -292,6 +294,23 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     if (!g_keep_pitch) {
         V3 flat = v3(Zb.x, 0, Zb.z);
         if (dot(flat, flat) > 1e-6f) Zb = norm(flat), Yb = v3(0, 1, 0);
+        // The view's turn in steps (snap turning on; LEGENDSVR_YAW_STEP degrees, 0: off): the game's camera turning on
+        // its own - a cutscene's pan, a gamepad's stick - would turn the world around you smoothly, the strongest nausea
+        // trigger. The view follows it only once it is more than a step away (a cut, your snap: at once), and catches up
+        // with what's left once it has been still for a second: walking is never more than a step off where you look.
+        if (g_yaw_step > 0 && g_snap_on && dot(flat, flat) > 1e-6f) {
+            static float shown;
+            static bool have;
+            static uint64_t still_since, last_p;
+            static float last_game;
+            float game = atan2f(Zb.x, Zb.z), d = remainderf(game - shown, 6.2831853f);
+            if (!have || fabsf(d) > g_yaw_step * 3.14159265f / 180.0f) shown = game, have = true;
+            if (fabsf(remainderf(game - last_game, 6.2831853f)) > 0.002f || present < last_p) still_since = present;
+            last_game = game, last_p = present;
+            if (present > still_since + 60 && fabsf(d) > 0.002f) shown = game;  // (settled: the rest at once)
+            Zb = v3(sinf(shown), 0, cosf(shown));
+            if (getenv("LEGENDSVR_YAW_LOG") && present % 3 == 0) VLOG("yawlog %llu game %.1f shown %.1f\n", (unsigned long long)present, game * 57.29578f, shown * 57.29578f);
+        }
     }
     V3 Xb = norm(cross(Yb, Zb));
     Yb = cross(Zb, Xb);
@@ -495,6 +514,8 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_HEAD_SETTLE"))) g_head_settle = (float)atof(e);
     if ((e = getenv("LEGENDSVR_TEST_HANDS"))) g_test_hands = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_SNAP_DEG"))) g_snap_deg = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_YAW_STEP"))) g_yaw_step = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_TURN")) && !strcmp(e, "smooth")) g_snap_on = false;
     if ((e = getenv("LEGENDSVR_TEST_SNAP"))) g_test_snap = strtoull(e, NULL, 10);
     if ((e = getenv("LEGENDSVR_CAMERA")) && !strcmp(e, "0")) return false;  // cinema mode only
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
