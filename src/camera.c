@@ -193,8 +193,9 @@ static const Game k_games[] = {
      // (the gameplay camera's angles 0x7000371af0 (camera, yaw, pitch), from its update: +0x158 a yaw added once
      // and cleared - the recomp's mouse look writes it too)
      0x7000371af0ull, 0x158, 0x700037106cull,
-     // (no event signal yet: the script object lookup the recomp's scene60 uses also runs ~3 times a minute in free roam)
-     0, 0},
+     // (once a frame while an event runs - found by profiling the new game's intro against a Lumiose walk: on through
+     // every cutscene and talk, off whenever the player has control - "Move / Control Camera" - and never on the walk)
+     0x7000244324ull, 15},
 };
 static const Game *g_game;
 
