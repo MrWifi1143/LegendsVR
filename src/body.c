@@ -441,6 +441,96 @@ static int finger_root(Pose *ps, int b) {
     return best;
 }
 
+// The fingers under a hand (bind pose), found by shape: each child of the hand with children of its own starts one,
+// the chain following the child with the most below it. The thumb's points most away from the hand's direction `bf`;
+// the others are ordered across the palm from the thumb's side (index first). Returns how many (thumb first; up to 5).
+typedef struct { int n, b[5]; } Chain;
+static int descendants(Pose *ps, int b) {
+    mark_tree(ps, b);
+    int n = 0;
+    for (int i = 0; i < ps->n; i++) n += ps->under[i] == 1;
+    return n - 1;
+}
+static int finger_chains(Pose *ps, int hand, V3 bf, Chain out[5]) {
+    Chain c[8];
+    int nc = 0;
+    for (int i = 0; i < ps->n && nc < 8; i++) {
+        if (ps->parent[i] != hand || descendants(ps, i) < 1) continue;
+        Chain *ch = &c[nc++];
+        ch->n = 0;
+        for (int b = i; b >= 0 && ch->n < 5;) {
+            ch->b[ch->n++] = b;
+            int next = -1, best = -1;
+            for (int k = 0; k < ps->n; k++)
+                if (ps->parent[k] == b) { int d = descendants(ps, k); if (d > best) best = d, next = k; }
+            b = next;
+        }
+    }
+    if (nc < 2) return 0;
+    V3 hb = bind_pos(ps, hand);
+    int th = 0;
+    float tmin = 2;
+    for (int k = 0; k < nc; k++) {
+        V3 d = norm(sub(bind_pos(ps, c[k].b[c[k].n - 1]), bind_pos(ps, c[k].b[0])));
+        if (dot(d, bf) < tmin) tmin = dot(d, bf), th = k;
+    }
+    V3 tlat = sub(sub(bind_pos(ps, c[th].b[0]), hb), mul(bf, dot(sub(bind_pos(ps, c[th].b[0]), hb), bf)));  // (toward the thumb)
+    int n = 0;
+    out[n++] = c[th];
+    bool used[8] = {0};
+    used[th] = true;
+    while (n < 5) {  // (nearest the thumb's side first; the longer chains: Z-A has a sixth child, shorter)
+        int pick = -1;
+        float best = -1e30f;
+        for (int k = 0; k < nc; k++) {
+            if (used[k] || c[k].n < 2) continue;
+            float x = dot(sub(bind_pos(ps, c[k].b[0]), hb), tlat);
+            if (x > best) best = x, pick = k;
+        }
+        if (pick < 0) break;
+        used[pick] = true;
+        out[n++] = c[pick];
+    }
+    return n;
+}
+
+// The fingers bent (bind pose, model space: pos / rot of each bone, before the hand is placed): each joint of a finger
+// about one hinge axis - toward the palm `bp`, the thumb toward the palm and across it (to the little finger's side)
+static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const VrFingers *fg, V3 *pos, M3 *rot) {
+    if (!fg->valid) return;
+    Chain ch[5];
+    int nf = finger_chains(ps, hand, bf, ch);
+    if (nf < 2) return;
+    V3 hb = bind_pos(ps, hand);
+    V3 tl = norm(sub(sub(bind_pos(ps, ch[0].b[0]), hb), mul(bf, dot(sub(bind_pos(ps, ch[0].b[0]), hb), bf))));
+    for (int f = 0; f < nf; f++) {
+        Chain *c = &ch[f];
+        // (the three bends on the finger's last three bones - knuckle, middle, tip: Legends Z-A's ring and little
+        // fingers start with a bone in the palm)
+        int j0 = c->n > 3 ? c->n - 3 : 0;
+        V3 d = norm(sub(pos[c->b[j0 + 1 < c->n ? j0 + 1 : j0]], pos[c->b[j0 + 1 < c->n ? j0 : j0 - 1]]));
+        V3 to = f == 0 ? norm(sub(bp, mul(tl, 0.7f))) : bp;
+        V3 ax = cross(d, to);
+        if (len(ax) < 1e-5f) continue;
+        ax = norm(ax);
+        for (int j = 0; j < 3 && j0 + j < c->n; j++) {
+            float a = fg->bend[f][j];
+            if (fabsf(a) < 1e-4f) continue;
+            M3 r = m3_axis(ax, a);
+            V3 p0 = pos[c->b[j0 + j]];
+            mark_tree(ps, c->b[j0 + j]);
+            for (int i = 0; i < ps->n; i++) {
+                if (ps->under[i] != 1) continue;
+                pos[i] = add(p0, m3v(&r, sub(pos[i], p0)));
+                rot[i] = m3_mul(&r, &rot[i]);
+            }
+        }
+    }
+    if (getenv("LEGENDSVR_HANDS_LOG") && vr_present_count % 600 == 0)
+        for (int f = 0; f < nf; f++)
+            VLOG("hands: finger %d of %d: %d bones from %d\n", f, nf, ch[f].n, ch[f].b[0]);
+}
+
 // Hands only (first person, LEGENDSVR_BODY=hands): what's drawn of the player is its two hands, held as the
 // controllers are and where they are from the eyes (camera.c's world places of them), in the model's own still pose
 // (the bind pose: the fingers straight). The game's animated skeleton isn't touched - movement, attachments, physics
@@ -473,11 +563,15 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
         V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
         M3 hand = m3_frames(bf, bp, fingers, palm);
         V3 hb = bind_pos(ps, bh);
+        static V3 pos[MAXB];
+        static M3 rot[MAXB];
+        for (int i = 0; i < ps->n; i++) pos[i] = bind_pos(ps, i), rot[i] = bind_rot(ps, i);
+        bend_fingers(ps, bh, bf, bp, &vb->fingers[h], pos, rot);
         mark_tree(ps, bh);
         for (int i = 0; i < ps->n; i++) {
             if (ps->under[i] != 1) continue;
-            M3 r = bind_rot(ps, i), nr = m3_mul(&hand, &r);
-            set_bone(ps->b + i * 16, &nr, add(wrist, m3v(&hand, sub(bind_pos(ps, i), hb))));
+            M3 nr = m3_mul(&hand, &rot[i]);
+            set_bone(ps->b + i * 16, &nr, add(wrist, m3v(&hand, sub(pos[i], hb))));
             keep[i] = 1;
         }
         mark_tree(ps, a0);  // (the arm above the hand: into the wrist)

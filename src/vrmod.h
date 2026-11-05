@@ -18,6 +18,13 @@ typedef struct {
 // A field of view as the tangents of its four half-angles (left and down negative)
 typedef struct { float l, r, u, d; } VrFov;
 
+// A hand's fingers: how much each joint bends toward the palm (radians) - thumb, index, middle, ring, pinky; each from
+// the knuckle out (input.c: from the controllers' grip / trigger / touch, or every joint from hand tracking)
+typedef struct {
+    bool valid, tracked;  // (tracked: from hand tracking, each joint its own)
+    float bend[5][3];
+} VrFingers;
+
 // The headset's latest views (vrmod.c's frame loop, predicted for when a frame set up now will be seen)
 typedef struct {
     bool valid;
@@ -26,6 +33,7 @@ typedef struct {
     VrFov fov[2];
     bool hand_valid[2];  // (the controllers' grip poses: 0 left, 1 right - where they are held)
     VrPose hand[2];
+    VrFingers fingers[2];
 } VrViews;
 
 // What the game camera of one frame was set up with: which eye (-1: both, mono), from where, the eye's field of view
@@ -73,6 +81,7 @@ typedef struct {
     float feet[3], yaw, head[3], scale;
     bool hand_valid[2];
     float hand[2][3], hand_rot[2][9];
+    VrFingers fingers[2];
 } VrBody;
 void vr_body_install(uint64_t title_id);
 // camera.c -> body.c: the player character's body object (position at +0x90, rotation matrix at +0x60), 0 not found

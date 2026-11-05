@@ -190,6 +190,7 @@ static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev
             }
         }
     }
+    vr_fingers_setup(g_inst, g_system, g_session);
     VLOG("session created\n");
     pthread_create(&g_thread, NULL, xr_thread, NULL);
 }
@@ -407,8 +408,8 @@ static void locate_views(XrTime t) {
                     (hl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && (hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
                     v.hand_valid[h] = true, v.hand[h] = pose_of(hl.pose);
             }
-        vr_input_poll(g_session, true);
-    } else vr_input_poll(g_session, false);
+        vr_input_poll(g_session, true, g_local, t, v.fingers);
+    } else vr_input_poll(g_session, false, g_local, t, v.fingers);
     vr_camera_set_views(&v);
 }
 
@@ -486,15 +487,17 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     if ((e = getenv("LEGENDSVR_LOG_EYES"))) g_log_from = strtoull(e, NULL, 10);
     if ((e = getenv("LEGENDSVR_RESOLUTION"))) g_res = (float)atof(e);
 
-    const char *ext[2] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    const char *ext[8] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
     uint32_t next = 1;
-    {   // the Steam Frame's controllers have their own profile, behind an extension
+    {   // the Steam Frame's controllers have their own profile, behind an extension; hand tracking (input.c)
         uint32_t n = 0;
         static XrExtensionProperties props[256];
         for (uint32_t i = 0; i < 256; i++) props[i] = (XrExtensionProperties){XR_TYPE_EXTENSION_PROPERTIES};
-        if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, 256, &n, props)))
+        if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, 256, &n, props))) {
             for (uint32_t i = 0; i < n; i++)
                 if (!strcmp(props[i].extensionName, "XR_VALVE_frame_controller_interaction")) ext[next++] = props[i].extensionName, g_frame_ext = true;
+            vr_fingers_extensions(props, n, ext, &next);  // (hand tracking: the fingers of the Index's and the Frame's controllers)
+        }
     }
     XrInstanceCreateInfo ci = {XR_TYPE_INSTANCE_CREATE_INFO};
     snprintf(ci.applicationInfo.applicationName, sizeof ci.applicationInfo.applicationName, "LegendsVR");

@@ -327,6 +327,14 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 hv.hand_valid[h] = true;
                 hv.hand[h] = (VrPose){{0, 0, 0, 1}, {hp[0] + (h ? 0.22f : -0.2f), hp[1] - (h ? 0.12f : 0.3f) + 0.08f * sinf(t + h),
                                                     hp[2] - 0.4f + 0.1f * cosf(t * 0.7f + h)}};
+                if (getenv("LEGENDSVR_TEST_CURL")) {  // (the fingers closing and opening, the right hand's from the pinky)
+                    hv.fingers[h].valid = true;
+                    for (int f = 0; f < 5; f++)
+                        for (int j = 0; j < 3; j++) {
+                            float k = 0.5f - 0.5f * cosf(t * 2.0f - (h ? (4 - f) * 0.5f : 0.0f));
+                            hv.fingers[h].bend[f][j] = k * (f == 0 ? 0.6f : 1.4f);
+                        }
+                }
             }
         }
         V3 pf = v3(0, 0, 0);
@@ -338,6 +346,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             if (!hv.valid || !hv.hand_valid[h]) continue;
             V3 w = add(head_world, mul(TO_WORLD(sub(v3(hv.hand[h].p[0], hv.hand[h].p[1], hv.hand[h].p[2]), origin)), g_scale));
             b.hand_valid[h] = true, b.hand[h][0] = w.x, b.hand[h][1] = w.y, b.hand[h][2] = w.z;
+            b.fingers[h] = hv.fingers[h];
             V3 ax[3] = {TO_WORLD(qrot(hv.hand[h].q, v3(1, 0, 0))), TO_WORLD(qrot(hv.hand[h].q, v3(0, 1, 0))),
                         TO_WORLD(qrot(hv.hand[h].q, v3(0, 0, 1)))};
             for (int k = 0; k < 3; k++) b.hand_rot[h][k * 3] = ax[k].x, b.hand_rot[h][k * 3 + 1] = ax[k].y, b.hand_rot[h][k * 3 + 2] = ax[k].z;

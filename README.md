@@ -39,6 +39,12 @@ bob them). Only what's drawn changes: the game's own pose, its animation, moveme
 `LEGENDSVR_BODY=arms`: the whole body, its arms reaching for the controllers (two-bone IK) and its chest turning toward
 where you look; `LEGENDSVR_BODY=game`: as the game animates it.
 
+**Your fingers.** With a Valve Index or a Steam Frame (SteamVR's hand tracking, `XR_EXT_hand_tracking`, from their
+finger sensing) every finger joint bends as yours does, held as around the controller. With other controllers (Quest /
+Touch, Vive...) from what they sense: the grip closes the middle, ring and little fingers, the trigger the index (resting
+on it bends it a little), and the thumb goes down while it touches the stick, a button or the thumbrest. Each game's
+fingers are found by the skeleton's shape (no table of joints to keep).
+
 **Everything else (and loading screens): cinema mode.** The game's picture on a big screen in front of you.
 
 ## Settings (environment variables)
@@ -57,6 +63,7 @@ where you look; `LEGENDSVR_BODY=game`: as the game animates it.
 | `LEGENDSVR_EYE_HEIGHT` / `LEGENDSVR_FACE_OFFSET` | 1.45 / 0.12 | before the head is known: eyes this high above the feet, this far ahead |
 | `LEGENDSVR_NEAR` | 0.03 | the near plane in first person, meters (Legends: Arceus) |
 | `LEGENDSVR_BODY` | hands | first person: `hands` (just them, at the controllers), `arms` (the body, arms reaching for the controllers), `game` |
+| `LEGENDSVR_FINGERS` | tracking | `controller`: from the grip / trigger / touch even with hand tracking; `off`: the hands open |
 | `LEGENDSVR_IK` | 1 | 0: the arms as the game animates them |
 | `LEGENDSVR_HIDE_HEAD` | 1 | 0: keep the character's head in first person |
 | `LEGENDSVR_BODY_TURN` | 70 | degrees the chest may turn toward your view (0: never) |
@@ -155,7 +162,7 @@ XR_RUNTIME_JSON=<monado>/build/openxr_monado-dev.json XRT_COMPOSITOR_NULL=1 LARE
 Test switches: `LEGENDSVR_TEST_NOHEAD=1` (ignore the head pose: the simulated one wobbles),
 `LEGENDSVR_TEST_YAW=<deg>`, `LEGENDSVR_TEST_FOV=<deg>`, `LEGENDSVR_TEST_STEP=<present>` (turn 45° from then:
 latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame drew), `LEGENDSVR_LOG_EYES=<present>`,
-`LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_SNAP=<present>` (one snap turn right then), `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
+`LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_SNAP=<present>` (one snap turn right then), `LEGENDSVR_TEST_CURL=1` (the made-up hands close and open), `LEGENDSVR_TEST_JOINTS=1` (the hand-tracking bends checked on a made-up hand), `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
 slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to).
 
 ## Not yet
