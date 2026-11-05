@@ -123,6 +123,7 @@ bool vr_throw_head(float head[3], float fwd[3]);  // (throw.c: the head in the g
 void vr_realball_install(uint64_t title_id);       // (realball.c: the game's own balls placed in the world - Arceus)
 void vr_realball_want(int n, const float (*pos)[3], const uint16_t *item, const bool *visible);  // (n balls at pos[i]: item ids, shown - or NULL)
 bool vr_realball_on(void);
+bool vr_realball_is(uint64_t ball);
 void vr_throw_update(const VrThrowIn *in);
 uint64_t vr_throw_buttons(void);  // (input.c: the game's buttons the belt holds)
 uint64_t vr_throw_mask(void);     // (input.c: and those it keeps from the game)

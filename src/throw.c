@@ -197,27 +197,38 @@ bool vr_throw_stick(int h, float x) {
 // it (0.62 m below the eyes, 0.2 m out, 30 degrees apart from your dominant side) in the game's world, the ball it
 // was caught in, hidden while that ball is in your hand
 static uint16_t caught_item(int ball);
+static uint32_t selected_item(void);
 bool vr_party_mon(int k, int *species, int *form, bool *shiny, int *ball);
 static void belt_real(const VrThrowIn *in, float m) {
     float fw[3] = {in->forward[0], 0, in->forward[2]}, fl = sqrtf(fw[0] * fw[0] + fw[2] * fw[2]);
     int np = ctl_ready() ? party_count() : -1;
     if (fl < 1e-3f || np < 0) return;
     fw[0] /= fl, fw[2] /= fl;
-    float rt[3] = {-fw[2], 0, fw[0]}, sd = g_dom ? 1.0f : -1.0f, pos[6][3];
-    uint16_t item[6];
-    bool vis[6];
-    for (int k = 0; k < np && k < 6; k++) {
+    float rt[3] = {-fw[2], 0, fw[0]}, sd = g_dom ? 1.0f : -1.0f, pos[7][3];
+    uint16_t item[7];
+    bool vis[7];
+    for (int k = 0; k < 6; k++) {  // (slots 0..5: the party's balls on the belt)
         float th = (75.0f - 30.0f * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
         for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * cf + rt[i] * cr) * 0.2f * m;
         pos[k][1] -= 0.62f * m;
         int sp, fm, ball = 28;
         bool sh;
-        item[k] = vr_party_mon(k, &sp, &fm, &sh, &ball) ? caught_item(ball) : 0;
-        if (!item[k]) item[k] = 1710;
+        item[k] = k < np ? (vr_party_mon(k, &sp, &fm, &sh, &ball) && caught_item(ball) ? caught_item(ball) : 1710) : 0;
         vis[k] = true;
         for (int h = 0; h < 2; h++) if (g_hand[h].state == HOLDING && g_hand[h].kind == K_POKE && g_hand[h].slot == k) vis[k] = false;
     }
-    vr_realball_want(np < 6 ? np : 6, (const float (*)[3])pos, item, vis);
+    // slot 6: the ball in your hand - a party ball's kind, or the selected one (an empty ball); kept ready, hidden,
+    // at your dominant hand while you hold none
+    int hh = -1;
+    for (int h = 0; h < 2; h++) if (g_hand[h].state == HOLDING && in->hand_valid[h]) hh = h;
+    int hp = hh >= 0 ? hh : (g_dom ? 1 : 0);
+    uint32_t sel = selected_item();
+    item[6] = hh < 0 ? 0xffff  // (nothing held: whatever it is, ready)
+              : g_hand[hh].kind == K_POKE ? item[g_hand[hh].slot] : (uint16_t)(sel >= 1710 && sel <= 1785 ? sel : 1710);
+    if (!item[6]) item[6] = 1710;
+    for (int i = 0; i < 3; i++) pos[6][i] = in->hand[hp][i] + in->hand_dir[hp][i] * 0.035f * m;
+    vis[6] = hh >= 0;
+    vr_realball_want(7, (const float (*)[3])pos, item, vis);
 }
 
 // Each scene camera update (game thread): the hands in the world, their velocity (world units / s), the grips
@@ -422,7 +433,7 @@ static bool take_throw(uint64_t o, float *gv) {
 #define PLA_LAUNCH 0x7001a748b0ull
 static int launch_hook(struct Cpu *c, uint64_t addr) {
     (void)addr;
-    if (!gptr(XREG(c, 1))) return 0;
+    if (!gptr(XREG(c, 1)) || XREG(c, 30) != 0x7001a8ed50ull) return 0;  // (the throw's own launch only)
     float *p = (float *)(uintptr_t)XREG(c, 1);
     pthread_mutex_lock(&g_lock);
     bool use = g_pending.armed && g_pending.have_hand && vr_present_count <= g_pending.until;
@@ -439,7 +450,7 @@ static int launch_hook(struct Cpu *c, uint64_t addr) {
 
 // Arceus: the flight step's velocity read - the game's function first, then its result (v0) replaced
 static int vel_get_hook(struct Cpu *c, uint64_t addr) {
-    if (XREG(c, 30) != g_bg->from) return 0;
+    if (XREG(c, 30) != g_bg->from || vr_realball_is(XREG(c, 19))) return 0;  // (x19: the flight step's ball)
     uint64_t o = XREG(c, 0);
     vr_api->call_original(c, addr);
     float v[3] = {VREG_F(c, 0, 0), VREG_F(c, 0, 1), VREG_F(c, 0, 2)};
@@ -660,7 +671,7 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         }
     }
     for (int h = 0; h < 2 && n < max; h++) {  // (a ball in hand: in the palm, its button ahead)
-        if (g_hand[h].state != HOLDING || !s->hand_ok[h]) continue;
+        if (g_hand[h].state != HOLDING || !s->hand_ok[h] || (vr_realball_on() && !g_za)) continue;
         VrBall *b = &out[n++];
         float off[3] = {0, 0, -0.035f}, o[3], fwd[3] = {0, 0, -1}, upv[3] = {0, 1, 0};
         qrot3(s->hand[h].q, off, o);
