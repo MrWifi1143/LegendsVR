@@ -106,6 +106,11 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 - The ball flies the way your hand went, 0.6x to 1.4x the game's speed with how hard you threw; within 20° of where the game
   aims (ZL lock) it takes the game's aim. Buzzes as you take, cycle, throw and recall.
 
+**Real balls (Arceus, testing):** `belt_balls = real` in legendsvr.ini makes the belt's party balls and the ball in
+your hand the game's own Poké Balls - real objects in the world, lit and shadowed like everything else, each the kind
+its Pokémon was caught in (no items are used). Not tried in a headset yet: report how they sit on the belt, whether
+they keep up as you walk and turn, and whether the game's aim ever locks onto them.
+
 The ball starts at your hand (`LEGENDSVR_HAND_START=0`: from the
 game's hand). In Legends Z-A the same belt: your party's balls (their Pokémon picked on the party bar), the empty ball
 over your shoulder is the aim's picker - its stick flick steps through your balls and the one in your hand is the one
