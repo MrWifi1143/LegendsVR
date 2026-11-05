@@ -105,6 +105,9 @@ static VrShot shot_for(uint64_t present) {
             s.eye = 0, s.pair = true;
             s.pose = v.eye[0], s.fov = v.fov[0];
             s.pose1 = v.eye[1], s.fov1 = v.fov[1];
+            static float ipd_k = -1;  // (LEGENDSVR_TEST_IPD=<k>: the eyes k times as far apart - eye 1's artifacts show)
+            if (ipd_k < 0) ipd_k = getenv("LEGENDSVR_TEST_IPD") ? (float)atof(getenv("LEGENDSVR_TEST_IPD")) : 1.0f;
+            if (ipd_k != 1.0f) for (int i = 0; i < 3; i++) s.pose1.p[i] = s.pose.p[i] + (s.pose1.p[i] - s.pose.p[i]) * ipd_k;
         } else if (g_stereo) {
             // (eyes taken in turn by the setups the game asks for - not by present number: a frame the game doesn't
             // draw again would show one eye twice)
