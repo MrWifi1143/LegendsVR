@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <vulkan/vulkan.h>
+
 #include "plugin.h"
 
 extern const LarecompPluginApi *vr_api;
@@ -57,6 +59,9 @@ typedef struct {
     bool pair;        // stereo pairs (the recomp draws the frame again for eye 1, api.set_stereo): eye 1's view below
     VrPose pose1;
     VrFov fov1;
+    VrPose head;      // (the head and the controllers' grips when this setup was made - the belt's balls drawn with it)
+    VrPose hand[2];
+    bool hand_ok[2];
 } VrShot;
 // Stereo pairs: both eyes of one moment - the game draws eye 0 (left), the recomp draws the same frame again with eye
 // 1's view (camera.c vr_camera_stereo_cbuf). Without it (an older recomp, LEGENDSVR_PAIRS=0): one eye per frame.
@@ -118,7 +123,14 @@ void vr_throw_update(const VrThrowIn *in);
 uint64_t vr_throw_buttons(void);  // (input.c: the game's buttons the belt holds)
 uint64_t vr_throw_mask(void);     // (input.c: and those it keeps from the game)
 bool vr_throw_holding(int hand);  // (camera.c: that hand holds a ball)
-bool vr_throw_stick(int hand, float x);  // (input.c: that hand's stick across - true: the belt took it)
+bool vr_throw_stick(int hand, float x);
+// A ball to draw (draw.c): its center (local space, meters), radius, where its button faces, its top half's color
+typedef struct { float p[3], r, face[3], top[3], highlight; int species, form; bool shiny; } VrBall;  // (species: its icon on top, 0 none)
+int vr_belt_balls(const VrShot *s, VrBall *out, int max);  // (throw.c: the belt's balls and those in hand for this setup)
+void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s);
+void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present);
+void vr_draw_shot_submitted(void);
+void vr_draw_init(VkDevice dev, VkPhysicalDevice pd, VkQueue queue);  // (input.c: that hand's stick across - true: the belt took it)
 // input.c: a buzz in a controller (hand 0 left, 1 right; amplitude 0..1, seconds) - any thread, sent with the next poll
 void vr_haptic(int hand, float amplitude, float seconds);
 // camera.c -> body.c: the player character's body object (position at +0x90, rotation matrix at +0x60), 0 not found

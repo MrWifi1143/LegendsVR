@@ -96,10 +96,12 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 
 **The Poké Ball belt (prototype).** In Legends: Arceus:
 - **Your team on your belt:** a ball for each Pokémon in your party around your waist, from your dominant side (party 1)
-  across the front (30° apart). Squeeze the grip near one and throw it: that Pokémon is sent out.
+  across the front (30° apart), its Pokémon's icon on top (the game's own, read from `extracted/romfs`); the one your
+  hand can take glows. Squeeze the grip near one and throw it: that Pokémon is sent out.
 - **Calling it back:** grab its ball again, point it ahead, hold the trigger and flick your wrist back.
 - **An empty ball over your shoulder:** reach over your dominant hand's shoulder and squeeze; while you hold it, flick that
-  hand's stick sideways for the next / last kind of ball (the stick doesn't snap turn then). Throw it to catch.
+  hand's stick sideways for the next / last kind of ball (the stick doesn't snap turn then; the ball in your hand takes
+  that kind's colors). Throw it to catch.
 - The ball flies the way your hand went, 0.6x to 1.4x the game's speed with how hard you threw; within 20° of where the game
   aims (ZL lock) it takes the game's aim. Buzzes as you take, cycle, throw and recall.
 
@@ -204,8 +206,8 @@ slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target
 ## Not yet
 
 - Tried on real hardware: everything here was checked with Monado's simulated headset and made-up controllers only.
-- The belt: in Arceus the ball leaves from the game's own hand, not yours; the belt and the balls aren't drawn yet (you feel
-  them: buzzes); recall only knows what the belt sent out; Z-A has no party belt yet.
+- The belt: in Arceus the ball leaves from the game's own hand, not yours; the balls are drawn over the game's image (no
+  depth from the game: your game hands don't hide them) and only in the headset (not the desktop window); recall only knows what the belt sent out; Z-A has no party belt yet.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
 - Legs and crouching from your real height. (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
   your head is then becomes the character's head.)

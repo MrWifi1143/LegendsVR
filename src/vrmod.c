@@ -153,6 +153,7 @@ static void *xr_thread(void *arg);
 
 static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev, uint32_t qfam, VkQueue queue) {
     g_vkinst = instance, g_pd = pd, g_dev = dev, g_qfam = qfam, g_queue = queue;
+    vr_draw_init(dev, pd, queue);
     XrGraphicsRequirementsVulkanKHR req = {XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};
     if (pGetReq) XR_OK(pGetReq(g_inst, g_system, &req));  // (required before xrCreateSession)
     XrGraphicsBindingVulkanKHR gb = {XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR, NULL, instance, pd, dev, qfam, 0};
@@ -316,6 +317,8 @@ static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w
     }
     barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+    vr_draw_balls(cb, dst, srgb_of(fmt), w, h, shot);  // (the belt's balls, over the game's image)
+    if (eye == 0) vr_draw_shot(cb, dst, w, h, vr_present_count);
     barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT);
     g_held[eye] = true;
     g_held_shot[eye] = *shot;
@@ -352,6 +355,7 @@ static void hook_frame_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint
 
 // The frame's commands are on the queue: its images can go to the compositor
 static void hook_frame_submitted(void) {
+    vr_draw_shot_submitted();
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < 2; i++)
         if (g_held[i]) {

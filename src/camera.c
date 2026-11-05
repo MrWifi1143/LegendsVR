@@ -100,6 +100,10 @@ static VrShot shot_for(uint64_t present) {
     }
     VrViews v = g_views;
     VrShot s = {.valid = true, .eye = -1, .pose = {{0, 0, 0, 1}, {0, 0, 0}}, .fov = {-0.83f, 0.83f, 0.4663f, -0.4663f}};  // (no head yet: the game's own)
+    if (v.valid) {
+        s.head = v.head;
+        for (int h = 0; h < 2; h++) s.hand_ok[h] = v.hand_valid[h], s.hand[h] = v.hand[h];
+    }
     if (v.valid && !g_no_head) {
         if (vr_pairs) {  // (both eyes of this moment: eye 0 drawn by the game, eye 1 by the recomp's second run)
             s.eye = 0, s.pair = true;
@@ -453,6 +457,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                         }
                 }
             }
+        }
+        {   // (the hands as this frame's setup has them, made-up ones included: the balls in hand are drawn there)
+            pthread_mutex_lock(&g_lock);
+            unsigned slot = present % RING;
+            if (g_ring[slot].present == present)
+                for (int h = 0; h < 2; h++) g_ring[slot].shot.hand_ok[h] = hv.hand_valid[h], g_ring[slot].shot.hand[h] = hv.hand[h];
+            pthread_mutex_unlock(&g_lock);
         }
         V3 pf = v3(0, 0, 0);
         VrBody b = {.valid = player_at(self, &pf), .first = first, .feet = {pf.x, pf.y, pf.z}, .yaw = atan2f(-Zb.x, -Zb.z),

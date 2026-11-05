@@ -388,6 +388,113 @@ static int vel_obj_hook(struct Cpu *c, uint64_t addr) {
     return 0;  // (the step runs, with the hand's velocity)
 }
 
+// A party slot's Pokemon (Arceus' party block holds them as the Switch stores them: PA8, encrypted - blocks of 0x58
+// shuffled by (EC >> 13) & 31 and XORed with an LCRNG seeded with the EC; PKHeX's PokeCrypto, as pkm_link.c)
+static const uint8_t k_pos[32 * 4] = {
+    0, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2, 0, 2, 3, 1, 0, 3, 2, 1, 1, 0, 2, 3, 1, 0, 3, 2,
+    2, 0, 1, 3, 3, 0, 1, 2, 2, 0, 3, 1, 3, 0, 2, 1, 1, 2, 0, 3, 1, 3, 0, 2, 2, 1, 0, 3, 3, 1, 0, 2,
+    2, 3, 0, 1, 3, 2, 0, 1, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2, 0, 2, 3, 1, 0, 3, 2, 1, 0,
+    0, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2, 0, 2, 3, 1, 0, 3, 2, 1, 1, 0, 2, 3, 1, 0, 3, 2};
+bool vr_party_mon(int k, int *species, int *form, bool *shiny) {
+    if (!g_wh || k < 0 || k >= 6 || k >= party_count()) return false;
+    uint64_t r = *(const uint64_t *)(uintptr_t)(0x7000000000ull + g_wh->save_root);
+    uint64_t b = gptr(r) ? *(const uint64_t *)(uintptr_t)(r + g_wh->party_blk) : 0;
+    if (!gptr(b)) return false;
+    uint8_t d[0x168], t[4 * 0x58];
+    memcpy(d, (const void *)(uintptr_t)(b + 0x68 + (uint64_t)k * g_wh->party_slot), sizeof d);
+    uint32_t ec = (uint32_t)d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24, seed = ec;
+    for (int i = 8; i + 1 < 0x168; i += 2) {
+        seed = 0x41C64E6Du * seed + 0x6073u;
+        d[i] ^= (uint8_t)(seed >> 16), d[i + 1] ^= (uint8_t)(seed >> 24);
+    }
+    memcpy(t, d + 8, sizeof t);
+    uint32_t sv = (ec >> 13) & 31;
+    for (int i = 0; i < 4; i++) memcpy(d + 8 + i * 0x58, t + k_pos[sv * 4 + i] * 0x58, 0x58);
+    uint16_t sum = 0;
+    for (int i = 8; i < 0x168; i += 2) sum = (uint16_t)(sum + (d[i] | d[i + 1] << 8));
+    if (sum != (uint16_t)(d[6] | d[7] << 8)) return false;
+    *species = d[8] | d[9] << 8;
+    *form = d[0x24];
+    uint32_t pid = (uint32_t)d[0x1c] | (uint32_t)d[0x1d] << 8 | (uint32_t)d[0x1e] << 16 | (uint32_t)d[0x1f] << 24;
+    uint32_t tid = (uint32_t)(d[0x0c] | d[0x0d] << 8), sid = (uint32_t)(d[0x0e] | d[0x0f] << 8);
+    *shiny = (tid ^ sid ^ (pid >> 16) ^ (pid & 0xffff)) < 16;
+    return *species > 0 && *species < 1100;
+}
+
+// ---- what draw.c draws: the party balls on the belt and a ball in each hand that holds one (local space, meters)
+static void kind_color(uint32_t item, float c[3]) {  // (Legends: Arceus' balls by item id; others grey)
+    static const struct { uint16_t id; float r, g, b; } k[] = {
+        {1710, 0.62f, 0.12f, 0.04f}, {1711, 0.08f, 0.22f, 0.62f}, {1712, 0.75f, 0.6f, 0.05f}, {1713, 0.45f, 0.7f, 0.85f},
+        {1746, 0.1f, 0.4f, 0.8f}, {1747, 0.05f, 0.7f, 0.75f}, {1748, 0.35f, 0.35f, 0.38f}, {1749, 0.25f, 0.25f, 0.3f},
+        {1750, 0.12f, 0.12f, 0.15f}, {1771, 0.85f, 0.72f, 0.35f}, {1785, 0.5f, 0.18f, 0.6f}};
+    c[0] = c[1] = c[2] = 0.55f;
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++)
+        if (k[i].id == item) c[0] = k[i].r, c[1] = k[i].g, c[2] = k[i].b;
+}
+static uint32_t selected_item(void) {  // (the wheel's item: its visible ring +0x660 - 12-byte entries: index, count<<16|id)
+    uint64_t w = g_wheel;
+    if (!w || !g_wh) return 0;
+    uint32_t sel = *(const uint32_t *)(uintptr_t)(w + g_wh->item_off);
+    for (int i = 0; i < 5; i++) {
+        const uint32_t *e = (const uint32_t *)(uintptr_t)(w + 0x660 + 12 * i);
+        if (e[0] == sel && (e[1] & 0xffff)) return e[1] & 0xffff;
+    }
+    return 0;
+}
+static void qrot3(const float q[4], const float v[3], float o[3]) {
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    float tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
+    o[0] = v[0] + w * tx + (y * tz - z * ty), o[1] = v[1] + w * ty + (z * tx - x * tz), o[2] = v[2] + w * tz + (x * ty - y * tx);
+}
+int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
+    if (!g_on || !g_hooked) return 0;
+    int n = 0;
+    // (the head's level forward, its right; the belt as in vr_throw_update - 0.62 m below the eyes, 0.2 m out)
+    float f0[3] = {0, 0, -1}, fw[3];
+    qrot3(s->head.q, f0, fw);
+    fw[1] = 0;
+    float fl = sqrtf(fw[0] * fw[0] + fw[2] * fw[2]);
+    if (fl < 1e-3f) return 0;
+    fw[0] /= fl, fw[2] /= fl;
+    float rt[3] = {-fw[2], 0, fw[0]}, sd = g_dom ? 1.0f : -1.0f;  // (forward x up)
+    int np = g_wheel ? party_count() : -1;
+    for (int k = 0; k < np && n < max; k++) {
+        bool taken = false;
+        for (int h = 0; h < 2; h++) taken |= g_hand[h].state == HOLDING && g_hand[h].kind == K_POKE && g_hand[h].slot == k;
+        if (taken) continue;  // (in your hand: drawn there)
+        float th = (75.0f - 30.0f * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
+        VrBall *b = &out[n++];
+        for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * 0.2f;
+        b->p[1] -= 0.62f;
+        b->r = 0.03f;
+        kind_color(1710, b->top);
+        b->highlight = 0;
+        b->species = 0;
+        bool sh;
+        if (vr_party_mon(k, &b->species, &b->form, &sh)) b->shiny = sh;
+        for (int h = 0; h < 2; h++) {  // (a free hand close enough to take it: it lights up)
+            if (!s->hand_ok[h] || g_hand[h].state != IDLE) continue;
+            float dx = s->hand[h].p[0] - b->p[0], dy = s->hand[h].p[1] - b->p[1], dz = s->hand[h].p[2] - b->p[2];
+            if (dx * dx + dy * dy + dz * dz < 0.12f * 0.12f) b->highlight = 1;
+        }
+    }
+    for (int h = 0; h < 2 && n < max; h++) {  // (a ball in hand: in the palm, its button ahead)
+        if (g_hand[h].state != HOLDING || !s->hand_ok[h]) continue;
+        VrBall *b = &out[n++];
+        float off[3] = {0, 0, -0.035f}, o[3], fwd[3] = {0, 0, -1};
+        qrot3(s->hand[h].q, off, o);
+        qrot3(s->hand[h].q, fwd, b->face);
+        for (int i = 0; i < 3; i++) b->p[i] = s->hand[h].p[i] + o[i];
+        b->r = 0.037f;
+        kind_color(g_hand[h].kind == K_BALL ? selected_item() : 1710, b->top);
+        b->highlight = 0;
+        b->species = 0;
+        bool sh;
+        if (g_hand[h].kind == K_POKE && vr_party_mon(g_hand[h].slot, &b->species, &b->form, &sh)) b->shiny = sh;
+    }
+    return n;
+}
+
 void vr_throw_install(uint64_t title_id) {
     const char *e = getenv("LEGENDSVR_BELT");
     if (e && !strcmp(e, "0")) g_on = false;
