@@ -197,7 +197,8 @@ slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target
 
 ## Not yet
 
-- The HUD is drawn into the 3D image: its corners are outside the headset's part of it.
-- Fingers closing on the controllers' grip and trigger; throwing; the belt's Poké Balls and the phone as a menu.
+- Tried on real hardware: everything here was checked with Monado's simulated headset and made-up controllers only.
+- The belt: the ball leaves from the game's own hand, not yours; Legends Z-A has no belt yet.
+- Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
 - Legs and crouching from your real height; recentering.
 - Legends Z-A's near plane (the first-person arms close to the eyes may clip).
