@@ -45,6 +45,9 @@ extern volatile float vr_image_aspect;
 
 // camera.c: per-game hooks; returns true when this game's camera is driven by the headset
 bool vr_camera_install(uint64_t title_id);
+// input.c -> camera.c: snap turns - whether this game's free camera can take them, and one step (+1 right, -1 left)
+bool vr_camera_can_snap(void);
+void vr_camera_snap(int dir);
 // vrmod.c -> camera.c: the views the next game frames should render
 void vr_camera_set_views(const VrViews *v);
 // camera.c -> vrmod.c: the setup of the frame whose camera was set while vr_present_count was `present`

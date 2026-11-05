@@ -57,6 +57,13 @@ follow the arms. Only what's drawn changes: the game's own pose, its animation a
 | `LEGENDSVR_ARM_SCALE` | 1 | your hands' distance from your head x this (1: where your hands really are; 0: scaled to the character's arm over an adult's, 0.62 m) |
 | `LEGENDSVR_RESOLUTION` | 1 | the render height x this of the headset's recommended eye height (0: the game's own setting) |
 | `LEGENDSVR_WRIST_OFFSET` | 0.07 | meters from where the controller is held back to the wrist |
+| `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
+| `LEGENDSVR_SNAP_DEG` | 30 | degrees a snap turn turns |
+
+**Snap turning.** A flick of the right controller's stick across turns your view 30° at once (Legends: Arceus; Legends
+Z-A turns smoothly for now): the world never slides past you, which is what makes smooth turning sickening. It turns the
+game's own camera, so walking follows. Your gamepad's stick still turns it smoothly. Needs a recomp whose plugin hooks
+chain (LZ&A Recomp after 2026-11-04): an older one runs its own mouse-look hook there instead.
 
 **The controllers are the game's controller** (recomp plugin interface 2), by position as a gamepad maps:
 
@@ -142,7 +149,7 @@ XR_RUNTIME_JSON=<monado>/build/openxr_monado-dev.json XRT_COMPOSITOR_NULL=1 LARE
 Test switches: `LEGENDSVR_TEST_NOHEAD=1` (ignore the head pose: the simulated one wobbles),
 `LEGENDSVR_TEST_YAW=<deg>`, `LEGENDSVR_TEST_FOV=<deg>`, `LEGENDSVR_TEST_STEP=<present>` (turn 45° from then:
 latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame drew), `LEGENDSVR_LOG_EYES=<present>`,
-`LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
+`LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_SNAP=<present>` (one snap turn right then), `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
 slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to).
 
 ## Not yet

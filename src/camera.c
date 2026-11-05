@@ -164,12 +164,14 @@ typedef struct {
     uint64_t near_off;                // (in the camera: the near plane; 0 not known)
     uint64_t body_fn, body_vtable;    // (a function given the player's body as x0, and its class; 0 none)
     const char *name;
+    uint64_t turn_fn, yaw_off;        // (the free camera's input turn, x0 = that camera, and its yaw in radians: snap turns; 0 none)
 } Game;
 static const Game k_games[] = {
-    {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, 0x320, 0x234, 0x7002fee4e0ull, 0x7004187048ull, "Legends: Arceus 1.1.1"},
+    {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, 0x320, 0x234, 0x7002fee4e0ull, 0x7004187048ull, "Legends: Arceus 1.1.1",
+     0x700193d16cull, 0x360},
     // Legends Z-A (main build id B1F12FD919EAE86A): 0x70018cff60 also computes the projection from the field of
     // view, and serves several cameras a frame (shadows, reflections...) - the scene's is found by its view (below)
-    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0, 0, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A"},
+    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0, 0, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A", 0, 0},
 };
 static const Game *g_game;
 
@@ -332,6 +334,30 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     return 1;  // (the game's function already ran)
 }
 
+// Snap turns (input.c: a flick of the controllers' right stick): the free camera's own yaw turned by a step at once, in
+// its input turn (Legends: Arceus f_700193d16c: the stick turns it there, the mouse look too) - the view jumps, the
+// world never slides past (smooth turning you don't feel is the strongest nausea trigger), and walking follows the new
+// direction since it's the game's own camera that turned. A turn asked for while no free camera runs (menus, cutscenes)
+// is dropped after half a second.
+static volatile int g_snap_steps;          // (+: right)
+static volatile uint64_t g_snap_present;   // (the present it was asked at)
+static float g_snap_deg = 30.0f;           // LEGENDSVR_SNAP_DEG
+bool vr_camera_can_snap(void) { return g_game && g_game->turn_fn; }
+void vr_camera_snap(int dir) {
+    g_snap_present = vr_present_count;
+    __atomic_add_fetch(&g_snap_steps, dir, __ATOMIC_RELAXED);
+}
+static uint64_t g_test_snap;  // LEGENDSVR_TEST_SNAP=<present>: one snap turn right from then (tests: no controllers)
+static int turn_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (g_test_snap && vr_present_count >= g_test_snap) g_test_snap = 0, vr_camera_snap(1), VLOG("test: snap turn at present %llu\n", (unsigned long long)vr_present_count);
+    int n = __atomic_exchange_n(&g_snap_steps, 0, __ATOMIC_RELAXED);
+    if (!n || vr_present_count > g_snap_present + 30) return 0;
+    float *yaw = (float *)(uintptr_t)(XREG(c, 0) + g_game->yaw_off);
+    *yaw -= (float)n * g_snap_deg * 3.14159265f / 180.0f;  // (the yaw grows turning left)
+    return 0;  // (the game's turn runs as usual)
+}
+
 bool vr_camera_install(uint64_t title_id) {
     const char *e;
     if ((e = getenv("LEGENDSVR_WORLD_SCALE"))) g_scale = (float)atof(e);
@@ -349,12 +375,15 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_EYE_FORWARD"))) g_eye_fwd = (float)atof(e);
     if ((e = getenv("LEGENDSVR_HEAD_SMOOTH"))) g_head_smooth = (float)atof(e);
     if ((e = getenv("LEGENDSVR_TEST_HANDS"))) g_test_hands = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_SNAP_DEG"))) g_snap_deg = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_TEST_SNAP"))) g_test_snap = strtoull(e, NULL, 10);
     if ((e = getenv("LEGENDSVR_CAMERA")) && !strcmp(e, "0")) return false;  // cinema mode only
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
         if (k_games[i].title == title_id) {
             g_game = &k_games[i];
             vr_api->register_fnhook(g_game->update, render_cam);
             if (g_game->body_fn) vr_api->register_fnhook(g_game->body_fn, body_seen);
+            if (g_game->turn_fn) vr_api->register_fnhook(g_game->turn_fn, turn_hook);
             vr_body_install(title_id);
             VLOG("%s: the render camera update at %llx\n", g_game->name, (unsigned long long)g_game->update);
             return true;

@@ -8,6 +8,7 @@
 //   Oculus Touch: a A, b B, y X, x Y, grips L / R, triggers ZL / ZR, left menu +, the sticks
 //   Valve Index: right a A, b B; left b X, a Y; grips L / R, triggers ZL / ZR, the sticks
 //   (other controllers: the runtime's own remapping of one of these)
+#include <stdlib.h>
 #include <string.h>
 
 #include "vrinput.h"
@@ -78,6 +79,19 @@ void vr_input_setup(XrInstance inst, XrActionSet set, XrAction grip, bool frame_
     suggest(inst, "/interaction_profiles/khr/simple_controller", k_simple, sizeof k_simple / sizeof *k_simple, grip);
 }
 
+// Turning (LEGENDSVR_TURN): "snap" (the default) - a flick of the right stick across turns the view a step at once
+// (camera.c), the stick's sideways tilt kept from the game; "smooth": the stick turns the game's camera as on a gamepad.
+// (The player's own gamepad always turns it the game's way.) A flick: past 0.7, then back under 0.3 before the next.
+static int g_snap = -1;
+static int snap_turn(float x) {
+    static bool armed = true;
+    if (g_snap < 0) { const char *e = getenv("LEGENDSVR_TURN"); g_snap = !(e && !strcmp(e, "smooth")); }
+    if (!g_snap || !vr_camera_can_snap()) return 0;
+    if (fabsf(x) < 0.3f) armed = true;
+    else if (armed && fabsf(x) > 0.7f) armed = false, vr_camera_snap(x > 0 ? 1 : -1);
+    return 1;
+}
+
 void vr_input_poll(XrSession s, bool focused) {
     if (vr_api->abi < 2 || !vr_api->set_pad) return;  // (an older recomp: no controller input)
     uint64_t b = 0;
@@ -93,6 +107,7 @@ void vr_input_poll(XrSession s, bool focused) {
             XrActionStateGetInfo gi = {XR_TYPE_ACTION_STATE_GET_INFO, NULL, g_act[ST_L + k], XR_NULL_PATH};
             if (g_act[ST_L + k] && XR_SUCCEEDED(xrGetActionStateVector2f(s, &gi, &st)) && st.isActive) {
                 float x = st.currentState.x, y = st.currentState.y;
+                if (k == 1 && snap_turn(x)) x = 0;  // (the right stick across: snap turns)
                 ax[k * 2] = (int32_t)(fmaxf(-1.0f, fminf(1.0f, x)) * 32767), ax[k * 2 + 1] = (int32_t)(fmaxf(-1.0f, fminf(1.0f, y)) * 32767);
             }
         }
