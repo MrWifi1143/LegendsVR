@@ -23,6 +23,8 @@ typedef struct { float l, r, u, d; } VrFov;
 typedef struct {
     bool valid, tracked;  // (tracked: from hand tracking, each joint its own)
     float bend[5][3];
+    bool wrist_valid;     // (hand tracking: the real wrist - its place, and the palm's turn: -z the fingers, -y out of
+    VrPose wrist;         // the palm - in the views' space; the hand is put there rather than guessed from the grip)
 } VrFingers;
 
 // The headset's latest views (vrmod.c's frame loop, predicted for when a frame set up now will be seen)
@@ -82,6 +84,8 @@ typedef struct {
     bool hand_valid[2];
     float hand[2][3], hand_rot[2][9];
     VrFingers fingers[2];
+    bool wrist_valid[2];  // (hand tracking: the wrist's place and the palm's axes, world: the hand put there)
+    float wrist[2][3], wrist_rot[2][9];
 } VrBody;
 void vr_body_install(uint64_t title_id);
 // camera.c -> body.c: the player character's body object (position at +0x90, rotation matrix at +0x60), 0 not found

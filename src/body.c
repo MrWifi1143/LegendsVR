@@ -38,6 +38,7 @@ static float g_turn = 70.0f;      // LEGENDSVR_BODY_TURN: degrees the chest may 
 static float g_arm_scale = 1.0f;  // LEGENDSVR_ARM_SCALE: your hands' reach from your head x this (1: the hands where
                                   // yours are; 0: scaled to the character's arm over an adult's, 0.62 m)
 static float g_wrist = 0.07f;     // LEGENDSVR_WRIST_OFFSET: meters from where the controller is held back to the wrist
+static float g_palm = 0.025f;     // LEGENDSVR_PALM_OFFSET: meters from the handle's middle (the grip pose) to the hand's, toward its back
 
 // the player's head as last posed (camera.c puts the eyes there)
 static struct { bool valid; float p[3], fwd[3], up[3]; uint64_t present; } g_head;
@@ -552,13 +553,22 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
     for (int h = 0; h < 2; h++) {
         int side = h == 0 ? 1 : -1;  // (your left hand is the character's left: its +x)
         int a0 = bone_at(ps, S_ARM_01 + h), be, bh = bone_at(ps, S_HAND + h);
-        if (a0 < 0 || bh < 0 || !vb->hand_valid[h]) continue;  // (no controller: that hand folded too)
+        if (a0 < 0 || bh < 0 || !(vb->hand_valid[h] || vb->wrist_valid[h])) continue;  // (no controller: that hand folded too)
         bh = finger_root(ps, bh), be = ps->parent[bh];
         if (be < 0) continue;
-        V3 cx = at3(vb->hand_rot[h]), cz = at3(vb->hand_rot[h] + 6);
-        V3 fingers = DIR_MODEL(mul(cz, -1.0f)), palm = DIR_MODEL(mul(cx, (float)side));
-        V3 grip = POS_MODEL(at3(vb->hand[h]));
-        V3 wrist = sub(grip, mul(fingers, g_wrist * vb->scale / sc));
+        V3 fingers, palm, wrist;
+        if (vb->wrist_valid[h]) {  // (hand tracking: the wrist where it is; the palm joint's -z the fingers, -y out of the palm)
+            fingers = DIR_MODEL(mul(at3(vb->wrist_rot[h] + 6), -1.0f)), palm = DIR_MODEL(mul(at3(vb->wrist_rot[h] + 3), -1.0f));
+            wrist = POS_MODEL(at3(vb->wrist[h]));
+        } else {
+            // the grip (OpenXR's): its origin in the handle, -z where a straightened index finger points, +x out of the
+            // left palm / into the right; held, the palm lies on the handle (LEGENDSVR_PALM_OFFSET off its middle) and the
+            // wrist is LEGENDSVR_WRIST_OFFSET back from it
+            V3 cx = at3(vb->hand_rot[h]), cz = at3(vb->hand_rot[h] + 6);
+            fingers = DIR_MODEL(mul(cz, -1.0f)), palm = DIR_MODEL(mul(cx, (float)side));
+            V3 grip = POS_MODEL(at3(vb->hand[h]));
+            wrist = sub(sub(grip, mul(fingers, g_wrist * vb->scale / sc)), mul(palm, g_palm * vb->scale / sc));
+        }
         // the bind pose's hand: pointing on from the forearm, its palm (forearm x forward) x side - turned as held
         V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
         M3 hand = m3_frames(bf, bp, fingers, palm);
@@ -646,6 +656,7 @@ void vr_body_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_BODY_TURN"))) g_turn = (float)atof(e);
     if ((e = getenv("LEGENDSVR_ARM_SCALE"))) g_arm_scale = (float)atof(e);
     if ((e = getenv("LEGENDSVR_WRIST_OFFSET"))) g_wrist = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_PALM_OFFSET"))) g_palm = (float)atof(e);
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
         if (k_games[i].title == title_id) g_game = &k_games[i];
     if (!g_game) return;

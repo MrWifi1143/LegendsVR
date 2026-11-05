@@ -145,38 +145,82 @@ void vr_fingers_setup(XrInstance inst, XrSystemId sys, XrSession s) {
          g_ext_range ? ", held as around the controller" : "");
 }
 
-// A finger joint's bend toward the palm: the angle between the bone before it (a) and after it (b), positive when b
-// turns to the palm side (`palm`: out of the palm)
-static float joint_bend(XrVector3f p0, XrVector3f p1, XrVector3f p2, const float palm[3]) {
-    float a[3] = {p1.x - p0.x, p1.y - p0.y, p1.z - p0.z}, b[3] = {p2.x - p1.x, p2.y - p1.y, p2.z - p1.z};
-    float la = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]), lb = sqrtf(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
-    if (la < 1e-6f || lb < 1e-6f) return 0;
-    float c = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb);
-    float ang = acosf(fminf(fmaxf(c, -1.0f), 1.0f));
-    float side = (b[0] / lb - a[0] / la) * palm[0] + (b[1] / lb - a[1] / la) * palm[1] + (b[2] / lb - a[2] / la) * palm[2];
-    return side >= 0 ? ang : -ang;
-}
-// The bends from a hand's joints (XR_EXT_hand_tracking's 26: palm, wrist, then the thumb's 4, each finger's 5)
-static void bends_from_joints(const XrHandJointLocationEXT *j, VrFingers *f) {
-    XrQuaternionf q = j[XR_HAND_JOINT_PALM_EXT].pose.orientation;
-    // out of the palm: the palm joint's -y (its +y is out of the back of the hand)
-    float palm[3] = {-(2 * (q.x * q.y - q.w * q.z)), -(1 - 2 * (q.x * q.x + q.z * q.z)), -(2 * (q.y * q.z + q.w * q.x))};
+// ---- Hand tracking's joints -> the bends. A finger's joint: the signed angle between the bones before and after it
+// about the finger's hinge - across the hand (the forward direction x the palm normal) - so it stays right however far
+// the finger curls and mirrors for the left hand. The thumb bends another way: its two joints' plain angles. The palm
+// normal from the knuckles (little - index) x (middle knuckle - wrist), toward the palm.
+// Measured on SteamVR's own reference hand (its Index poses, the skeleton its hand tracking reports): the open hand
+// reads these (knuckle, middle, tip; thumb: its two joints) - taken off, so an open hand is the model's flat one. A
+// hand that keeps reading more open than them moves them there (another hand model behind the runtime).
+static float g_open[2][5][3] = {
+    {{0, 0, 0.046f}, {0.564f, 0, 0.169f}, {0.518f, 0, -0.026f}, {0.498f, 0, 0.034f}, {0.262f, 0, -0.038f}},
+    {{0, 0, 0.046f}, {0.564f, 0, 0.169f}, {0.518f, 0, -0.026f}, {0.498f, 0, 0.034f}, {0.262f, 0, -0.038f}}};
+typedef struct { float x, y, z; } F3;
+static F3 f3(XrVector3f v) { return (F3){v.x, v.y, v.z}; }
+static F3 fsub(F3 a, F3 b) { return (F3){a.x - b.x, a.y - b.y, a.z - b.z}; }
+static float fdot(F3 a, F3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static F3 fcross(F3 a, F3 b) { return (F3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+static F3 fnorm(F3 a) { float l = sqrtf(fdot(a, a)); return l > 1e-9f ? (F3){a.x / l, a.y / l, a.z / l} : a; }
+static float sangle(F3 a, F3 b, F3 ax) { a = fnorm(a), b = fnorm(b); return atan2f(fdot(fcross(a, b), ax), fdot(a, b)); }
+static float uangle(F3 a, F3 b) { a = fnorm(a), b = fnorm(b); return acosf(fminf(fmaxf(fdot(a, b), -1.0f), 1.0f)); }
+
+// raw readings (no offsets): side 0 left, 1 right
+static void joint_readings(const XrHandJointLocationEXT *j, int side, float r[5][3]) {
+#define P(i) f3(j[i].pose.position)
+    F3 n = fnorm(fcross(fsub(P(XR_HAND_JOINT_LITTLE_PROXIMAL_EXT), P(XR_HAND_JOINT_INDEX_PROXIMAL_EXT)),
+                        fsub(P(XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT), P(XR_HAND_JOINT_WRIST_EXT))));
+    if (side == 1) n = (F3){-n.x, -n.y, -n.z};  // (toward the palm: the right hand's cross product points out of its back)
+    F3 L = fnorm(fcross(fnorm(fsub(P(XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT), P(XR_HAND_JOINT_WRIST_EXT))), n));
     static const int base[5] = {XR_HAND_JOINT_THUMB_METACARPAL_EXT, XR_HAND_JOINT_INDEX_METACARPAL_EXT, XR_HAND_JOINT_MIDDLE_METACARPAL_EXT,
                                 XR_HAND_JOINT_RING_METACARPAL_EXT, XR_HAND_JOINT_LITTLE_METACARPAL_EXT};
-    for (int k = 0; k < 5; k++) {
-        if (k == 0) {  // (the thumb: metacarpal, proximal, distal, tip - its two joints; the metacarpal's angle off the wrist's
-            // line is ~0.6 rad at rest already: left alone, it would bend the resting thumb)
-            int b0 = base[0];
-            f->bend[0][0] = 0;
-            f->bend[0][1] = joint_bend(j[b0].pose.position, j[b0 + 1].pose.position, j[b0 + 2].pose.position, palm);
-            f->bend[0][2] = joint_bend(j[b0 + 1].pose.position, j[b0 + 2].pose.position, j[b0 + 3].pose.position, palm);
-        } else
-            for (int i = 0; i < 3; i++)
-                f->bend[k][i] = joint_bend(j[base[k] + i].pose.position, j[base[k] + i + 1].pose.position, j[base[k] + i + 2].pose.position, palm);
-        for (int i = 0; i < 3; i++) f->bend[k][i] = fminf(fmaxf(f->bend[k][i], -0.35f), 1.9f);
-    }
+    for (int k = 1; k < 5; k++)
+        for (int i = 0; i < 3; i++) r[k][i] = sangle(fsub(P(base[k] + i + 1), P(base[k] + i)), fsub(P(base[k] + i + 2), P(base[k] + i + 1)), L);
+    int t = base[0];
+    r[0][0] = 0;
+    r[0][1] = uangle(fsub(P(t + 1), P(t)), fsub(P(t + 2), P(t + 1)));
+    r[0][2] = uangle(fsub(P(t + 2), P(t + 1)), fsub(P(t + 3), P(t + 2)));
+#undef P
+}
+
+// One Euro filter (Casiez et al. 2012): little smoothing when fast, more when still - tracked fingers stop shimmering
+// without lagging a quick move. Per joint, at the headset's frame rate.
+typedef struct { float x, dx; bool init; } Euro;
+static float euro(Euro *e, float v, float dt) {
+    const float mincut = 1.5f, beta = 0.6f, dcut = 1.0f;
+    if (!e->init || dt <= 0) { e->x = v, e->dx = 0, e->init = true; return v; }
+    float ad = 1.0f / (1.0f + 1.0f / (6.2831853f * dcut * dt));
+    e->dx += ((v - e->x) / dt - e->dx) * ad;
+    float cut = mincut + beta * fabsf(e->dx), a = 1.0f / (1.0f + 1.0f / (6.2831853f * cut * dt));
+    e->x += (v - e->x) * a;
+    return e->x;
+}
+
+static void bends_from_joints(const XrHandJointLocationEXT *j, int side, float dt, VrFingers *f) {
+    static Euro flt[2][5][3];
+    float r[5][3];
+    joint_readings(j, side, r);
+    for (int k = 0; k < 5; k++)
+        for (int i = 0; i < 3; i++) {
+            if (k && i == 1) continue;  // (a finger's middle joint reads 0 open: nothing to learn there)
+            // (eased: a glitch of one frame hardly moves it, another hand model's open hand is learned within a second)
+            if (r[k][i] < g_open[side][k][i]) g_open[side][k][i] += (r[k][i] - g_open[side][k][i]) * 0.05f;
+        }
+    for (int k = 0; k < 5; k++)
+        for (int i = 0; i < 3; i++) f->bend[k][i] = euro(&flt[side][k][i], fminf(fmaxf(r[k][i] - g_open[side][k][i], -0.3f), 1.9f), dt);
+    f->bend[0][0] = 0;
+    // the wrist: its place, and the palm's turn
+    f->wrist_valid = (j[XR_HAND_JOINT_PALM_EXT].locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
+    XrPosef pp = j[XR_HAND_JOINT_PALM_EXT].pose;
+    XrVector3f w = j[XR_HAND_JOINT_WRIST_EXT].pose.position;
+    f->wrist = (VrPose){{pp.orientation.x, pp.orientation.y, pp.orientation.z, pp.orientation.w}, {w.x, w.y, w.z}};
     f->valid = f->tracked = true;
 }
+
+// The controller's inputs -> the bends, from the same reference hand's poses (each joint's turn from its open hand):
+// relaxed (SteamVR's rest pose), around the grip, the index resting on / pulling the trigger, the thumb on a button
+static const float k_relaxed[5][3] = {{0, 0.5f, 0.35f}, {0, 0.37f, 0}, {0, 0.31f, 0.31f}, {0, 0.26f, 0.23f}, {0, 0.26f, 0.26f}};
+static const float k_grip[5][3] = {{0}, {0}, {0.53f, 1.15f, 0.54f}, {0.62f, 1.19f, 0.16f}, {0.94f, 1.02f, 0.14f}};
+static const float k_trig_rest[3] = {0, 0.72f, 0.21f}, k_trig_pull[3] = {0, 0.89f, 0.53f}, k_thumb_on[3] = {0, 0.52f, 0.90f};
 
 static float act_float(XrSession s, int a, int h) {
     if (!g_act[a]) return 0;
@@ -191,39 +235,35 @@ static bool act_bool(XrSession s, int a, int h) {
     return XR_SUCCEEDED(xrGetActionStateBoolean(s, &gi, &st)) && st.isActive && st.currentState;
 }
 
-// (test) A made-up tracked hand - palm joint unturned (out of the palm: -y), fingers along -z - each finger's joints
-// bent by known angles toward the palm: what bends_from_joints gets back
-static void fingers_selftest(void) {
-    XrHandJointLocationEXT j[XR_HAND_JOINT_COUNT_EXT];
-    memset(j, 0, sizeof j);
+// (test) A made-up right hand - fingers along -z, palm toward -y - read flat, then with each finger's joints bent toward
+// the palm by known angles: the difference of the readings should be those angles
+static void make_hand(XrHandJointLocationEXT *j, const float bend[3]) {
+    memset(j, 0, sizeof *j * XR_HAND_JOINT_COUNT_EXT);
     for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; i++) j[i].pose.orientation.w = 1;
-    static const float want[3] = {0.3f, 0.6f, 0.9f}, seg[4] = {0.06f, 0.04f, 0.025f, 0.02f};
+    static const float seg[4] = {0.06f, 0.04f, 0.025f, 0.02f};
     static const int base[5] = {XR_HAND_JOINT_THUMB_METACARPAL_EXT, XR_HAND_JOINT_INDEX_METACARPAL_EXT, XR_HAND_JOINT_MIDDLE_METACARPAL_EXT,
                                 XR_HAND_JOINT_RING_METACARPAL_EXT, XR_HAND_JOINT_LITTLE_METACARPAL_EXT};
-    for (int k = 1; k < 5; k++) {  // (metacarpal straight from the wrist, then each joint turned a little more toward -y)
-        float x = (k - 2.5f) * 0.02f, y = 0, z = -0.02f, ang = 0;
+    j[XR_HAND_JOINT_WRIST_EXT].pose.position = (XrVector3f){0, 0, 0};
+    for (int k = 0; k < 5; k++) {  // (right hand, palm down: the thumb at -x... the little finger at +x)
+        float x = (k - 2.0f) * 0.02f, y = 0, z = -0.02f, ang = 0;
         j[base[k]].pose.position = (XrVector3f){x, y, z};
-        for (int i = 0; i < 4; i++) {
-            if (i >= 1) ang += want[i - 1];
+        for (int i = 0; i < (k ? 4 : 3); i++) {
+            if (i >= 1 || !k) ang += k ? bend[i - 1] : (i ? bend[i] : 0);
             y -= seg[i] * sinf(ang), z -= seg[i] * cosf(ang);
             j[base[k] + i + 1].pose.position = (XrVector3f){x, y, z};
         }
     }
-    {   // (the thumb: from the wrist out to its side, then bent at its two joints)
-        float x = 0.03f, y = 0, z = 0, ang = 0;
-        int b = base[0];
-        j[b].pose.position = (XrVector3f){x, y, z - 0.01f};
-        z -= 0.01f;
-        for (int i = 0; i < 3; i++) {
-            ang += want[i + 1 > 2 ? 2 : i] * (i ? 1.0f : 0.0f);
-            y -= seg[i] * sinf(ang), z -= seg[i] * cosf(ang);
-            j[b + i + 1].pose.position = (XrVector3f){x, y, z};
-        }
-    }
-    VrFingers f = {0};
-    bends_from_joints(j, &f);
+}
+static void fingers_selftest(void) {
+    static const float flat[3] = {0}, bent[3] = {0.3f, 0.6f, 0.9f};
+    XrHandJointLocationEXT j[XR_HAND_JOINT_COUNT_EXT];
+    float r0[5][3], r1[5][3];
+    make_hand(j, flat);
+    joint_readings(j, 1, r0);
+    make_hand(j, bent);
+    joint_readings(j, 1, r1);
     for (int k = 0; k < 5; k++)
-        VLOG("fingers test: finger %d bends %.3f %.3f %.3f (made %s)\n", k, f.bend[k][0], f.bend[k][1], f.bend[k][2],
+        VLOG("fingers test: finger %d bends %.3f %.3f %.3f (made %s)\n", k, r1[k][0] - r0[k][0], r1[k][1] - r0[k][1], r1[k][2] - r0[k][2],
              k ? "0.300 0.600 0.900" : "thumb 0 0.600 0.900");
 }
 
@@ -242,25 +282,45 @@ static void fingers_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFi
             if (XR_SUCCEEDED(pLocateHT(g_ht[h], &li, &locs)) && locs.isActive) {
                 bool ok = true;
                 for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; i++) ok = ok && (jl[i].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
-                if (ok) bends_from_joints(jl, &want), tracked = true;
+                static XrTime last[2];
+                float dt = last[h] && t > last[h] ? (float)((double)(t - last[h]) * 1e-9) : 0.011f;
+                last[h] = t;
+                if (ok) bends_from_joints(jl, h, fminf(dt, 0.1f), &want), tracked = true;
             }
+        }
+        static int test_track = -1;  // (LEGENDSVR_TEST_TRACK=1: a made-up tracked hand closing and opening, through the
+        // whole tracking path - the left hand mirrored; camera.c's made-up controllers place it)
+        if (test_track < 0) test_track = getenv("LEGENDSVR_TEST_TRACK") != NULL;
+        if (test_track && !tracked) {
+            static float ph;
+            ph += 0.02f;
+            float k = 0.5f - 0.5f * cosf(ph), bent[3] = {0.9f * k, 1.4f * k, 0.8f * k};
+            XrHandJointLocationEXT jl[XR_HAND_JOINT_COUNT_EXT];
+            make_hand(jl, bent);
+            for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; i++) {
+                if (!h) jl[i].pose.position.x = -jl[i].pose.position.x;
+                jl[i].locationFlags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            }
+            bends_from_joints(jl, h, 0.011f, &want), tracked = true;
         }
         if (!tracked && g_fmode >= 1 && focused) {
             float g = act_float(s, A_GRIP, h), tr = act_float(s, A_TRIG, h);
-            if (tr < 0.12f && act_bool(s, A_ITOUCH, h)) tr = 0.12f;  // (resting on the trigger)
-            bool thumb = act_bool(s, A_TTOUCH, h);
-            static const float kf[3] = {1.2f, 1.45f, 1.0f}, ki[3] = {1.0f, 1.3f, 0.9f}, kt[3] = {0.25f, 0.55f, 0.5f};
+            bool on_trig = tr > 0.02f || act_bool(s, A_ITOUCH, h), thumb = act_bool(s, A_TTOUCH, h);
             for (int i = 0; i < 3; i++) {
-                want.bend[0][i] = thumb ? kt[i] : 0;
-                want.bend[1][i] = tr * ki[i];
-                for (int k = 2; k < 5; k++) want.bend[k][i] = g * kf[i];
+                want.bend[0][i] = thumb ? k_thumb_on[i] : k_relaxed[0][i];
+                want.bend[1][i] = on_trig ? k_trig_rest[i] + (k_trig_pull[i] - k_trig_rest[i]) * tr : k_relaxed[1][i];
+                for (int k = 2; k < 5; k++) want.bend[k][i] = k_relaxed[k][i] + (k_grip[k][i] - k_relaxed[k][i]) * g;
             }
         }
-        float a = tracked ? 1.0f : 0.35f;  // (tracking: as it comes; the controller's: eased)
+        if (!tracked && !(g_fmode >= 1 && focused))  // (no input at all: the relaxed hand)
+            for (int k = 0; k < 5; k++) for (int i = 0; i < 3; i++) want.bend[k][i] = k_relaxed[k][i];
+        float a = tracked ? 1.0f : 0.35f;  // (tracking: filtered already; the controller's: eased)
         for (int k = 0; k < 5; k++)
             for (int i = 0; i < 3; i++) sm[h].bend[k][i] += (want.bend[k][i] - sm[h].bend[k][i]) * a;
         sm[h].valid = g_fmode > 0;
         sm[h].tracked = tracked;
+        sm[h].wrist_valid = tracked && want.wrist_valid;
+        sm[h].wrist = want.wrist;
         out[h] = sm[h];
     }
     static int test = -1;  // (LEGENDSVR_TEST_JOINTS=1: the joints-to-bends math checked once on a made-up hand)

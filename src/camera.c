@@ -327,6 +327,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 hv.hand_valid[h] = true;
                 hv.hand[h] = (VrPose){{0, 0, 0, 1}, {hp[0] + (h ? 0.22f : -0.2f), hp[1] - (h ? 0.12f : 0.3f) + 0.08f * sinf(t + h),
                                                     hp[2] - 0.4f + 0.1f * cosf(t * 0.7f + h)}};
+                if (hv.fingers[h].wrist_valid) memcpy(hv.fingers[h].wrist.p, hv.hand[h].p, 12);  // (LEGENDSVR_TEST_TRACK: put there)
                 if (getenv("LEGENDSVR_TEST_CURL")) {  // (the fingers closing and opening, the right hand's from the pinky)
                     hv.fingers[h].valid = true;
                     for (int f = 0; f < 5; f++)
@@ -343,10 +344,17 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         V3 hd = add(head_world, mul(TO_WORLD(sub(v3(hv.head.p[0], hv.head.p[1], hv.head.p[2]), origin)), g_scale));
         b.head[0] = hd.x, b.head[1] = hd.y, b.head[2] = hd.z;
         for (int h = 0; h < 2; h++) {
+            b.fingers[h] = hv.fingers[h];
+            if (hv.valid && hv.fingers[h].wrist_valid) {  // (hand tracking: the real wrist, world; the hand shows without a controller too)
+                const VrPose *wp = &hv.fingers[h].wrist;
+                V3 w = add(head_world, mul(TO_WORLD(sub(v3(wp->p[0], wp->p[1], wp->p[2]), origin)), g_scale));
+                b.wrist_valid[h] = true, b.wrist[h][0] = w.x, b.wrist[h][1] = w.y, b.wrist[h][2] = w.z;
+                V3 ax[3] = {TO_WORLD(qrot(wp->q, v3(1, 0, 0))), TO_WORLD(qrot(wp->q, v3(0, 1, 0))), TO_WORLD(qrot(wp->q, v3(0, 0, 1)))};
+                for (int k = 0; k < 3; k++) b.wrist_rot[h][k * 3] = ax[k].x, b.wrist_rot[h][k * 3 + 1] = ax[k].y, b.wrist_rot[h][k * 3 + 2] = ax[k].z;
+            }
             if (!hv.valid || !hv.hand_valid[h]) continue;
             V3 w = add(head_world, mul(TO_WORLD(sub(v3(hv.hand[h].p[0], hv.hand[h].p[1], hv.hand[h].p[2]), origin)), g_scale));
             b.hand_valid[h] = true, b.hand[h][0] = w.x, b.hand[h][1] = w.y, b.hand[h][2] = w.z;
-            b.fingers[h] = hv.fingers[h];
             V3 ax[3] = {TO_WORLD(qrot(hv.hand[h].q, v3(1, 0, 0))), TO_WORLD(qrot(hv.hand[h].q, v3(0, 1, 0))),
                         TO_WORLD(qrot(hv.hand[h].q, v3(0, 0, 1)))};
             for (int k = 0; k < 3; k++) b.hand_rot[h][k * 3] = ax[k].x, b.hand_rot[h][k * 3 + 1] = ax[k].y, b.hand_rot[h][k * 3 + 2] = ax[k].z;
