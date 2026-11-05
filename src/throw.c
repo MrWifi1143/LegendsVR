@@ -431,12 +431,12 @@ static void kind_color(uint32_t item, float c[3]) {  // (Legends: Arceus' balls 
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (k[i].id == item) c[0] = k[i].r, c[1] = k[i].g, c[2] = k[i].b;
 }
-static uint32_t selected_item(void) {  // (the wheel's item: its visible ring +0x660 - 12-byte entries: index, count<<16|id)
+static uint32_t selected_item(void) {  // (the wheel's item: its visible ring +0x664 - 12-byte entries: index, count<<16|id)
     uint64_t w = g_wheel;
     if (!w || !g_wh) return 0;
     uint32_t sel = *(const uint32_t *)(uintptr_t)(w + g_wh->item_off);
     for (int i = 0; i < 5; i++) {
-        const uint32_t *e = (const uint32_t *)(uintptr_t)(w + 0x660 + 12 * i);
+        const uint32_t *e = (const uint32_t *)(uintptr_t)(w + 0x664 + 12 * i);
         if (e[0] == sel && (e[1] & 0xffff)) return e[1] & 0xffff;
     }
     return 0;
