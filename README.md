@@ -32,9 +32,11 @@ game's camera gives the direction: the right stick still turns it. Its pitch is 
 and your head does the looking up and down. The field of view is the headset's own. `LEGENDSVR_FIRST_PERSON=0`: the
 game's third-person camera instead.
 
-**The upper body follows you.** With controllers, the character's arms reach for them (two-bone IK on shoulder, elbow
-and wrist; the hands turned the way you hold them) and its chest turns toward where you look. Clothes and sleeves
-follow the arms. Only what's drawn changes: the game's own pose, its animation and physics are untouched.
+**Your hands.** In first person you see just the player's two hands, where your controllers are and turned as you
+hold them; the rest of the body is folded away and the drawn hands stay still (the game's walk and idle animation would
+bob them). Only what's drawn changes: the game's own pose, its animation, movement and physics are untouched.
+`LEGENDSVR_BODY=arms`: the whole body, its arms reaching for the controllers (two-bone IK) and its chest turning toward
+where you look; `LEGENDSVR_BODY=game`: as the game animates it.
 
 **Everything else (and loading screens): cinema mode.** The game's picture on a big screen in front of you.
 
@@ -53,6 +55,7 @@ follow the arms. Only what's drawn changes: the game's own pose, its animation a
 | `LEGENDSVR_HEAD_SMOOTH` | 0.12 | how much of the head's animated move is followed per frame (1: all of it, 0: none) |
 | `LEGENDSVR_EYE_HEIGHT` / `LEGENDSVR_FACE_OFFSET` | 1.45 / 0.12 | before the head is known: eyes this high above the feet, this far ahead |
 | `LEGENDSVR_NEAR` | 0.03 | the near plane in first person, meters (Legends: Arceus) |
+| `LEGENDSVR_BODY` | hands | first person: `hands` (just them, at the controllers), `arms` (the body, arms reaching for the controllers), `game` |
 | `LEGENDSVR_IK` | 1 | 0: the arms as the game animates them |
 | `LEGENDSVR_HIDE_HEAD` | 1 | 0: keep the character's head in first person |
 | `LEGENDSVR_BODY_TURN` | 70 | degrees the chest may turn toward your view (0: never) |

@@ -28,6 +28,11 @@
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static VrBody g_body;
 static bool g_ik = true;          // LEGENDSVR_IK=0: the arms as the game animates them
+// LEGENDSVR_BODY: in first person, what of the player's body is drawn - "hands" (the default): just the hands, where
+// the controllers are, the rest folded away and the drawn pose still (its walk and idle animation would bob them);
+// "arms": the whole body as the game animates it, the arms reaching for the controllers (IK); "game": as the game has it
+enum { BODY_HANDS, BODY_ARMS, BODY_GAME };
+static int g_mode = BODY_HANDS;
 static bool g_hide_head = true;   // LEGENDSVR_HIDE_HEAD=0: the head stays (in first person it's in the way)
 static float g_turn = 70.0f;      // LEGENDSVR_BODY_TURN: degrees the chest may turn toward the view (0: never)
 static float g_arm_scale = 1.0f;  // LEGENDSVR_ARM_SCALE: your hands' reach from your head x this (1: the hands where
@@ -329,16 +334,33 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     }
 }
 
+// The eyes: the head joint's place and facing as the game posed it, for camera.c (before anything is folded away)
+static void pose_head(Pose *ps, const float *wm) {
+    int head = bone_at(ps, S_HEAD);
+    V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8), T = at3(wm + 12);
+    if (head < 0 || len(X) < 1e-4f) return;
+    V3 hw = add(T, add(mul(X, bpos(ps, head).x), add(mul(Y, bpos(ps, head).y), mul(Z, bpos(ps, head).z))));
+    M3 hr = bone_rot(ps, head), hb = bind_rot(ps, head), hbt = m3_t(&hb);
+    M3 rel = m3_mul(&hr, &hbt);  // (the bind pose's +z (forward) and +y (up), as the head is now)
+    V3 f = m3v(&rel, v3(0, 0, 1)), u = m3v(&rel, v3(0, 1, 0));
+    V3 fw = norm(add(mul(X, f.x), add(mul(Y, f.y), mul(Z, f.z)))), uw = norm(add(mul(X, u.x), add(mul(Y, u.y), mul(Z, u.z))));
+    pthread_mutex_lock(&g_lock);
+    g_head.valid = true, g_head.present = vr_present_count;
+    g_head.p[0] = hw.x, g_head.p[1] = hw.y, g_head.p[2] = hw.z;
+    g_head.fwd[0] = fw.x, g_head.fwd[1] = fw.y, g_head.fwd[2] = fw.z;
+    g_head.up[0] = uw.x, g_head.up[1] = uw.y, g_head.up[2] = uw.z;
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     static float orig[MAXB * 16];
     memcpy(orig, ps->b, (size_t)ps->n * 64);
     // the model's frame in the world: axes X, Y, Z (rows of the skeleton's matrix) and its position
-    V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8), T = at3(wm + 12);
+    V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8);
     float sc = len(X);
     if (sc < 1e-4f) return;
     float isc = 1.0f / (sc * sc);
 #define DIR_MODEL(w) norm(v3(dot((w), X), dot((w), Y), dot((w), Z)))
-#define TO_WORLD(m) add(T, add(mul(X, (m).x), add(mul(Y, (m).y), mul(Z, (m).z))))
     int head = bone_at(ps, S_HEAD), spine = bone_at(ps, S_SPINE);
     // the chest toward the view (about the spine, upright): the arms reach from where you face
     if (g_turn > 0 && spine >= 0 && vb->valid) {
@@ -348,20 +370,7 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
         M3 r = m3_axis(v3(0, 1, 0), ang);
         turn_tree(ps, spine, &r, bpos(ps, spine));
     }
-    // the eyes: the head joint's place and facing, for camera.c (before it's folded away)
-    if (head >= 0) {
-        V3 hw = TO_WORLD(bpos(ps, head));
-        M3 hr = bone_rot(ps, head), hb = bind_rot(ps, head), hbt = m3_t(&hb);
-        M3 rel = m3_mul(&hr, &hbt);  // (the bind pose's +z (forward) and +y (up), as the head is now)
-        V3 f = m3v(&rel, v3(0, 0, 1)), u = m3v(&rel, v3(0, 1, 0));
-        V3 fw = norm(add(mul(X, f.x), add(mul(Y, f.y), mul(Z, f.z)))), uw = norm(add(mul(X, u.x), add(mul(Y, u.y), mul(Z, u.z))));
-        pthread_mutex_lock(&g_lock);
-        g_head.valid = true, g_head.present = vr_present_count;
-        g_head.p[0] = hw.x, g_head.p[1] = hw.y, g_head.p[2] = hw.z;
-        g_head.fwd[0] = fw.x, g_head.fwd[1] = fw.y, g_head.fwd[2] = fw.z;
-        g_head.up[0] = uw.x, g_head.up[1] = uw.y, g_head.up[2] = uw.z;
-        pthread_mutex_unlock(&g_lock);
-    }
+    pose_head(ps, wm);
     // the arms: your hands' place from your head, at the character's head; the hands turned as the controllers are
     if (g_ik && head >= 0 && vb->valid) {
         float as = g_arm_scale;
@@ -407,7 +416,59 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
         for (int i = 0; i < ps->n; i++) if (hide[i]) turn_bone(ps->b + i * 16, &zero, n);
     }
 #undef DIR_MODEL
-#undef TO_WORLD
+}
+
+// A bone's matrix (4x4 column-major, model space) from a rotation and a place
+static void set_bone(float *b, const M3 *r, V3 p) {
+    for (int c = 0; c < 3; c++) b[c * 4] = r->m[c * 3], b[c * 4 + 1] = r->m[c * 3 + 1], b[c * 4 + 2] = r->m[c * 3 + 2], b[c * 4 + 3] = 0;
+    b[12] = p.x, b[13] = p.y, b[14] = p.z, b[15] = 1;
+}
+
+// Hands only (first person, LEGENDSVR_BODY=hands): what's drawn of the player is its two hands, held as the
+// controllers are and where they are from the eyes (camera.c's world places of them), in the model's own still pose
+// (the bind pose: the fingers straight). The game's animated skeleton isn't touched - movement, attachments, physics
+// see nothing - only the palette drawn. Each arm folds into its wrist (the skin there shrinks into the hand rather
+// than stretching), everything else into the neck: nothing of it is drawn, its shadow neither.
+static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
+    V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8), T = at3(wm + 12);
+    float sc = len(X);
+    if (sc < 1e-4f) return;
+    float isc = 1.0f / (sc * sc);
+#define DIR_MODEL(w) norm(v3(dot((w), X), dot((w), Y), dot((w), Z)))
+#define POS_MODEL(w) mul(v3(dot(sub((w), T), X), dot(sub((w), T), Y), dot(sub((w), T), Z)), isc)
+    static uint8_t keep[MAXB];  // 1: a hand's bone (placed), 0: folded
+    static V3 fold_at[MAXB];
+    memset(keep, 0, (size_t)ps->n);
+    int neck = bone_at(ps, S_NECK) >= 0 ? bone_at(ps, S_NECK) : bone_at(ps, S_HEAD);
+    V3 nk = neck >= 0 ? bind_pos(ps, neck) : v3(0, 0, 0);
+    for (int i = 0; i < ps->n; i++) fold_at[i] = nk;
+    for (int h = 0; h < 2; h++) {
+        int side = h == 0 ? 1 : -1;  // (your left hand is the character's left: its +x)
+        int a0 = bone_at(ps, S_ARM_01 + h), be = bone_at(ps, S_ARM_02 + h), bh = bone_at(ps, S_HAND + h);
+        if (a0 < 0 || be < 0 || bh < 0 || !vb->hand_valid[h]) continue;  // (no controller: that hand folded too)
+        V3 cx = at3(vb->hand_rot[h]), cz = at3(vb->hand_rot[h] + 6);
+        V3 fingers = DIR_MODEL(mul(cz, -1.0f)), palm = DIR_MODEL(mul(cx, (float)side));
+        V3 grip = POS_MODEL(at3(vb->hand[h]));
+        V3 wrist = sub(grip, mul(fingers, g_wrist * vb->scale / sc));
+        // the bind pose's hand: pointing on from the forearm, its palm (forearm x forward) x side - turned as held
+        V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
+        M3 hand = m3_frames(bf, bp, fingers, palm);
+        V3 hb = bind_pos(ps, bh);
+        mark_tree(ps, bh);
+        for (int i = 0; i < ps->n; i++) {
+            if (ps->under[i] != 1) continue;
+            M3 r = bind_rot(ps, i), nr = m3_mul(&hand, &r);
+            set_bone(ps->b + i * 16, &nr, add(wrist, m3v(&hand, sub(bind_pos(ps, i), hb))));
+            keep[i] = 1;
+        }
+        mark_tree(ps, a0);  // (the arm above the hand: into the wrist)
+        for (int i = 0; i < ps->n; i++) if (ps->under[i] == 1 && !keep[i]) fold_at[i] = wrist;
+    }
+    M3 zero = {{0}};
+    for (int i = 0; i < ps->n; i++)
+        if (!keep[i]) { M3 r = zero; set_bone(ps->b + i * 16, &r, fold_at[i]); }
+#undef DIR_MODEL
+#undef POS_MODEL
 }
 
 // Posing: the skeleton being posed on each thread (its update's x0)
@@ -443,7 +504,11 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
     pthread_mutex_lock(&g_lock);
     vb = g_body;
     pthread_mutex_unlock(&g_lock);
-    pose(&ps, wm, &vb);
+    if (g_mode == BODY_HANDS && vb.first) {
+        pose_head(&ps, wm);  // (the eyes still follow the head as the game animates it: crouching, riding)
+        hands_pose(&ps, wm, &vb);
+    } else if (g_mode == BODY_GAME) pose_head(&ps, wm);
+    else pose(&ps, wm, &vb);
     uint64_t game = XREG(c, 2);
     XREG(c, 2) = (uint64_t)(uintptr_t)bones;  // (the palette made from the posed copy)
     vr_api->call_original(c, addr);
@@ -455,6 +520,7 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
 void vr_body_install(uint64_t title_id) {
     const char *e;
     if ((e = getenv("LEGENDSVR_IK"))) g_ik = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_BODY"))) g_mode = !strcmp(e, "arms") ? BODY_ARMS : !strcmp(e, "game") ? BODY_GAME : BODY_HANDS;
     if ((e = getenv("LEGENDSVR_HIDE_HEAD"))) g_hide_head = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_BODY_TURN"))) g_turn = (float)atof(e);
     if ((e = getenv("LEGENDSVR_ARM_SCALE"))) g_arm_scale = (float)atof(e);
@@ -464,6 +530,7 @@ void vr_body_install(uint64_t title_id) {
     if (!g_game) return;
     vr_api->register_fnhook(g_game->skel_update, skeleton_update);
     vr_api->register_fnhook(g_game->maker, palette_maker);
-    VLOG("upper body: the player's skeleton posed (arms %s, head %s)\n", g_ik ? "to the controllers" : "the game's",
-         g_hide_head ? "hidden in first person" : "kept");
+    if (g_mode == BODY_HANDS) VLOG("body: in first person just the hands, at the controllers (the drawn pose still)\n");
+    else VLOG("body: %s (arms %s, head %s)\n", g_mode == BODY_GAME ? "as the game animates it" : "the player's skeleton posed",
+              g_ik && g_mode == BODY_ARMS ? "to the controllers" : "the game's", g_hide_head ? "hidden in first person" : "kept");
 }
