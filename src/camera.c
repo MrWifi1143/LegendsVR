@@ -21,6 +21,7 @@
 // Stereo: one eye per game frame, alternating (LEGENDSVR_STEREO=0: both eyes see the head's view). Both updates of a
 // frame use the same setup, kept by present count for vrmod.c to show each image with what it was drawn with.
 #include <math.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +60,7 @@ static struct { uint64_t present; VrShot shot; float sig[NSIG][6], view1[NSIG][1
 static volatile uint64_t g_drawn = 0;  // the present count of the setup the frame being recorded draws with
 
 typedef struct { float x, y, z; } V3;
+static V3 g_test_cam;               // (LEGENDSVR_TEST_CAM: the mirror camera's offset, world)
 static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
 static V3 add(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
 static V3 mul(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
@@ -328,6 +330,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 hv.hand[h] = (VrPose){{0, 0, 0, 1}, {hp[0] + (h ? 0.22f : -0.2f), hp[1] - (h ? 0.12f : 0.3f) + 0.08f * sinf(t + h),
                                                     hp[2] - 0.4f + 0.1f * cosf(t * 0.7f + h)}};
                 if (hv.fingers[h].wrist_valid) memcpy(hv.fingers[h].wrist.p, hv.hand[h].p, 12);  // (LEGENDSVR_TEST_TRACK: put there)
+                if (getenv("LEGENDSVR_TEST_ONEHAND") && atoi(getenv("LEGENDSVR_TEST_ONEHAND")) != h) hv.hand_valid[h] = false;  // (only that one)
                 if (getenv("LEGENDSVR_TEST_CURL")) {  // (the fingers closing and opening, the right hand's from the pinky)
                     hv.fingers[h].valid = true;
                     for (int f = 0; f < 5; f++)
@@ -361,10 +364,17 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         }
         vr_body_set(&b);
     }
+    {   // (LEGENDSVR_TEST_CAM="x,y,z": the picture drawn from there - meters in the character's frame, -z ahead - while
+        // everything else stays first person: a mirror to see the body; with LEGENDSVR_TEST_YAW=180 it looks back at it)
+        static int have = -1;
+        static float off[3];
+        if (have < 0) have = getenv("LEGENDSVR_TEST_CAM") && sscanf(getenv("LEGENDSVR_TEST_CAM"), "%f,%f,%f", &off[0], &off[1], &off[2]) == 3;
+        if (have) { V3 o = mul(TO_WORLD(v3(off[0], off[1], off[2])), g_scale); eye = add(eye, o), g_test_cam = o; }
+    }
     float view1[16] = {0};
     if (s.pair) {  // eye 1's view: its own turn and place in the same base, from the same head anchor
         V3 X1 = TO_WORLD(qrot(s.pose1.q, v3(1, 0, 0))), Y1 = TO_WORLD(qrot(s.pose1.q, v3(0, 1, 0))), Z1 = TO_WORLD(qrot(s.pose1.q, v3(0, 0, 1)));
-        V3 e1 = add(head_world, mul(TO_WORLD(sub(v3(s.pose1.p[0], s.pose1.p[1], s.pose1.p[2]), origin)), g_scale));
+        V3 e1 = add(add(head_world, mul(TO_WORLD(sub(v3(s.pose1.p[0], s.pose1.p[1], s.pose1.p[2]), origin)), g_scale)), g_test_cam);
         float m[16] = {X1.x, Y1.x, Z1.x, 0, X1.y, Y1.y, Z1.y, 0, X1.z, Y1.z, Z1.z, 0, -dot(X1, e1), -dot(Y1, e1), -dot(Z1, e1), 1};
         memcpy(view1, m, sizeof m);
     }

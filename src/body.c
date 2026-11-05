@@ -202,6 +202,12 @@ static void follow_copies(Pose *ps, const float *orig) {
     }
 }
 
+// The model's forward (model space): -z - measured, the view's direction in the model while the player walks ahead is
+// (0, 0, -1) (its left is +x: a mirrored frame). The upper body's code took +z: the chest turned 70 degrees away from the
+// view, the elbows' hint pointed forward and the elbow's hinge was taken the wrong way round (the IK twisted the upper arm
+// half a turn to match, the elbow bending backwards through the mesh) - the arms "cooked".
+#define FWD v3(0, 0, -1)
+
 // The joints (palette slots) the posing needs, per game
 enum { S_SPINE, S_NECK, S_HEAD, S_ARM_01, S_ARM_02 = S_ARM_01 + 2, S_HAND = S_ARM_02 + 2, S_HAND_ROLL = S_HAND + 2,
        S_ARM_02_ROLL = S_HAND_ROLL + 2, S_COUNT = S_ARM_02_ROLL + 2 };  // (the arms' as [left, right])
@@ -284,7 +290,7 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     V3 u = mul(to, 1.0f / d);
     d = fminf(fmaxf(d, fabsf(a - b) + 1e-3f), (a + b) * 0.999f);
     // the elbow: in the plane of the reach and a hint - down, out to its side, a little back
-    V3 pole = norm(v3(0.5f * (float)side, -1.0f, -0.3f));
+    V3 pole = norm(add(v3(0.5f * (float)side, -1.0f, 0), mul(FWD, -0.3f)));
     V3 v = sub(pole, mul(u, dot(pole, u)));
     if (len(v) < 1e-4f) v = v3(0, 0, -1);
     v = norm(v);
@@ -296,7 +302,7 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     V3 bu = norm(sub(bind_pos(ps, be), bind_pos(ps, bs)));
     M3 now1 = bone_rot(ps, bs), bind1 = bind_rot(ps, bs), bind1t = m3_t(&bind1);
     M3 rel1 = m3_mul(&now1, &bind1t);
-    V3 hinge_now = m3v(&rel1, norm(cross(bu, v3(0, 0, 1)))), hinge_new = norm(cross(v, u));
+    V3 hinge_now = m3v(&rel1, norm(cross(bu, FWD))), hinge_new = norm(cross(v, u));
     M3 r1 = m3_frames(sub(E, S), hinge_now, sub(E2, S), hinge_new);
     turn_tree(ps, bs, &r1, S);
     M3 r2 = m3_between(sub(bpos(ps, bh), E2), sub(W, E2));
@@ -346,7 +352,7 @@ static void pose_head(Pose *ps, const float *wm) {
     V3 hw = add(T, add(mul(X, bpos(ps, head).x), add(mul(Y, bpos(ps, head).y), mul(Z, bpos(ps, head).z))));
     M3 hr = bone_rot(ps, head), hb = bind_rot(ps, head), hbt = m3_t(&hb);
     M3 rel = m3_mul(&hr, &hbt);  // (the bind pose's +z (forward) and +y (up), as the head is now)
-    V3 f = m3v(&rel, v3(0, 0, 1)), u = m3v(&rel, v3(0, 1, 0));
+    V3 f = m3v(&rel, FWD), u = m3v(&rel, v3(0, 1, 0));
     V3 fw = norm(add(mul(X, f.x), add(mul(Y, f.y), mul(Z, f.z)))), uw = norm(add(mul(X, u.x), add(mul(Y, u.y), mul(Z, u.z))));
     pthread_mutex_lock(&g_lock);
     g_head.valid = true, g_head.present = vr_present_count;
@@ -354,6 +360,45 @@ static void pose_head(Pose *ps, const float *wm) {
     g_head.fwd[0] = fw.x, g_head.fwd[1] = fw.y, g_head.fwd[2] = fw.z;
     g_head.up[0] = uw.x, g_head.up[1] = uw.y, g_head.up[2] = uw.z;
     pthread_mutex_unlock(&g_lock);
+}
+
+// The upper body still (LEGENDSVR_BODY=arms; LEGENDSVR_STILL_UPPER=0: as the game animates it): the game's walk and run
+// lean, twist and swing the chest and the shoulders, and arms reaching for the controllers from there flail. The hips and
+// legs stay the game's; the spine joint keeps the game's place (the hips' bob) but stands upright, turned `yaw` (toward
+// the view, within the limit of the hips' facing), and all above it takes the bind pose's shape on it. An arm without
+// a controller keeps the game's swing, relative to the chest (no T-pose).
+static bool g_still_upper = true;
+static void set_bone(float *b, const M3 *r, V3 p);
+static int finger_root(Pose *ps, int b);
+static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const M3 *now, const VrFingers *fg, V3 *pos, M3 *rot);
+static void still_upper(Pose *ps, int spine, float yaw, const bool game_arm[2]) {
+    static float game[MAXB * 16];
+    static uint8_t up[MAXB], keep[MAXB];
+    memcpy(game, ps->b, (size_t)ps->n * 64);
+    mark_tree(ps, spine);
+    for (int i = 0; i < ps->n; i++) up[i] = ps->under[i] == 1, keep[i] = 0;
+    for (int h = 0; h < 2; h++) {
+        int a0 = bone_at(ps, S_ARM_01 + h);
+        if (!game_arm[h] || a0 < 0) continue;
+        mark_tree(ps, a0);
+        for (int i = 0; i < ps->n; i++) if (ps->under[i] == 1) keep[i] = 1;
+    }
+    M3 sb = bind_rot(ps, spine), sbt = m3_t(&sb), ry = m3_axis(v3(0, 1, 0), yaw);
+    M3 sn = m3_mul(&ry, &sb), M = m3_mul(&sn, &sbt);                    // (the bind pose's spine -> the still one)
+    M3 sg = m3_cols(norm(at3(game + spine * 16)), norm(at3(game + spine * 16 + 4)), norm(at3(game + spine * 16 + 8)));
+    M3 sgt = m3_t(&sg), G = m3_mul(&sn, &sgt);                          // (the game's spine -> the still one)
+    V3 sp = at3(game + spine * 16 + 12), spb = bind_pos(ps, spine);
+    for (int i = 0; i < ps->n; i++) {
+        if (!up[i]) continue;
+        if (keep[i]) {
+            const float *g = game + i * 16;
+            M3 gr = m3_cols(norm(at3(g)), norm(at3(g + 4)), norm(at3(g + 8))), r = m3_mul(&G, &gr);
+            set_bone(ps->b + i * 16, &r, add(sp, m3v(&G, sub(at3(g + 12), sp))));
+        } else {
+            M3 br = bind_rot(ps, i), r = m3_mul(&M, &br);
+            set_bone(ps->b + i * 16, &r, add(sp, m3v(&M, sub(bind_pos(ps, i), spb))));
+        }
+    }
 }
 
 static void pose(Pose *ps, const float *wm, const VrBody *vb) {
@@ -367,10 +412,30 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
 #define DIR_MODEL(w) norm(v3(dot((w), X), dot((w), Y), dot((w), Z)))
     int head = bone_at(ps, S_HEAD), spine = bone_at(ps, S_SPINE);
     // the chest toward the view (about the spine, upright): the arms reach from where you face
-    if (g_turn > 0 && spine >= 0 && vb->valid) {
+    float ang = 0;
+    if (g_turn > 0 && vb->valid) {
         V3 f = DIR_MODEL(v3(-sinf(vb->yaw), 0, -cosf(vb->yaw)));
-        float ang = atan2f(f.x, f.z), lim = g_turn * 3.14159265f / 180.0f;
-        ang = fminf(fmaxf(ang, -lim), lim);
+        float lim = g_turn * 3.14159265f / 180.0f;
+        ang = fminf(fmaxf(atan2f(-f.x, -f.z), -lim), lim);  // (about +y, from the model's forward -z toward the view)
+    }
+    if (getenv("LEGENDSVR_SKEL_LOG") && vr_present_count % 900 == 0 && spine >= 0) {  // (research: the upper body's bones)
+        mark_tree(ps, spine);
+        int nu = 0, hd = bone_at(ps, S_HEAD), nk = bone_at(ps, S_NECK);
+        for (int i = 0; i < ps->n; i++) nu += ps->under[i] == 1;
+        VLOG("skel: %d bones, spine %d (parent %d) has %d under it; neck %d under %d, head %d under %d; arm %d under %d\n", ps->n, spine,
+             ps->parent[spine], nu, nk, nk >= 0 ? ps->under[nk] : -1, hd, hd >= 0 ? ps->under[hd] : -1, bone_at(ps, S_ARM_01),
+             bone_at(ps, S_ARM_01) >= 0 ? ps->under[bone_at(ps, S_ARM_01)] : -1);
+        for (int b = hd; b >= 0; b = ps->parent[b]) vr_api->log(" %d", b);
+        vr_api->log(" <- the head's chain\n");
+    }
+    if (getenv("LEGENDSVR_SKEL_LOG") && vr_present_count % 120 == 0 && vb->valid) {
+        V3 f = DIR_MODEL(v3(-sinf(vb->yaw), 0, -cosf(vb->yaw)));
+        VLOG("skel: view in the model %.2f %.2f %.2f (yaw %.0f deg), chest turn %.0f deg\n", f.x, f.y, f.z, atan2f(f.x, f.z) * 57.3f, ang * 57.3f);
+    }
+    if (g_still_upper && g_mode == BODY_ARMS && spine >= 0) {
+        bool game_arm[2] = {!(g_ik && vb->valid && vb->hand_valid[0]), !(g_ik && vb->valid && vb->hand_valid[1])};
+        still_upper(ps, spine, ang, game_arm);
+    } else if (ang != 0 && spine >= 0) {
         M3 r = m3_axis(v3(0, 1, 0), ang);
         turn_tree(ps, spine, &r, bpos(ps, spine));
     }
@@ -397,6 +462,24 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
             arm_ik(ps, side, wrist, fingers, palm);
         }
     }
+    // the fingers, as the hands are now (LEGENDSVR_FINGERS: hand tracking or the controllers' grip / trigger / touch)
+    if (g_mode == BODY_ARMS && vb->valid)
+        for (int h = 0; h < 2; h++) {
+            int bh = bone_at(ps, S_HAND + h);
+            if (bh < 0 || !vb->fingers[h].valid) continue;
+            bh = finger_root(ps, bh);
+            int be = ps->parent[bh];
+            if (be < 0) continue;
+            int side = h == 0 ? 1 : -1;
+            V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
+            M3 hr = bone_rot(ps, bh), hb = bind_rot(ps, bh), hbt = m3_t(&hb), now = m3_mul(&hr, &hbt);
+            static V3 pos[MAXB];
+            static M3 rot[MAXB];
+            for (int i = 0; i < ps->n; i++) pos[i] = bpos(ps, i), rot[i] = bone_rot(ps, i);
+            bend_fingers(ps, bh, bf, m3v(&now, bp), &now, &vb->fingers[h], pos, rot);
+            mark_tree(ps, bh);
+            for (int i = 0; i < ps->n; i++) if (ps->under[i] == 1 && i != bh) set_bone(ps->b + i * 16, &rot[i], pos[i]);
+        }
     follow_copies(ps, orig);
     // first person: the head and all on it (hair, hat, face: hanging from it, or copies of its bones and what hangs
     // from those) folded into the neck
@@ -497,13 +580,14 @@ static int finger_chains(Pose *ps, int hand, V3 bf, Chain out[5]) {
 
 // The fingers bent (bind pose, model space: pos / rot of each bone, before the hand is placed): each joint of a finger
 // about one hinge axis - toward the palm `bp`, the thumb toward the palm and across it (to the little finger's side)
-static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const VrFingers *fg, V3 *pos, M3 *rot) {
+static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const M3 *now, const VrFingers *fg, V3 *pos, M3 *rot) {
     if (!fg->valid) return;
     Chain ch[5];
     int nf = finger_chains(ps, hand, bf, ch);
     if (nf < 2) return;
     V3 hb = bind_pos(ps, hand);
     V3 tl = norm(sub(sub(bind_pos(ps, ch[0].b[0]), hb), mul(bf, dot(sub(bind_pos(ps, ch[0].b[0]), hb), bf))));
+    if (now) tl = m3v(now, tl);  // (bf: the bind pose's, for finding the fingers; bp, pos, rot: as the hand is now)
     for (int f = 0; f < nf; f++) {
         Chain *c = &ch[f];
         // (the three bends on the finger's last three bones - knuckle, middle, tip: Legends Z-A's ring and little
@@ -576,7 +660,7 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
         static V3 pos[MAXB];
         static M3 rot[MAXB];
         for (int i = 0; i < ps->n; i++) pos[i] = bind_pos(ps, i), rot[i] = bind_rot(ps, i);
-        bend_fingers(ps, bh, bf, bp, &vb->fingers[h], pos, rot);
+        bend_fingers(ps, bh, bf, bp, NULL, &vb->fingers[h], pos, rot);
         mark_tree(ps, bh);
         for (int i = 0; i < ps->n; i++) {
             if (ps->under[i] != 1) continue;
@@ -635,7 +719,38 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
     pthread_mutex_lock(&g_lock);
     vb = g_body;
     pthread_mutex_unlock(&g_lock);
-    if (g_mode == BODY_HANDS && vb.first) {
+    if (getenv("LEGENDSVR_SKEL_LOG") && vr_present_count % 900 == 1) {  // (research: inverse binds by bone or by palette slot?)
+        const float *bn = (const float *)(uintptr_t)XREG(c, 2), *iv = (const float *)(uintptr_t)XREG(c, 1);
+        const int16_t *sl = (const int16_t *)(uintptr_t)XREG(c, 3);
+        double e1 = 0, e2 = 0;
+        int k1 = 0, k2 = 0;
+        for (int i = 0; i < n; i++) {
+            float m1[16], m2[16];
+            for (int r = 0; r < 3; r++)
+                for (int c2 = 0; c2 < 3; c2++) {
+                    m1[c2 * 4 + r] = 0, m2[c2 * 4 + r] = 0;
+                    for (int k = 0; k < 3; k++) {
+                        m1[c2 * 4 + r] += bn[i * 16 + k * 4 + r] * iv[i * 16 + c2 * 4 + k];
+                        if (sl[i] >= 0) m2[c2 * 4 + r] += bn[i * 16 + k * 4 + r] * iv[sl[i] * 16 + c2 * 4 + k];
+                    }
+                }
+            float d1 = fabsf(m1[0] - 1) + fabsf(m1[5] - 1) + fabsf(m1[10] - 1), d2 = fabsf(m2[0] - 1) + fabsf(m2[5] - 1) + fabsf(m2[10] - 1);
+            e1 += d1, k1++;
+            if (sl[i] >= 0) e2 += d2, k2++;
+            if (i < 40 && vr_present_count % 900 == 1) vr_api->log("skelinv %d slot %d: by bone %.3f by slot %.3f\n", i, sl[i], d1, sl[i] >= 0 ? d2 : -1);
+        }
+        VLOG("skel: inverse binds - by bone: %.3f, by slot: %.3f (mean off the identity's diagonal, rotation)\n", e1 / k1, k2 ? e2 / k2 : -1);
+    }
+    if (getenv("LEGENDSVR_SKEL_LOG") && vr_present_count % 900 == 1) {  // (research: the player's skeletons this frame)
+        int ns = 0;
+        for (int s2 = 0; s2 < MAXS; s2++) ns += ps.slot_bone[s2] >= 0;
+        VLOG("skel: skeleton %llx, %d bones, %d body slots: spine %d neck %d head %d arm %d hand %d\n", (unsigned long long)sk, n, ns,
+             ps.slot_bone[g_game->slot[S_SPINE]], ps.slot_bone[g_game->slot[S_NECK]], ps.slot_bone[g_game->slot[S_HEAD]],
+             ps.slot_bone[g_game->slot[S_ARM_01]], ps.slot_bone[g_game->slot[S_HAND]]);
+    }
+    if (getenv("LEGENDSVR_TEST_BIND")) {  // (research: the whole skeleton in its bind pose - the mesh as modelled)
+        for (int i = 0; i < n; i++) { M3 r = bind_rot(&ps, i); set_bone(bones + i * 16, &r, bind_pos(&ps, i)); }
+    } else if (g_mode == BODY_HANDS && vb.first) {
         pose_head(&ps, wm);  // (the eyes still follow the head as the game animates it: crouching, riding)
         hands_pose(&ps, wm, &vb);
     } else if (g_mode == BODY_GAME) pose_head(&ps, wm);
@@ -657,6 +772,7 @@ void vr_body_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_ARM_SCALE"))) g_arm_scale = (float)atof(e);
     if ((e = getenv("LEGENDSVR_WRIST_OFFSET"))) g_wrist = (float)atof(e);
     if ((e = getenv("LEGENDSVR_PALM_OFFSET"))) g_palm = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_STILL_UPPER"))) g_still_upper = atoi(e) != 0;
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
         if (k_games[i].title == title_id) g_game = &k_games[i];
     if (!g_game) return;
