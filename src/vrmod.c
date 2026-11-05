@@ -8,7 +8,7 @@
 // (one eye per frame, alternating), and each image goes to its eye's swapchain and into a projection layer with the
 // pose and field of view it was drawn with: the compositor keeps it fixed in the world while the head moves on.
 // A camera update reaches the screen LEGENDSVR_LATENCY presents later (3 in Legends: Arceus, measured with
-// LEGENDSVR_TEST_STEP); the views are located that far ahead (LEGENDSVR_PREDICT_MS, default 33 ms per present).
+// LEGENDSVR_TEST_STEP); the views are located that far ahead (measured: measure_delay; LEGENDSVR_PREDICT_MS).
 //
 // Cinema mode (other games, and while no frame was drawn head-tracked - loading): the game's finished frame on a large
 // virtual screen in front of you, a quad layer.
@@ -78,7 +78,25 @@ static bool g_fixed_latency;
 static uint64_t g_log_from;
 static bool api_v2(void) { return vr_api->abi >= 2 && vr_api->set_render_height; }
 volatile float vr_image_aspect;
-static float g_predict_ms = -1;  // how far ahead the views are located (default: the latency)
+static float g_predict_ms = -1;  // LEGENDSVR_PREDICT_MS: how far ahead the views are located (default: measured, below)
+// The measured delay from a camera update to its image (frame_shot): presents between the setup a frame drew with and
+// its present, times the time between presents - both smoothed. The views are located that far past the headset's
+// next display time: a view set up now is seen that much later. (It was a fixed 100 ms, right for 30 fps only: at 60
+// and above the world swam a little when the head started or stopped turning.)
+static volatile float g_auto_predict_ms = 50.0f;
+static void measure_delay(uint64_t present, uint64_t drawn) {
+    static uint64_t last_ns;
+    static double interval = 16.7, lag = 3.0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (last_ns && now - last_ns < 200000000ull) interval += ((double)(now - last_ns) / 1e6 - interval) * 0.05;
+    last_ns = now;
+    if (drawn && drawn < present && present - drawn < 8) lag += ((double)(present - drawn) - lag) * 0.05;
+    g_auto_predict_ms = (float)(lag * interval);
+    static uint64_t logged;
+    if (present >= logged + 3000) logged = present, VLOG("head prediction %.1f ms (%.2f frames of %.1f ms)\n", lag * interval, lag, interval);
+}
 
 static pthread_t g_thread;
 static volatile bool g_quit;
@@ -216,6 +234,7 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     VrShot shot = {0};
     if (g_camera) {
         uint64_t drawn = vr_camera_drawn();
+        measure_delay(present, drawn);
         if (drawn && drawn + 8 > present && drawn < present) vr_camera_shot(drawn, &shot);
         else if (g_fixed_latency && present > g_latency) vr_camera_shot(present - g_latency, &shot);
     }
@@ -401,7 +420,7 @@ static void *xr_thread(void *arg) {
         XrFrameState fs = {XR_TYPE_FRAME_STATE};
         XrFrameWaitInfo fw = {XR_TYPE_FRAME_WAIT_INFO};
         if (!XR_OK(xrWaitFrame(g_session, &fw, &fs))) { struct timespec ts = {0, 10000000}; nanosleep(&ts, NULL); continue; }
-        if (g_camera) locate_views(fs.predictedDisplayTime + (XrTime)(g_predict_ms * 1e6));
+        if (g_camera) locate_views(fs.predictedDisplayTime + (XrTime)((g_predict_ms >= 0 ? g_predict_ms : g_auto_predict_ms) * 1e6));
         XrFrameBeginInfo fb = {XR_TYPE_FRAME_BEGIN_INFO};
         vr_api->queue_lock();
         pthread_mutex_lock(&g_lock);
@@ -466,7 +485,7 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     if ((e = getenv("LEGENDSVR_PREDICT_MS"))) g_predict_ms = (float)atof(e);
     if ((e = getenv("LEGENDSVR_LOG_EYES"))) g_log_from = strtoull(e, NULL, 10);
     if ((e = getenv("LEGENDSVR_RESOLUTION"))) g_res = (float)atof(e);
-    if (g_predict_ms < 0) g_predict_ms = 33.3f * (float)g_latency;
+
     const char *ext[2] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
     uint32_t next = 1;
     {   // the Steam Frame's controllers have their own profile, behind an extension

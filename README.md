@@ -46,7 +46,7 @@ follow the arms. Only what's drawn changes: the game's own pose, its animation a
 | `LEGENDSVR_STEREO` | 1 | 0: mono, one view for both eyes (smoother at 30 fps, no depth) |
 | `LEGENDSVR_KEEP_PITCH` | 0 | 1: keep the game camera's pitch (your head adds to it) |
 | `LEGENDSVR_WORLD_SCALE` | 1 | game units per meter of head movement |
-| `LEGENDSVR_PREDICT_MS` | 100 | how far ahead the head pose is predicted (the game shows a camera update ~3 frames later) |
+| `LEGENDSVR_PREDICT_MS` | measured | how far ahead the head pose is predicted (default: the measured delay from a camera update to its image - frames between them x the frame time) |
 | `LEGENDSVR_SCREEN_M` / `LEGENDSVR_DISTANCE_M` | 3.2 / 2.2 | cinema screen width and distance, meters |
 | `LEGENDSVR_FIRST_PERSON` | 1 | 0: the game's third-person camera (head-tracked around it) |
 | `LEGENDSVR_EYE_UP` / `LEGENDSVR_EYE_FORWARD` | 0.08 / 0.06 | the eyes above / in front of the head joint, meters |
