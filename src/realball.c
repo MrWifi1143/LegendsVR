@@ -42,7 +42,7 @@
 
 static bool g_on;
 static pthread_mutex_t g_lk = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t ball; float tg[3], vff[3]; bool shown; } g_b[RB_MAX];
+static struct { uint64_t ball; float tg[3], vff[3], prev_tg[3]; double prev_t; bool shown, have_prev; } g_b[RB_MAX];
 static int g_nb;                 // (balls taken)
 static int g_want;               // (balls wanted)
 static float g_want_pos[RB_MAX][3];
@@ -177,7 +177,23 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
     float tg[3], vff[3];
     int k = -1;
     pthread_mutex_lock(&g_lk);
-    for (int i = 0; i < g_nb; i++) if (g_b[i].ball == ball) k = i, memcpy(tg, g_b[i].tg, 12), memcpy(vff, g_b[i].vff, 12);
+    for (int i = 0; i < g_nb; i++)
+        if (g_b[i].ball == ball) {  // (its place's speed: when the place moved, over the time since it last moved)
+            k = i, memcpy(tg, g_b[i].tg, 12);
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9, dt = now - g_b[i].prev_t;
+            bool moved = !g_b[i].have_prev || memcmp(tg, g_b[i].prev_tg, 12);
+            if (moved) {
+                if (g_b[i].have_prev && dt > 0.004 && dt < 0.1)
+                    for (int a = 0; a < 3; a++) g_b[i].vff[a] = (tg[a] - g_b[i].prev_tg[a]) / (float)dt;
+                else memset(g_b[i].vff, 0, 12);
+                float vl = sqrtf(g_b[i].vff[0] * g_b[i].vff[0] + g_b[i].vff[1] * g_b[i].vff[1] + g_b[i].vff[2] * g_b[i].vff[2]);
+                if (vl > 30.0f) memset(g_b[i].vff, 0, 12);  // (a jump - a warp, a recenter: not a speed)
+                memcpy(g_b[i].prev_tg, tg, 12), g_b[i].prev_t = now, g_b[i].have_prev = true;
+            } else if (dt > 0.1) memset(g_b[i].vff, 0, 12);  // (it stopped)
+            memcpy(vff, g_b[i].vff, 12);
+        }
     pthread_mutex_unlock(&g_lk);
     if (k < 0) return 0;
     uint64_t life = rd64(ball + 0x5f0);
