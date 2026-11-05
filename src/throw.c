@@ -8,6 +8,11 @@
 // (checked with a Lua hook: turned 90 degrees, every later step followed). Which ball or Pokemon: the one the game has
 // selected (the d-pad, as ever).
 //
+// Legends Z-A throws the same way (ZR), but its ball is moved by the game itself (the physics bodies only follow it): a
+// thrown ball's step f_70026bf1e0(projectile) (called from 0x700055e430) moves it by the velocity at projectile+0x50
+// (m/s, y up; gravity 15 at +0x60) - the first step of a new projectile takes the hand's the same way (checked with a
+// Lua hook: turned 90 degrees, the ball followed; found by its motion, claude-handoff/vr-kit/ballscan).
+//
 // LEGENDSVR_BELT=0: off. Test: LEGENDSVR_TEST_THROW=<present> (made-up right hand: to the hip, grip, a swing ahead and to
 // the right; camera.c).
 #include <math.h>
@@ -23,7 +28,17 @@
 static bool g_on = true;
 static bool g_hooked;
 static float g_assist = 20.0f;  // LEGENDSVR_AIM_ASSIST (degrees; 0: the hand's way always)
-static const uint64_t k_vel_get = 0x7002adbce0ull, k_vel_from = 0x7001a71b9cull;  // (Legends: Arceus 1.1.1)
+// where the game's throw velocity is: Arceus reads it through a getter (v0 after the call), Z-A's ball step keeps it in
+// the projectile (x0 + vel_off, before the step)
+static const struct BeltGame {
+    uint64_t title, fn, from;
+    uint32_t vel_off;  // (0: the getter's v0)
+    const char *name;
+} k_belt[] = {
+    {0x01001F5010DFA000ull, 0x7002adbce0ull, 0x7001a71b9cull, 0, "Legends: Arceus 1.1.1"},
+    {0x0100F43008C44000ull, 0x70026bf1e0ull, 0x700055e430ull, 0x50, "Legends Z-A"},
+};
+static const struct BeltGame *g_bg;
 
 typedef struct { float x, y, z; } T3;
 static T3 t3(const float *f) { return (T3){f[0], f[1], f[2]}; }
@@ -76,6 +91,11 @@ void vr_throw_update(const VrThrowIn *in) {
         float below = -tdot(rel, t3(in->up)) / m;
         T3 across = {rel.x - in->up[0] * tdot(rel, t3(in->up)), rel.y - in->up[1] * tdot(rel, t3(in->up)), rel.z - in->up[2] * tdot(rel, t3(in->up))};
         bool at_belt = below > 0.45f && below < 0.95f && tlen(across) / m < 0.45f;
+        static int dbg = -1;  // (LEGENDSVR_BELT_DEBUG=1: what the belt sees, every 10th present)
+        if (dbg < 0) dbg = getenv("LEGENDSVR_BELT_DEBUG") != NULL;
+        if (dbg && in->present % 10 == 0)
+            VLOG("belt debug %llu: hand %d below %.2f across %.2f grip %.2f speed %.2f state %d\n", (unsigned long long)in->present, h,
+                 below, tlen(across) / m, in->grip[h], tlen(v) / m, s->state);
         bool grip = in->grip[h] > 0.6f;
         float speed = tlen(v) / m;
         s->belt = (at_belt && in->grip[h] > 0.2f) || s->state != IDLE;
@@ -121,14 +141,12 @@ void vr_throw_update(const VrThrowIn *in) {
     }
 }
 
-// The flight step's velocity read: a new object's first one, while a throw is pending, takes the hand's
-static int vel_hook(struct Cpu *c, uint64_t addr) {
-    if (XREG(c, 30) != k_vel_from) return 0;
-    // (new: not read in the last 10 presents - a ball still flying from before isn't, a pooled one at an old address is)
+// A new thrown object's velocity (game's, world units / s) - while a throw is pending, the hand's
+static bool take_throw(uint64_t o, float *gv) {
+    // (new: not seen in the last 10 presents - a ball still flying from before isn't, a pooled one at an old address is)
     static uint64_t seen[16], seen_at[16];
-    uint64_t o = XREG(c, 0), now = vr_present_count;
-    vr_api->call_original(c, addr);
-    bool fresh = true;
+    uint64_t now = vr_present_count;
+    bool fresh = true, done = false;
     int slot = -1;
     for (int i = 0; i < 16; i++) {
         if (seen[i] == o) { fresh = now > seen_at[i] + 10; slot = i; break; }
@@ -137,7 +155,7 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
     seen[slot] = o, seen_at[slot] = now;
     pthread_mutex_lock(&g_lock);
     if (fresh && g_pending.armed && vr_present_count <= g_pending.until) {
-        float gx = VREG_F(c, 0, 0), gy = VREG_F(c, 0, 1), gz = VREG_F(c, 0, 2);
+        float gx = gv[0], gy = gv[1], gz = gv[2];
         float gl = sqrtf(gx * gx + gy * gy + gz * gz), sp = gl * g_pending.scale;
         T3 d = g_pending.dir;
         // aim assist: a swing within LEGENDSVR_AIM_ASSIST degrees of where the game aims (its lock on a Pokemon with ZL,
@@ -145,22 +163,49 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
         float cosang = gl > 0 ? (d.x * gx + d.y * gy + d.z * gz) / gl : -1;
         bool assisted = g_assist > 0 && cosang > cosf(g_assist * 3.14159265f / 180.0f);
         if (assisted) d = (T3){gx / gl, gy / gl, gz / gl};
-        VREG_F(c, 0, 0) = d.x * sp, VREG_F(c, 0, 1) = d.y * sp, VREG_F(c, 0, 2) = d.z * sp;
+        gv[0] = d.x * sp, gv[1] = d.y * sp, gv[2] = d.z * sp;
         VLOG("belt: thrown - the game's %.1f %.1f %.1f, %s %.1f %.1f %.1f (x%.2f, %.0f degrees off)\n", gx, gy, gz,
-             assisted ? "its aim (assisted)" : "the hand's way", VREG_F(c, 0, 0), VREG_F(c, 0, 1), VREG_F(c, 0, 2), g_pending.scale,
+             assisted ? "its aim (assisted)" : "the hand's way", gv[0], gv[1], gv[2], g_pending.scale,
              acosf(fminf(fmaxf(cosang, -1.0f), 1.0f)) * 57.29578f);
         g_pending.armed = false, g_pending.used = g_pending.id;
+        done = true;
     }
     pthread_mutex_unlock(&g_lock);
+    return done;
+}
+
+// Arceus: the flight step's velocity read - the game's function first, then its result (v0) replaced
+static int vel_get_hook(struct Cpu *c, uint64_t addr) {
+    if (XREG(c, 30) != g_bg->from) return 0;
+    uint64_t o = XREG(c, 0);
+    vr_api->call_original(c, addr);
+    float v[3] = {VREG_F(c, 0, 0), VREG_F(c, 0, 1), VREG_F(c, 0, 2)};
+    if (take_throw(o, v)) VREG_F(c, 0, 0) = v[0], VREG_F(c, 0, 1) = v[1], VREG_F(c, 0, 2) = v[2];
     return 1;  // (the game's function already ran)
+}
+
+// Z-A: the ball's step - the projectile's velocity replaced before the step uses it
+static int vel_obj_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (XREG(c, 30) != g_bg->from) return 0;
+    uint64_t o = XREG(c, 0);
+    if (o <= 0x10000) return 0;
+    float *v = (float *)(uintptr_t)(o + g_bg->vel_off);
+    float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!(l > 1.0f && l < 200.0f)) return 0;  // (a ball at rest / not ours)
+    take_throw(o, v);
+    return 0;  // (the step runs, with the hand's velocity)
 }
 
 void vr_throw_install(uint64_t title_id) {
     const char *e = getenv("LEGENDSVR_BELT");
     if (e && !strcmp(e, "0")) g_on = false;
     if ((e = getenv("LEGENDSVR_AIM_ASSIST"))) g_assist = (float)atof(e);
-    if (!g_on || title_id != 0x01001F5010DFA000ull) return;  // (Legends: Arceus only, for now)
-    vr_api->register_fnhook(k_vel_get, vel_hook);
+    if (!g_on) return;
+    for (size_t i = 0; i < sizeof k_belt / sizeof *k_belt; i++)
+        if (k_belt[i].title == title_id) g_bg = &k_belt[i];
+    if (!g_bg) return;
+    vr_api->register_fnhook(g_bg->fn, g_bg->vel_off ? vel_obj_hook : vel_get_hook);
     g_hooked = true;
     VLOG("belt: reach to your hip and squeeze the grip for a ball, throw it\n");
 }
