@@ -62,10 +62,33 @@ static volatile uint64_t g_wheel;  // (the wheel object, kept from its per-frame
 static bool g_out[6];              // (party slots the belt sent out and hasn't recalled - the game's own state isn't known:
                                    //  sent / recalled with the game's buttons, or come back by itself, it doesn't show here)
 static int g_dom = 1;              // LEGENDSVR_DOMINANT_HAND (0 left, 1 right): the shoulder you reach over
-enum { BTN_X = 1 << 2, BTN_L = 1 << 6, BTN_R = 1 << 7, BTN_ZR = 1 << 9 };
+enum { BTN_B = 1 << 1, BTN_X = 1 << 2, BTN_L = 1 << 6, BTN_R = 1 << 7, BTN_ZR = 1 << 9, BTN_LEFT = 1 << 12, BTN_UP = 1 << 13,
+       BTN_RIGHT = 1 << 14, BTN_DOWN = 1 << 15 };
+// Legends Z-A's controls: its party bar (d-pad left / right the Pokemon, up sends it out - beside you, no throw - down
+// calls it back), its balls (ZR held: aim, the d-pad steps the kind, released: thrown, B: put away). The bar's owner
+// (class 0x7003bd0e60) is caught by its selection step 0x700098d4e0 (x0) - only on input, so the belt presses right /
+// left once if it hasn't seen it; the bar (class 0x7003bd3b30) at owner +0x368: +8 the selected slot, +0xc the count.
+static bool g_za;
+static volatile uint64_t g_za_owner;
+static uint64_t g_hold;            // (buttons held for the belt: Z-A's ZR while a ball is in hand)
+static uint64_t g_za_ask;          // (the present a right / left was last pressed to catch the bar)
 
 static bool gptr(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
+static uint64_t za_bar(void) {
+    uint64_t o = g_za_owner;
+    if (!gptr(o) || *(const uint64_t *)(uintptr_t)o != 0x7003bd0e60ull) return 0;
+    uint64_t b = *(const uint64_t *)(uintptr_t)(o + 0x368);
+    return gptr(b) && *(const uint64_t *)(uintptr_t)b == 0x7003bd3b30ull ? b : 0;
+}
+static int za_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    uint64_t o = XREG(c, 0);
+    if (gptr(o) && *(const uint64_t *)(uintptr_t)o == 0x7003bd0e60ull) g_za_owner = o;
+    return 0;
+}
+static bool ctl_ready(void) { return g_za ? za_bar() != 0 : g_wheel != 0; }  // (the game's controls known)
 static int party_count(void) {  // (0..6; -1 unknown)
+    if (g_za) { uint64_t b = za_bar(); uint32_t n = b ? *(const uint32_t *)(uintptr_t)(b + 0xc) : 99; return n <= 6 ? (int)n : -1; }
     if (!g_wh) return -1;
     uint64_t r = *(const uint64_t *)(uintptr_t)(0x7000000000ull + g_wh->save_root);
     if (!gptr(r)) return -1;
@@ -111,7 +134,7 @@ static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, us
 
 // Presses for the game, one after another (the input thread sends them each headset frame): the wheel's mode, its
 // party slot, a step to the next / last kind of ball, the throw
-enum { Q_MODE, Q_SLOT, Q_PRESS };
+enum { Q_MODE, Q_SLOT, Q_PRESS, Q_HOLD };
 static struct { int kind, arg; uint64_t b; int n, gap; } g_q[16];
 static int g_qh, g_qt;
 static uint64_t g_q_b, g_q_press, g_q_end;  // (the step running: its buttons, held until g_q_press, then none until g_q_end)
@@ -128,17 +151,22 @@ uint64_t vr_throw_buttons(void) {
         g_qh = (g_qh + 1) % 16;
         uint64_t w = g_wheel;
         if (q.kind == Q_MODE) {  // (the wheel to Pokemon (1) / items (0): X if it isn't)
-            if (!w || *(const uint32_t *)(uintptr_t)(w + g_wh->mode_off) == (uint32_t)q.arg) continue;
+            if (g_za || !w || *(const uint32_t *)(uintptr_t)(w + g_wh->mode_off) == (uint32_t)q.arg) continue;
             q.b = BTN_X, q.n = 8, q.gap = 10;
         } else if (q.kind == Q_SLOT) {  // (party slot arg: the one before written, then R - the game turns to it)
             int n = party_count();
-            if (!w || n <= 0 || q.arg >= n) continue;
-            *(volatile uint32_t *)(uintptr_t)(w + g_wh->poke_off) = (uint32_t)((q.arg + n - 1) % n);
-            q.b = BTN_R, q.n = 8, q.gap = 8;
+            uint64_t zb = g_za ? za_bar() : 0;
+            if ((g_za ? !zb : !w) || n <= 0 || q.arg >= n) continue;
+            *(volatile uint32_t *)(uintptr_t)(g_za ? zb + 8 : w + g_wh->poke_off) = (uint32_t)((q.arg + n - 1) % n);
+            q.b = g_za ? BTN_RIGHT : BTN_R, q.n = 8, q.gap = 8;
+        } else if (q.kind == Q_HOLD) {  // (arg 1: q.b held from now; 0: let go)
+            g_hold = q.arg ? g_hold | q.b : g_hold & ~q.b;
+            continue;
         }
         g_q_b = q.b, g_q_press = now + (uint64_t)q.n, g_q_end = now + (uint64_t)q.n + (uint64_t)q.gap;
     }
     if (now < g_q_press) out = g_q_b;
+    out |= g_hold;
     pthread_mutex_unlock(&g_lock);
     return out;
 }
@@ -157,7 +185,7 @@ bool vr_throw_stick(int h, float x) {
     else if (s->stick_armed && fabsf(x) > 0.7f) {
         s->stick_armed = false;
         pthread_mutex_lock(&g_lock);
-        q_push(Q_PRESS, 0, x > 0 ? BTN_R : BTN_L, 6, 4);
+        q_push(Q_PRESS, 0, g_za ? (x > 0 ? BTN_RIGHT : BTN_LEFT) : x > 0 ? BTN_R : BTN_L, 6, 4);  // (Z-A: the d-pad, aiming)
         pthread_mutex_unlock(&g_lock);
         VLOG("belt: the %s kind of ball (present %llu)\n", x > 0 ? "next" : "last", (unsigned long long)vr_present_count);
         vr_haptic(h, 0.3f, 0.02f);
@@ -210,7 +238,13 @@ void vr_throw_update(const VrThrowIn *in) {
         float sd = g_dom ? 1.0f : -1.0f;
         int nparty = party_count(), near_slot = -1;
         float best = 0.12f;  // (meters: the hand's grip this close to a ball takes it)
-        for (int k = 0; k < nparty && g_wheel; k++) {
+        if (g_za && !za_bar() && in->present > g_za_ask + 600) {  // (Z-A's bar not seen yet: a right and a left catch it)
+            g_za_ask = in->present;
+            pthread_mutex_lock(&g_lock);
+            q_push(Q_PRESS, 0, BTN_RIGHT, 6, 6), q_push(Q_PRESS, 0, BTN_LEFT, 6, 6);
+            pthread_mutex_unlock(&g_lock);
+        }
+        for (int k = 0; k < nparty && ctl_ready(); k++) {
             float th = (75.0f - 30.0f * (float)k) * 3.14159265f / 180.0f;
             float cf = cosf(th) * 0.2f, cr = sinf(th) * 0.2f * sd;
             T3 b = {in->head[0] + (-up.x * 0.62f + fw.x * cf + rt.x * cr) * m, in->head[1] + (-up.y * 0.62f + fw.y * cf + rt.y * cr) * m,
@@ -220,7 +254,7 @@ void vr_throw_update(const VrThrowIn *in) {
         }
         // over the shoulder (the dominant hand): behind your head's plane, from 0.25 m below the eyes to 0.35 m above
         float back = -tdot(rel, fw) / m, side = tdot(rel, rt) / m * sd;
-        bool at_shoulder = h == g_dom && g_wheel && back > 0.0f && below < 0.25f && below > -0.35f && side > -0.1f && side < 0.4f;
+        bool at_shoulder = h == g_dom && ctl_ready() && back > 0.0f && below < 0.25f && below > -0.35f && side > -0.1f && side < 0.4f;
         s->belt = ((at_belt || near_slot >= 0 || at_shoulder) && in->grip[h] > 0.2f) || s->state != IDLE;
         switch (s->state) {
         case IDLE:
@@ -232,10 +266,11 @@ void vr_throw_update(const VrThrowIn *in) {
                 pthread_mutex_unlock(&g_lock);
                 vr_haptic(h, 0.5f, 0.04f);
                 VLOG("belt: %s hand took party ball %d\n", h ? "right" : "left", near_slot + 1);
-            } else if (at_shoulder) {  // (an empty ball: the wheel to items)
+            } else if (at_shoulder) {  // (an empty ball: the wheel to items - Z-A: ZR held, aiming, its picker open)
                 s->state = HOLDING, s->kind = K_BALL, s->t_state = in->present, s->stick_armed = false;
                 pthread_mutex_lock(&g_lock);
-                q_push(Q_MODE, 0, 0, 0, 0);
+                if (g_za) q_push(Q_HOLD, 1, BTN_ZR, 0, 0);
+                else q_push(Q_MODE, 0, 0, 0, 0);
                 pthread_mutex_unlock(&g_lock);
                 vr_haptic(h, 0.5f, 0.04f);
                 VLOG("belt: %s hand took an empty ball from over the shoulder (present %llu)\n", h ? "right" : "left", (unsigned long long)in->present);
@@ -246,7 +281,16 @@ void vr_throw_update(const VrThrowIn *in) {
             }
             break;
         case HOLDING:
-            if (!grip && speed < 1.0f) { s->state = IDLE; VLOG("belt: put back\n"); break; }
+            if (!grip && speed < 1.0f) {
+                if (g_za && s->kind == K_BALL) {  // (Z-A: the aim given up - B, ZR let go)
+                    pthread_mutex_lock(&g_lock);
+                    q_push(Q_PRESS, 0, BTN_B, 6, 4), q_push(Q_HOLD, 0, BTN_ZR, 0, 0);
+                    pthread_mutex_unlock(&g_lock);
+                }
+                s->state = IDLE;
+                VLOG("belt: put back\n");
+                break;
+            }
             if (s->kind == K_POKE && in->trigger[h] > 0.6f) {
                 // the recall: a party ball pointed ahead, the trigger held, a flick of the wrist back - its tip turning up
                 // and toward you fast (as Half-Life: Alyx's gravity gloves pull) - ZR with that Pokemon out calls it back
@@ -257,7 +301,7 @@ void vr_throw_update(const VrThrowIn *in) {
                     if (wl > 6.0f && tdot(tip, up) > 0.5f * wl && tdot(d, fw) > 0.2f) {
                         if (g_out[s->slot]) {
                             pthread_mutex_lock(&g_lock);
-                            q_push(Q_PRESS, 0, BTN_ZR, 6, 0);
+                            q_push(Q_PRESS, 0, g_za ? BTN_DOWN : BTN_ZR, 6, 0);  // (Z-A: down calls it back)
                             pthread_mutex_unlock(&g_lock);
                             g_out[s->slot] = false;
                             s->state = THROWN, s->recalled = true, s->t_state = in->present;  // (no ball to steer: only waits)
@@ -277,7 +321,9 @@ void vr_throw_update(const VrThrowIn *in) {
                 if (s->kind == K_POKE) g_out[s->slot] = true;
                 s->state = THROWN, s->t_state = in->present;
                 pthread_mutex_lock(&g_lock);
-                q_push(Q_PRESS, 0, BTN_ZR, 6, 0);
+                if (g_za && s->kind == K_POKE) q_push(Q_PRESS, 0, BTN_UP, 6, 0);  // (Z-A: up sends it out, beside you)
+                else if (g_za && s->kind == K_BALL) q_push(Q_HOLD, 0, BTN_ZR, 0, 0);  // (Z-A: ZR let go throws)
+                else q_push(Q_PRESS, 0, BTN_ZR, 6, 0);
                 g_pending.id++;
                 pthread_mutex_unlock(&g_lock);
                 vr_haptic(h, 0.9f, 0.08f);
@@ -293,7 +339,8 @@ void vr_throw_update(const VrThrowIn *in) {
             }
             pthread_mutex_lock(&g_lock);
             float l = tlen(s->best_v);
-            if (l > 0 && g_pending.used != g_pending.id) {  // (until a ball took it)
+            if (l > 0 && g_pending.used != g_pending.id && !(g_za && s->kind == K_POKE)) {  // (until a ball took it; Z-A's
+                // Pokemon come out beside you - nothing thrown)
                 g_pending.armed = true, g_pending.until = in->present + 45;
                 g_pending.dir = (T3){s->best_v.x / l, s->best_v.y / l, s->best_v.z / l};
                 g_pending.scale = fminf(fmaxf(s->best_speed / 4.0f, 0.6f), 1.4f);
@@ -467,7 +514,7 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
     if (fl < 1e-3f) return 0;
     fw[0] /= fl, fw[2] /= fl;
     float rt[3] = {-fw[2], 0, fw[0]}, sd = g_dom ? 1.0f : -1.0f;  // (forward x up)
-    int np = g_wheel ? party_count() : -1;
+    int np = ctl_ready() ? party_count() : -1;
     for (int k = 0; k < np && n < max; k++) {
         bool taken = false;
         for (int h = 0; h < 2; h++) taken |= g_hand[h].state == HOLDING && g_hand[h].kind == K_POKE && g_hand[h].slot == k;
@@ -527,8 +574,10 @@ void vr_throw_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_DOMINANT_HAND"))) g_dom = strcmp(e, "left") != 0;
     for (size_t i = 0; i < sizeof k_wheel / sizeof *k_wheel; i++)
         if (k_wheel[i].title == title_id) g_wh = &k_wheel[i];
-    if (g_wh) {
-        vr_api->register_fnhook(g_wh->frame_fn, wheel_hook);
+    g_za = title_id == 0x0100F43008C44000ull;
+    if (g_za) vr_api->register_fnhook(0x700098d4e0ull, za_hook);
+    if (g_wh || g_za) {
+        if (g_wh) vr_api->register_fnhook(g_wh->frame_fn, wheel_hook);
         VLOG("belt: your party's balls around your waist, an empty ball over your %s shoulder (its stick picks the kind)\n",
              g_dom ? "right" : "left");
     } else VLOG("belt: reach to your hip and squeeze the grip for a ball, throw it\n");
