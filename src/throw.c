@@ -49,6 +49,8 @@ static struct { bool armed; uint64_t until; T3 dir; float scale; } g_pending;  /
 uint64_t vr_throw_buttons(void) { return vr_present_count < g_press_until ? 1ull << 9 : 0; }  // (bit 9: ZR)
 // the buttons kept from the game: a hand's L / R (bits 6, 7) while it grips at the belt or holds a ball - the Touch and
 // Index controllers' grip is the game's L / R too
+// a hand holding a ball (taken at the belt, not thrown yet): camera.c closes its fingers around one
+bool vr_throw_holding(int h) { return h >= 0 && h < 2 && g_hand[h].state == HOLDING; }
 uint64_t vr_throw_mask(void) { return (g_hand[0].belt ? 1ull << 6 : 0) | (g_hand[1].belt ? 1ull << 7 : 0); }
 
 // Each scene camera update (game thread): the hands in the world, their velocity (world units / s), the grips

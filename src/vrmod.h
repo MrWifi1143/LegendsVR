@@ -109,6 +109,7 @@ void vr_throw_install(uint64_t title_id);
 void vr_throw_update(const VrThrowIn *in);
 uint64_t vr_throw_buttons(void);  // (input.c: the game's buttons the belt holds)
 uint64_t vr_throw_mask(void);     // (input.c: and those it keeps from the game)
+bool vr_throw_holding(int hand);  // (camera.c: that hand holds a ball)
 // input.c: a buzz in a controller (hand 0 left, 1 right; amplitude 0..1, seconds) - any thread, sent with the next poll
 void vr_haptic(int hand, float amplitude, float seconds);
 // camera.c -> body.c: the player character's body object (position at +0x90, rotation matrix at +0x60), 0 not found

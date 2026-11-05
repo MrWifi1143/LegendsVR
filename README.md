@@ -95,7 +95,7 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 **The Poké Ball belt (prototype, Legends: Arceus).** Reach to your hip and squeeze the grip: a ball is in your hand.
 Throw it - the swing starts the game's throw, and the ball flies the way your hand went, faster or slower with how hard
 you threw (0.6x to 1.4x the game's own). Which ball or Pokémon is the one the game has selected (the d-pad as ever).
-The controller buzzes as you take the ball and as you throw. Not yet: the ball still leaves from where the game's own
+The controller buzzes as you take the ball and as you throw, and the hand closes around the ball until you do. Not yet: the ball still leaves from where the game's own
 hand is, not yours. `LEGENDSVR_BELT=0`: off.
 
 **Snap turning.** A flick of the right controller's stick across turns your view 30° at once (both games): the world never slides past you, which is what makes smooth turning sickening. It turns the

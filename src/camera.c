@@ -413,6 +413,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         b.head[0] = hd.x, b.head[1] = hd.y, b.head[2] = hd.z;
         for (int h = 0; h < 2; h++) {
             b.fingers[h] = hv.fingers[h];
+            if (vr_throw_holding(h)) {  // (a ball in that hand: the fingers closed around it - the belt's sign, with the buzz)
+                static const float ball[5][3] = {{0, 0.55f, 0.6f}, {0.5f, 0.75f, 0.45f}, {0.55f, 0.8f, 0.45f}, {0.6f, 0.8f, 0.4f}, {0.7f, 0.75f, 0.35f}};
+                memcpy(b.fingers[h].bend, ball, sizeof ball);
+                b.fingers[h].valid = true;
+            }
             if (hv.valid && hv.fingers[h].wrist_valid) {  // (hand tracking: the real wrist, world; the hand shows without a controller too)
                 const VrPose *wp = &hv.fingers[h].wrist;
                 V3 w = add(head_world, mul(TO_WORLD(sub(v3(wp->p[0], wp->p[1], wp->p[2]), origin)), g_scale));
