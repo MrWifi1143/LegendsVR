@@ -199,12 +199,16 @@ static uint64_t rd64(const uint8_t *b, size_t at) { uint64_t v; memcpy(&v, b + a
 static uint32_t rd32(const uint8_t *b, size_t at) { uint32_t v; memcpy(&v, b + at, 4); return v; }
 
 // The icon's BC7 blocks, in rows (Tegra block linear undone: 64-byte x 8-row GOBs, block_height GOBs high) - NULL: not one
+static uint8_t *blocks_mem(const uint8_t *file, size_t n, uint32_t *w, uint32_t *h);
 static uint8_t *icon_blocks(const char *path, uint32_t *w, uint32_t *h) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     static uint8_t file[1 << 20];
     size_t n = fread(file, 1, sizeof file, f);
     fclose(f);
+    return blocks_mem(file, n, w, h);
+}
+static uint8_t *blocks_mem(const uint8_t *file, size_t n, uint32_t *w, uint32_t *h) {
     if (n < 0x40 || memcmp(file, "BNTX", 4) || rd32(file, 0x24) < 1) return NULL;
     uint64_t arr = rd64(file, 0x28);
     if (arr + 8 > n) return NULL;
@@ -290,7 +294,20 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
     c->sp = sp, c->form = form, c->shiny = shiny, c->failed = true;
     uint8_t *blocks = NULL;
     uint32_t w = 4, h = 4;
-    if (sp) {
+    if (sp && vr_api->title_id() == 0x0100F43008C44000ull) {  // (Z-A: in its romfs, read on a game thread - later)
+        char zp[200];
+        snprintf(zp, sizeof zp, "ik_pokemon/data/pm%04d/pm%04d_%02d_00/icon/pm%04d_%02d_00_00_%d.bntx", sp, sp, form, sp, form, shiny ? 1 : 0);
+        size_t zn = 0;
+        const uint8_t *zd = vr_romfs_get(zp, &zn);
+        if (!zd) {
+            if (!vr_romfs_failed(zp)) { c->failed = false; return &g_icons[0]; }  // (not read yet: asked again next frame)
+            VLOG("draw: no icon for species %d form %d\n", sp, form);
+            return &g_icons[0];
+        }
+        blocks = blocks_mem(zd, zn, &w, &h);
+        if (!blocks) { VLOG("draw: species %d's icon isn't BC7\n", sp); return &g_icons[0]; }
+        c->has_paint = vr_icon_color(blocks, w, h, c->paint);
+    } else if (sp) {
         const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
         char path[1200];
         for (int tryi = 0; tryi < 4 && !blocks; tryi++) {  // (its form, its shininess; then plainer)
@@ -310,7 +327,28 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
 
 // ---- the game's ball models (model.c reads them): Legends: Arceus' item_100 + k, k in the order of the ball item ids
 typedef struct { bool tried, ok; VkBuffer vb, ib; VkDeviceMemory vm, im; uint32_t ni; float radius; Icon alb; } Model;
-static Model g_models[10];
+static Model g_models[10 + 28];  // (Arceus' item_100 + k: k; Z-A's ob02NN: 10 + NN)
+static const char *const k_za_balls[28] = {NULL, "masterball", "ultraball", "greatball", "monsterball", "safariball", "netball",
+    "diveball", "nestball", "repeatball", "timerball", "luxuryball", "premierball", "duskball", "healball", "quickball", "cherishball",
+    "fastball", "levelball", "lureball", "heavyball", "loveball", "friendball", "moonball", "sportball", "dreamball", "parallelball",
+    "homeball"};
+// Z-A's ball NN (its romfs ik_chara/model_ob/ob02NN_00_<name>): its files - false until they're all read (asked again)
+static bool za_model_files(int nn, const uint8_t **msh, size_t *mn, const uint8_t **mbf, size_t *bn, const uint8_t **alb, size_t *an, bool *failed) {
+    char dir[96], p[224], tex[96];
+    snprintf(dir, sizeof dir, "ik_chara/model_ob/ob02%02d_00_%s", nn, k_za_balls[nn]);
+    snprintf(p, sizeof p, "%s/ob02%02d_00.trmsh", dir, nn); *msh = vr_romfs_get(p, mn); *failed = vr_romfs_failed(p);
+    snprintf(p, sizeof p, "%s/ob02%02d_00.trmbf", dir, nn); *mbf = vr_romfs_get(p, bn); *failed |= vr_romfs_failed(p);
+    size_t tn = 0;
+    snprintf(p, sizeof p, "%s/ob02%02d_00.trmtr", dir, nn);
+    const uint8_t *mtr = vr_romfs_get(p, &tn);
+    *failed |= vr_romfs_failed(p);
+    *alb = NULL;
+    if (mtr && vr_material_albedo(mtr, tn, tex, sizeof tex)) {
+        snprintf(p, sizeof p, "%s/%s", dir, tex);
+        *alb = vr_romfs_get(p, an), *failed |= vr_romfs_failed(p);
+    } else if (mtr) *failed = true;
+    return *msh && *mbf && *alb;
+}
 static bool host_buffer(VkBufferUsageFlags use, const void *data, size_t bytes, VkBuffer *b, VkDeviceMemory *m) {
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes, use};
     if (vkCreateBuffer(g_dev, &bi, NULL, b) != VK_SUCCESS) return false;
@@ -326,9 +364,34 @@ static bool host_buffer(VkBufferUsageFlags use, const void *data, size_t bytes, 
     return true;
 }
 static Model *model(VkCommandBuffer cb, int k) {
-    if (k < 0 || k >= 10) return NULL;
+    if (k < 0 || k >= 10 + 28 || (k >= 10 && (k == 10 || !k_za_balls[k - 10]))) return NULL;
     Model *m = &g_models[k];
     if (m->tried) return m->ok ? m : NULL;
+    if (k >= 10) {  // (Z-A: from its romfs)
+        const uint8_t *msh, *mbf, *alb;
+        size_t mn, bn, an;
+        bool failed;
+        if (!za_model_files(k - 10, &msh, &mn, &mbf, &bn, &alb, &an, &failed)) {
+            if (failed) m->tried = true, VLOG("draw: Z-A ball model ob02%02d not read (the plain ball drawn)\n", k - 10);
+            return NULL;
+        }
+        m->tried = true;
+        float *v;
+        uint32_t *ix, nv, ni, w = 0, h = 0;
+        if (!vr_ball_mesh_mem(msh, mn, mbf, bn, &v, &nv, &ix, &ni)) { VLOG("draw: Z-A ball model ob02%02d not usable\n", k - 10); return NULL; }
+        for (uint32_t i = 0; i < nv; i++) {
+            float r = sqrtf(v[i * 8] * v[i * 8] + v[i * 8 + 1] * v[i * 8 + 1] + v[i * 8 + 2] * v[i * 8 + 2]);
+            if (r > m->radius) m->radius = r;
+        }
+        bool ok = m->radius > 0 && host_buffer(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, v, (size_t)nv * 8 * sizeof(float), &m->vb, &m->vm) &&
+                  host_buffer(VK_BUFFER_USAGE_INDEX_BUFFER_BIT, ix, (size_t)ni * 4, &m->ib, &m->im);
+        free(v), free(ix);
+        uint8_t *blocks = ok ? blocks_mem(alb, an, &w, &h) : NULL;
+        if (!blocks || !upload(cb, &m->alb, blocks, w, h)) { VLOG("draw: Z-A ball model ob02%02d's texture not usable\n", k - 10); return NULL; }
+        m->ni = ni, m->ok = true;
+        VLOG("draw: Z-A ball model ob02%02d_00 (%u vertices, %u triangles, radius %.3f m)\n", k - 10, nv, ni / 3, m->radius);
+        return m;
+    }
     m->tried = true;
     const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
     char dir[1200], name[32], tex[1300];

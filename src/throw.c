@@ -442,7 +442,55 @@ static const uint8_t k_pos[32 * 4] = {
     2, 0, 1, 3, 3, 0, 1, 2, 2, 0, 3, 1, 3, 0, 2, 1, 1, 2, 0, 3, 1, 3, 0, 2, 2, 1, 0, 3, 3, 1, 0, 2,
     2, 3, 0, 1, 3, 2, 0, 1, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2, 0, 2, 3, 1, 0, 3, 2, 1, 0,
     0, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2, 0, 2, 3, 1, 0, 3, 2, 1, 1, 0, 2, 3, 1, 0, 3, 2};
+// Z-A's party: the save block 0x3AA1A9AD (the save's block list [[main+0x610A670]+0x30] +8..+0x10: 0x20-byte entries
+// {u32 key, u32, u64 data, u64 size}; LiveHeX's save block pointer), kept XORed in memory (PKHeX's SCXorShift32, seeded
+// with the key): a type byte (4), u32 length, then 6 slots of 0x1E0 - each a PA9 (0x50-byte blocks, 0x148 checksummed)
+static uint32_t xs_adv(uint32_t k) { k ^= k << 2; k ^= k >> 15; k ^= k << 13; return k; }
+static bool za_party_raw(int k, uint8_t d[0x148]) {
+    uint64_t r = *(const uint64_t *)(uintptr_t)(0x7000000000ull + 0x610A670);
+    uint64_t b = gptr(r) ? *(const uint64_t *)(uintptr_t)(r + 0x30) : 0;
+    if (!gptr(b)) return false;
+    uint64_t v0 = *(const uint64_t *)(uintptr_t)(b + 8), v1 = *(const uint64_t *)(uintptr_t)(b + 16);
+    if (!gptr(v0) || v1 < v0 || v1 - v0 > 0x100000) return false;
+    uint64_t data = 0, size = 0;
+    for (uint64_t e = v0; e + 0x20 <= v1; e += 0x20)
+        if (*(const uint32_t *)(uintptr_t)e == 0x3AA1A9ADu) data = *(const uint64_t *)(uintptr_t)(e + 8), size = *(const uint64_t *)(uintptr_t)(e + 16);
+    size_t at = 5 + (size_t)k * 0x1E0;
+    if (!gptr(data) || at + 0x148 > size) return false;
+    uint32_t st = 0x3AA1A9ADu, c = 0;
+    for (int i = __builtin_popcount(0x3AA1A9ADu); i > 0; i--) st = xs_adv(st);
+    for (size_t i = 0; i < at; i++) {  // (the stream from the block's start: a byte at a time, 4 a state)
+        if (c == 3) st = xs_adv(st), c = 0;
+        else c++;
+    }
+    const uint8_t *src = (const uint8_t *)(uintptr_t)(data + at);
+    for (size_t i = 0; i < 0x148; i++) {
+        d[i] = src[i] ^ (uint8_t)(st >> (8 * c));
+        if (c == 3) st = xs_adv(st), c = 0;
+        else c++;
+    }
+    return true;
+}
 bool vr_party_mon(int k, int *species, int *form, bool *shiny, int *ball) {
+    if (g_za) {
+        uint8_t d[0x168], t[4 * 0x50];
+        if (k < 0 || k >= 6 || k >= party_count() || !za_party_raw(k, d)) return false;
+        uint32_t ec = (uint32_t)d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24, seed = ec;
+        for (int i = 8; i + 1 < 0x148; i += 2) {
+            seed = 0x41C64E6Du * seed + 0x6073u;
+            d[i] ^= (uint8_t)(seed >> 16), d[i + 1] ^= (uint8_t)(seed >> 24);
+        }
+        memcpy(t, d + 8, sizeof t);
+        uint32_t sv = (ec >> 13) & 31;
+        for (int i = 0; i < 4; i++) memcpy(d + 8 + i * 0x50, t + k_pos[sv * 4 + i] * 0x50, 0x50);
+        uint16_t sum = 0;
+        for (int i = 8; i < 0x148; i += 2) sum = (uint16_t)(sum + (d[i] | d[i + 1] << 8));
+        if (sum != (uint16_t)(d[6] | d[7] << 8)) return false;
+        *species = d[8] | d[9] << 8, *form = d[0x24], *ball = d[0x124];
+        uint32_t pid = (uint32_t)d[0x1c] | (uint32_t)d[0x1d] << 8 | (uint32_t)d[0x1e] << 16 | (uint32_t)d[0x1f] << 24;
+        *shiny = ((uint32_t)(d[0x0c] | d[0x0d] << 8) ^ (uint32_t)(d[0x0e] | d[0x0f] << 8) ^ (pid >> 16) ^ (pid & 0xffff)) < 16;
+        return *species > 0 && *species < 1100;
+    }
     if (!g_wh || k < 0 || k >= 6 || k >= party_count()) return false;
     uint64_t r = *(const uint64_t *)(uintptr_t)(0x7000000000ull + g_wh->save_root);
     uint64_t b = gptr(r) ? *(const uint64_t *)(uintptr_t)(r + g_wh->party_blk) : 0;
@@ -479,7 +527,8 @@ static void kind_color(uint32_t item, float c[3]) {  // (Legends: Arceus' balls 
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (k[i].id == item) c[0] = k[i].r, c[1] = k[i].g, c[2] = k[i].b;
 }
-static int caught_model(int ball) {  // (a Pokemon's ball -> its model; -1 none)
+static int caught_model(int ball) {  // (a Pokemon's ball -> its model; -1 none - Z-A's: 10 + its number)
+    if (g_za) return ball >= 1 && ball <= 27 ? 10 + ball : -1;
     return !g_wh ? -1 : ball >= 28 && ball <= 36 ? ball - 28 : ball == 27 ? 9 : -1;
 }
 static int ball_model(uint32_t item) {  // (Arceus' ball items -> their model item_100 + k; -1 none)
@@ -531,7 +580,7 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         int ball = 28;
         if (vr_party_mon(k, &b->species, &b->form, &sh, &ball)) b->shiny = sh;
         b->model = caught_model(ball);  // (the ball it was caught in)
-        if (b->model < 0) b->model = ball_model(1710);
+        if (b->model < 0) b->model = g_za ? 14 : ball_model(1710);  // (Z-A: its Poke Ball, ob0204)
         b->r = b->model >= 0 ? 0.035f : 0.03f;
         for (int h = 0; h < 2; h++) {  // (a free hand close enough to take it: it lights up)
             if (!s->hand_ok[h] || g_hand[h].state != IDLE) continue;
@@ -548,12 +597,12 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         qrot3(s->hand[h].q, upv, b->up);
         for (int i = 0; i < 3; i++) b->p[i] = s->hand[h].p[i] + o[i];
         uint32_t item = g_hand[h].kind == K_BALL ? selected_item() : 1710;
-        b->model = ball_model(item);
+        b->model = g_za ? 14 : ball_model(item);  // (Z-A: the picker's kind not known - its Poke Ball)
         b->species = 0;
         bool sh;
         int ball = 28;
         if (g_hand[h].kind == K_POKE && vr_party_mon(g_hand[h].slot, &b->species, &b->form, &sh, &ball)) b->shiny = sh, b->model = caught_model(ball);
-        if (b->model < 0 && g_hand[h].kind != K_BALL) b->model = ball_model(1710);
+        if (b->model < 0 && g_hand[h].kind != K_BALL) b->model = g_za ? 14 : ball_model(1710);
         b->r = b->model >= 0 ? 0.05f : 0.037f;
         kind_color(item, b->top);
         b->highlight = 0;

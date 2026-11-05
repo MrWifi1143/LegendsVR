@@ -286,6 +286,7 @@ static bool player_at(uint64_t cam_obj, V3 *out) {
 }
 
 static int render_cam(struct Cpu *c, uint64_t addr) {
+    vr_romfs_pump(c);  // (a Z-A file the belt asked for: read here, on a game thread - its Oodle)
     uint64_t self = XREG(c, 0);
     float *cam = (float *)(uintptr_t)(self + g_game->eye_off);
     uint64_t present = vr_present_count;

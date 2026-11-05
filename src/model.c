@@ -73,16 +73,11 @@ static int attr_size(uint32_t fmt) {
     }
 }
 
-// A ball's mesh: interleaved position, normal, uv (8 floats a vertex) and 32-bit indices; false: not there / not read
-bool vr_ball_mesh(const char *dir, const char *name, float **verts, uint32_t *nv, uint32_t **idx, uint32_t *ni) {
-    char p[1200];
-    size_t mn = 0, bn = 0;
-    snprintf(p, sizeof p, "%s/%s.trmsh", dir, name);
-    uint8_t *msh = read_file(p, &mn);
-    snprintf(p, sizeof p, "%s/%s.trmbf", dir, name);
-    uint8_t *mbf = read_file(p, &bn);
+// A ball's mesh from its .trmsh and .trmbf bytes: interleaved position, normal, uv (8 floats a vertex) and 32-bit
+// indices; false: not read
+bool vr_ball_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **verts, uint32_t *nv, uint32_t **idx, uint32_t *ni) {
     *verts = NULL, *idx = NULL, *nv = *ni = 0;
-    if (!msh || !mbf) { free(msh), free(mbf); return false; }
+    if (!msh || !mbf) return false;
     Fb m = {msh, mn}, bf = {mbf, bn};
     size_t sh0 = 0, bu0 = 0;
     uint32_t nsh = fb_vec(m, fb_root(m), 1, &sh0), nbu = fb_vec(bf, fb_root(bf), 1, &bu0);
@@ -143,9 +138,41 @@ bool vr_ball_mesh(const char *dir, const char *name, float **verts, uint32_t *nv
         }
         *nv += add, *ni += addi;
     }
-    free(msh), free(mbf);
     if (!ok || !*nv || !*ni) { free(*verts), free(*idx); *verts = NULL, *idx = NULL, *nv = *ni = 0; return false; }
     return true;
+}
+// ... from <dir>/<name>.trmsh / .trmbf (Arceus' loose files)
+bool vr_ball_mesh(const char *dir, const char *name, float **verts, uint32_t *nv, uint32_t **idx, uint32_t *ni) {
+    char p[1200];
+    size_t mn = 0, bn = 0;
+    snprintf(p, sizeof p, "%s/%s.trmsh", dir, name);
+    uint8_t *msh = read_file(p, &mn);
+    snprintf(p, sizeof p, "%s/%s.trmbf", dir, name);
+    uint8_t *mbf = read_file(p, &bn);
+    bool ok = vr_ball_mesh_mem(msh, mn, mbf, bn, verts, nv, idx, ni);
+    free(msh), free(mbf);
+    return ok;
+}
+// A material file's (.trmtr) first material's color texture: the file name of the texture whose name has "BaseColor"
+// (Legends Studio's material.cpp: materials vec 1, each its textures vec 2 of {0 name, 1 file}); false: none
+bool vr_material_albedo(const uint8_t *mtr, size_t n, char *out, size_t outn) {
+    Fb m = {mtr, n};
+    size_t m0 = 0, t0 = 0;
+    if (!fb_vec(m, fb_root(m), 1, &m0)) return false;
+    size_t mt = fb_vec_table(m, m0, 0);
+    uint32_t nt = fb_vec(m, mt, 2, &t0);
+    for (uint32_t k = 0; k < nt; k++) {
+        size_t t = fb_vec_table(m, t0, k), s0 = fb_deref(m, fb_field(m, t, 0)), s1 = fb_deref(m, fb_field(m, t, 1));
+        if (!s0 || !s1) continue;
+        uint32_t l0 = u32(m, s0), l1 = u32(m, s1);
+        if (s0 + 4 + l0 > n || s1 + 4 + l1 > n || l1 + 1 > outn) continue;
+        char name[96];
+        snprintf(name, sizeof name, "%.*s", (int)(l0 < 95 ? l0 : 95), (const char *)mtr + s0 + 4);
+        if (!strstr(name, "BaseColor")) continue;
+        memcpy(out, mtr + s1 + 4, l1), out[l1] = 0;
+        return true;
+    }
+    return false;
 }
 
 // ---- BC7 decoding (all eight modes; as Legends Studio's texture.cpp): the paint streak's color comes from the icon

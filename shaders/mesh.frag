@@ -15,6 +15,11 @@ layout(location = 1) in vec3 v_mn;
 layout(location = 2) in vec2 v_uv;
 layout(location = 3) in vec3 v_e;
 layout(location = 0) out vec4 o;
+float hash(vec2 q) { return fract(sin(dot(q, vec2(12.9898, 78.233))) * 43758.5453); }
+float vnoise(vec2 q) {  // (value noise)
+    vec2 i = floor(q), f = fract(q), s = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), s.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), s.x), s.y);
+}
 void main() {
     vec3 n = normalize(v_n), d = normalize(v_e), mn = normalize(v_mn);
     vec3 base = texture(alb, v_uv).rgb;
@@ -25,16 +30,26 @@ void main() {
             base = mix(base, ic.rgb, ic.a);
         }
     }
-    if (p.misc.z > 0.5) {  // (a streak of paint over the top: a tilted great circle, brushed edges, fading at its ends)
-        vec3 pn = normalize(vec3(0.8, 0.1, -0.55)), a2 = normalize(vec3(0.0, 1.0, 0.0) - pn * pn.y), a1 = cross(a2, pn);  // (a2: the top's way)
-        float ang = atan(dot(mn, a2), dot(mn, a1));             // (along the stroke)
-        float across = dot(mn, pn);                             // (off its middle)
-        float wob = 0.03 * sin(ang * 9.0 + 1.3) + 0.02 * sin(ang * 23.0);
-        float width = 0.2 + wob, ends = smoothstep(1.25, 0.85, abs(ang - 1.57) + 0.08 * sin(across * 40.0));  // (about 100 degrees long)
-        float m = smoothstep(width, width - 0.035, abs(across + 0.02 * sin(ang * 5.0))) * ends;
-        float bristle = 0.85 + 0.15 * sin(across * 140.0 + ang * 3.0);
-        vec3 pc = pow(p.paint.rgb, vec3(2.2)) * bristle;           // (sRGB to linear)
-        base = mix(base, pc, m * 0.92);
+    if (p.misc.z > 0.5) {  // (a short dry-brush dab of paint on its upper side toward you - clear of the top's knob and the button)
+        vec3 cn = normalize(vec3(0.3, 0.65, -0.7));  // (on your side of it, looking down)
+        vec3 t = normalize(cross(vec3(0.0, 1.0, 0.0), cn)), b = cross(cn, t);
+        float on = dot(mn, cn);
+        if (on > 0.6) {
+            float u = dot(mn, t), v = dot(mn, b);                      // (along the stroke, across it)
+            float L = 0.36, W = 0.09;
+            float k = clamp(u / L * 0.5 + 0.5, 0.0, 1.0);             // (0 its start, 1 its dry end)
+            float w = W * (1.05 - 0.35 * k * k) + 0.012 * (vnoise(vec2(u * 26.0, 3.1)) - 0.5);
+            float endL = L + 0.05 * (vnoise(vec2(v * 34.0, 7.7)) - 0.5) - 0.06 * k * vnoise(vec2(v * 90.0, 1.3));
+            float body = smoothstep(w, w - 0.012, abs(v)) * smoothstep(endL, endL - 0.03, abs(u));
+            float bristle = vnoise(vec2(v * 160.0, u * 4.0));            // (lines along it)
+            float dry = smoothstep(0.35, 1.0, k) * 0.75;                // (gaps toward the end)
+            float m = body * smoothstep(dry - 0.08, dry + 0.08, bristle);
+            vec2 cell = floor(vec2(u, v) * 55.0);                       // (a few specks off its ends)
+            float sp = step(0.985, hash(cell)) * step(L * 0.7, abs(u)) * step(abs(v), W * 1.8) * step(abs(u), L * 1.25);
+            m = max(m, sp * step(length(fract(vec2(u, v) * 55.0) - 0.5), 0.35));
+            vec3 pc = pow(p.paint.rgb, vec3(2.2)) * (0.88 + 0.12 * bristle);
+            base = mix(base, pc, m * 0.95);
+        }
     }
     vec3 up = normalize(p.up.xyz), L = normalize(up * 0.8 + vec3(0.3, 0.0, 0.6)), H = normalize(L - d);
     float lam = max(dot(n, L), 0.0), spec = pow(max(dot(n, H), 0.0), 40.0);
