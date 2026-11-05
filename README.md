@@ -23,8 +23,10 @@ and the game runs as usual. `LEGENDSVR=0` turns it off.
 
 **Legends: Arceus and Legends Z-A, head-tracked, in first person.** The game draws from your headset's view, with
 both eyes at the character's head: the head joint as it's drawn, so crouching, riding and swimming move your eyes with
-it (its animated bobbing is smoothed away). The head, hair and hat are folded away so they don't block the view. One
-eye per game frame, alternating, gives real stereo depth. Each image is shown with the exact pose and field of view
+it (its animated bobbing is smoothed away). The head, hair and hat are folded away so they don't block the view. Both
+eyes see the same moment: the game draws the left eye, and the recomp draws that same frame again from the right eye
+(plugin interface 6: LZ&A Recomp after 2026-11-04; an older one gets one eye per frame, alternating -
+`LEGENDSVR_PAIRS=0` too). Legends: Arceus' Jubilife walk: both eyes 135 times a second uncapped (1% lows 98). Each image is shown with the exact pose and field of view
 it was drawn with, so the world stays put while your head moves (the compositor reprojects between frames). The
 game's camera gives the direction: the right stick still turns it. Its pitch is dropped so the horizon stays level
 and your head does the looking up and down. The field of view is the headset's own. `LEGENDSVR_FIRST_PERSON=0`: the
@@ -57,6 +59,7 @@ follow the arms. Only what's drawn changes: the game's own pose, its animation a
 | `LEGENDSVR_ARM_SCALE` | 1 | your hands' distance from your head x this (1: where your hands really are; 0: scaled to the character's arm over an adult's, 0.62 m) |
 | `LEGENDSVR_RESOLUTION` | 1 | the render height x this of the headset's recommended eye height (0: the game's own setting) |
 | `LEGENDSVR_WRIST_OFFSET` | 0.07 | meters from where the controller is held back to the wrist |
+| `LEGENDSVR_PAIRS` | 1 | 0: one eye per frame, alternating (as with a recomp before plugin interface 6) |
 | `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
 | `LEGENDSVR_SNAP_DEG` | 30 | degrees a snap turn turns |
 

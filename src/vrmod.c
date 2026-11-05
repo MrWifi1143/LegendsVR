@@ -67,8 +67,9 @@ typedef struct {
     VrShot shown;  // what that image was drawn with (not valid: a cinema-mode image)
 } Eye;
 static Eye g_eye[2];
-static int g_acq = -1;  // the eye whose image is acquired: copied this frame, released after the frame's submit
-static VrShot g_acq_shot;
+static bool g_held[2];  // an eye's image acquired and copied this frame, released after the frame's submit
+static VrShot g_held_shot[2];
+bool vr_pairs;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;  // swapchains + session use across the two threads
 
 static bool g_camera;            // camera.c drives this game's camera
@@ -209,14 +210,11 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImage
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-// Each presented frame (render thread): the game image into its eye's next swapchain image. A plain copy keeps the
-// bytes (a blit would convert them for the sRGB format); an image stored bottom row first is copied row by row, flipped.
-static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h) {
-    uint64_t present = ++vr_present_count;
-    pthread_mutex_lock(&g_lock);
-    if (!g_running || g_acq >= 0) goto out;
+// The setup a presented frame drew with, as its constants showed (or, without a match, by the latency); asks for the
+// render height the headset wants for it (render thread, g_lock held)
+static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     VrShot shot = {0};
-    if (g_camera) {  // the setup this frame drew with, as its constants showed (or, without a match, by the latency)
+    if (g_camera) {
         uint64_t drawn = vr_camera_drawn();
         if (drawn && drawn + 8 > present && drawn < present) vr_camera_shot(drawn, &shot);
         else if (g_fixed_latency && present > g_latency) vr_camera_shot(present - g_latency, &shot);
@@ -234,17 +232,24 @@ static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t
             VLOG("render height %u (the headset's %u x %.2f)\n", want, g_rec_h, g_res);
         }
     }
-    int eye = shot.valid && shot.eye == 1 ? 1 : 0;
     if (g_log_from && present >= g_log_from && present <= g_log_from + 16)  // LEGENDSVR_LOG_EYES=<present>
-        VLOG("present %llu: drew the setup of %llu (eye %d, its field of view's tangents l %.3f r %.3f u %.3f d %.3f, drawn %.3f x %.3f), image %ux%u\n",
-             (unsigned long long)present, (unsigned long long)vr_camera_drawn(), shot.valid ? shot.eye : -2, shot.fov.l, shot.fov.r,
-             shot.fov.u, shot.fov.d, shot.rx, shot.ry, w, h);
+        VLOG("present %llu: drew the setup of %llu (eye %d%s, its field of view's tangents l %.3f r %.3f u %.3f d %.3f, drawn %.3f x %.3f), image %ux%u\n",
+             (unsigned long long)present, (unsigned long long)vr_camera_drawn(), shot.valid ? shot.eye : -2, shot.pair ? " + 1" : "",
+             shot.fov.l, shot.fov.r, shot.fov.u, shot.fov.d, shot.rx, shot.ry, w, h);
+    return shot;
+}
+
+// An eye's image into its swapchain's next image, on the frame's own command buffer (released once the frame is
+// submitted: hook_frame_submitted). A plain copy keeps the bytes (a blit would convert them for the sRGB format); an
+// image stored bottom row first is copied row by row, flipped. (g_lock held)
+static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h, int eye, const VrShot *shot) {
     Eye *e = &g_eye[eye];
-    if ((!e->sc || w != e->w || h != e->h || fmt != e->src_fmt) && !make_swapchain(e, fmt, w, h)) goto out;
+    if (g_held[eye]) return;
+    if ((!e->sc || w != e->w || h != e->h || fmt != e->src_fmt) && !make_swapchain(e, fmt, w, h)) return;
     uint32_t idx;
-    if (!XR_OK(xrAcquireSwapchainImage(e->sc, NULL, &idx))) goto out;
+    if (!XR_OK(xrAcquireSwapchainImage(e->sc, NULL, &idx))) return;
     XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, 100000000};  // 100 ms
-    if (!XR_OK(xrWaitSwapchainImage(e->sc, &wi))) { xrReleaseSwapchainImage(e->sc, NULL); goto out; }
+    if (!XR_OK(xrWaitSwapchainImage(e->sc, &wi))) { xrReleaseSwapchainImage(e->sc, NULL); return; }
     VkImage dst = e->img[idx].image;
     barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     barrier(cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -261,23 +266,50 @@ static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t
     barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
     barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT);
-    g_acq = eye;
-    g_acq_shot = shot;
+    g_held[eye] = true;
+    g_held_shot[eye] = *shot;
     g_n_copied++;
-out:
+}
+
+// Each presented frame (render thread), one eye per frame: the image to the eye it was drawn for
+static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h) {
+    uint64_t present = ++vr_present_count;
+    pthread_mutex_lock(&g_lock);
+    if (g_running) {
+        VrShot shot = frame_shot(present, w, h);
+        copy_eye(cb, image, fmt, w, h, shot.valid && shot.eye == 1 ? 1 : 0, &shot);
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
-// The frame's commands are on the queue: the image can go to the compositor
+// Stereo pairs (api.set_stereo): each presented frame's eye 0 (as the game drew it), then eye 1 (the recomp's second
+// run of it with eye 1's view: camera.c vr_camera_stereo_cbuf) - both go to the compositor together
+static VrShot g_pair_shot;
+static void hook_frame_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h, int eye) {
+    pthread_mutex_lock(&g_lock);
+    if (eye == 0) {
+        uint64_t present = ++vr_present_count;
+        g_pair_shot = g_running ? frame_shot(present, w, h) : (VrShot){0};
+        if (g_running) copy_eye(cb, image, fmt, w, h, 0, &g_pair_shot);
+    } else if (g_running && g_pair_shot.valid && g_pair_shot.pair) {
+        VrShot s1 = g_pair_shot;
+        s1.eye = 1, s1.pose = s1.pose1, s1.fov = s1.fov1;
+        copy_eye(cb, image, fmt, w, h, 1, &s1);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+// The frame's commands are on the queue: its images can go to the compositor
 static void hook_frame_submitted(void) {
     pthread_mutex_lock(&g_lock);
-    if (g_acq >= 0) {
-        Eye *e = &g_eye[g_acq];
-        XR_OK(xrReleaseSwapchainImage(e->sc, NULL));
-        e->ready = true;
-        e->shown = g_acq_shot;
-        g_acq = -1;
-    }
+    for (int i = 0; i < 2; i++)
+        if (g_held[i]) {
+            Eye *e = &g_eye[i];
+            XR_OK(xrReleaseSwapchainImage(e->sc, NULL));
+            e->ready = true;
+            e->shown = g_held_shot[i];
+            g_held[i] = false;
+        }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -473,6 +505,14 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     hooks->vk_device_extensions = hook_device_ext;
     hooks->vk_ready = hook_vk_ready;
     hooks->frame = hook_frame;
+    // stereo pairs: a recomp that draws a frame twice (plugin ABI 6), a head-tracked game, LEGENDSVR_PAIRS not 0
+    if (g_camera && api->abi >= 6 && api->set_stereo && !((e = getenv("LEGENDSVR_PAIRS")) && !strcmp(e, "0"))) {
+        vr_pairs = true;
+        hooks->frame_eye = hook_frame_eye;
+        hooks->stereo_cbuf = vr_camera_stereo_cbuf;
+        api->set_stereo(1);
+        VLOG("stereo pairs: both eyes of each frame (the recomp draws it again for the right eye)\n");
+    }
     hooks->frame_submitted = hook_frame_submitted;
     hooks->shutdown = hook_shutdown;
     if (g_camera) hooks->cbuf_bound = vr_camera_cbuf;

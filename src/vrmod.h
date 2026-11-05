@@ -38,7 +38,13 @@ typedef struct {
     VrPose pose;
     VrFov fov;
     float rx, ry;
+    bool pair;        // stereo pairs (the recomp draws the frame again for eye 1, api.set_stereo): eye 1's view below
+    VrPose pose1;
+    VrFov fov1;
 } VrShot;
+// Stereo pairs: both eyes of one moment - the game draws eye 0 (left), the recomp draws the same frame again with eye
+// 1's view (camera.c vr_camera_stereo_cbuf). Without it (an older recomp, LEGENDSVR_PAIRS=0): one eye per frame.
+extern bool vr_pairs;
 
 // vrmod.c -> camera.c: the game image's width / height (the frustum drawn has this shape)
 extern volatile float vr_image_aspect;
@@ -56,6 +62,8 @@ bool vr_camera_shot(uint64_t present, VrShot *out);
 void vr_camera_cbuf(int stage, uint64_t addr, uint32_t size);
 // camera.c -> vrmod.c: the present count of that setup (0: none seen)
 uint64_t vr_camera_drawn(void);
+// runtime -> camera.c (stereo pairs): a constant buffer as eye 0's draw read it; eye 1's view put in out (returns 1)
+int vr_camera_stereo_cbuf(int stage, uint64_t addr, uint32_t size, const void *in, void *out);
 
 // The player character as the upper body's IK sees it (camera.c -> body.c, each scene camera update), in game world
 // units: where it stands, which way the view faces (yaw: atan2 of the forward direction's x, z), where your head and

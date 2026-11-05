@@ -55,7 +55,7 @@ static bool g_test_hands;           // LEGENDSVR_TEST_HANDS=1: made-up controlle
 // translation: what cbuf_bound finds again in the per-view constants the frame draws with)
 #define RING 16
 #define NSIG 4
-static struct { uint64_t present; VrShot shot; float sig[NSIG][6]; int nsig; } g_ring[RING];
+static struct { uint64_t present; VrShot shot; float sig[NSIG][6], view1[NSIG][16]; int nsig; } g_ring[RING];
 static volatile uint64_t g_drawn = 0;  // the present count of the setup the frame being recorded draws with
 
 typedef struct { float x, y, z; } V3;
@@ -93,7 +93,11 @@ static VrShot shot_for(uint64_t present) {
     VrViews v = g_views;
     VrShot s = {.valid = true, .eye = -1, .pose = {{0, 0, 0, 1}, {0, 0, 0}}, .fov = {-0.83f, 0.83f, 0.4663f, -0.4663f}};  // (no head yet: the game's own)
     if (v.valid && !g_no_head) {
-        if (g_stereo) {
+        if (vr_pairs) {  // (both eyes of this moment: eye 0 drawn by the game, eye 1 by the recomp's second run)
+            s.eye = 0, s.pair = true;
+            s.pose = v.eye[0], s.fov = v.fov[0];
+            s.pose1 = v.eye[1], s.fov1 = v.fov[1];
+        } else if (g_stereo) {
             // (eyes taken in turn by the setups the game asks for - not by present number: a frame the game doesn't
             // draw again would show one eye twice)
             static int next_eye;
@@ -113,6 +117,7 @@ static VrShot shot_for(uint64_t present) {
     // the game draws a symmetric frustum in its image's shape, just around the eye's (wider than it across, for a
     // headset's eye is near square): the image isn't stretched, and the eye's part of it keeps the full height
     float hx = fmaxf(-s.fov.l, s.fov.r), hy = fmaxf(s.fov.u, -s.fov.d), a = vr_image_aspect > 0.1f ? vr_image_aspect : 16.0f / 9.0f;
+    if (s.pair) hx = fmaxf(hx, fmaxf(-s.fov1.l, s.fov1.r)), hy = fmaxf(hy, fmaxf(s.fov1.u, -s.fov1.d));  // (one frustum for both)
     s.ry = fmaxf(hy, hx / a), s.rx = s.ry * a;
     float yaw = g_test_yaw * 3.14159265f / 180.0f;
     if (getenv("LEGENDSVR_TEST_EYEYAW") && s.eye >= 0) yaw += (s.eye ? -20.0f : 20.0f) * 3.14159265f / 180.0f;  // (eye test)
@@ -190,23 +195,41 @@ static bool sig_match(const float *v, const float *g) {  // v: a view matrix (co
 }
 
 static volatile uint64_t g_body;  // (Z-A: the player's body, as last seen)
+// Legends: Arceus' bodies are many (the player's, the people's, their parts): the player's is the nearest, across, to
+// where the camera looks (outdoors the target is the body's position; indoors a point near it, higher). The target
+// trails the player while it walks, so a person passing close used to win every other frame and the first-person eye
+// jumped between them: once found, the player's body is kept until it has been more than 2.5 m from the target for
+// half a second (a new area, a reload) - each frame's nearest only decides then.
+static uint64_t g_cand;  // (this frame's nearest so far)
+static float target_dist2(uint64_t body, uint64_t cam) {
+    const float *p = (const float *)(uintptr_t)(body + 0x90), *t = (const float *)(uintptr_t)(cam + g_game->target_off);
+    if (fabsf(p[1] - t[1]) > 3.0f) return 1e30f;
+    return (p[0] - t[0]) * (p[0] - t[0]) + (p[2] - t[2]) * (p[2] - t[2]);
+}
+static void body_choose(uint64_t cam) {  // (at a frame's first body step: the frame before's nearest against the one kept)
+    static unsigned far;
+    uint64_t cur = g_body, cand = g_cand;
+    g_cand = 0;
+    bool cur_ok = cur && *(const uint64_t *)(uintptr_t)cur == g_game->body_vtable;
+    if (cur_ok && target_dist2(cur, cam) < 2.5f * 2.5f) { far = 0; return; }
+    if (cur_ok && ++far < 30) return;
+    if (!cand || cand == cur) return;
+    far = 0;
+    VLOG("the player's body: %llx (present %llu)\n", (unsigned long long)cand, (unsigned long long)vr_present_count);
+    g_body = cand;
+}
 static int body_seen(struct Cpu *c, uint64_t addr) {
     (void)addr;
     uint64_t o = XREG(c, 0);
     if (o <= 0x10000 || *(const uint64_t *)(uintptr_t)o != g_game->body_vtable) return 0;
-    if (g_game->target_off) {  // (one of many: the player's is the nearest, across, to where the camera looks - outdoors
-        // the target is the body's position; indoors a point near it, higher)
-        static uint64_t frame;
-        static float best;
-        uint64_t cam = g_main;
-        if (!cam) return 0;
-        const float *p = (const float *)(uintptr_t)(o + 0x90), *t = (const float *)(uintptr_t)(cam + g_game->target_off);
-        float d = (p[0] - t[0]) * (p[0] - t[0]) + (p[2] - t[2]) * (p[2] - t[2]);
-        if (frame != vr_present_count) frame = vr_present_count, best = 2.0f * 2.0f;  // (within 2 m)
-        if (d >= best || fabsf(p[1] - t[1]) > 3.0f) return 0;
-        best = d;
-    }
-    g_body = o;
+    if (!g_game->target_off) { g_body = o; return 0; }  // (Z-A: the function is called for the player's body only)
+    static uint64_t frame;
+    static float best;
+    uint64_t cam = g_main;
+    if (!cam) return 0;
+    if (frame != vr_present_count) frame = vr_present_count, body_choose(cam), best = 2.0f * 2.0f;  // (within 2 m)
+    float d = target_dist2(o, cam);
+    if (d < best) best = d, g_cand = o;
     return 0;  // (the game's function runs as usual)
 }
 
@@ -317,6 +340,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         }
         vr_body_set(&b);
     }
+    float view1[16] = {0};
+    if (s.pair) {  // eye 1's view: its own turn and place in the same base, from the same head anchor
+        V3 X1 = TO_WORLD(qrot(s.pose1.q, v3(1, 0, 0))), Y1 = TO_WORLD(qrot(s.pose1.q, v3(0, 1, 0))), Z1 = TO_WORLD(qrot(s.pose1.q, v3(0, 0, 1)));
+        V3 e1 = add(head_world, mul(TO_WORLD(sub(v3(s.pose1.p[0], s.pose1.p[1], s.pose1.p[2]), origin)), g_scale));
+        float m[16] = {X1.x, Y1.x, Z1.x, 0, X1.y, Y1.y, Z1.y, 0, X1.z, Y1.z, Z1.z, 0, -dot(X1, e1), -dot(Y1, e1), -dot(Z1, e1), 1};
+        memcpy(view1, m, sizeof m);
+    }
 #undef TO_WORLD
     cam[0] = eye.x, cam[1] = eye.y, cam[2] = eye.z;
     cam[4] = X.x, cam[8] = X.y, cam[12] = X.z;
@@ -326,7 +356,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     {
         pthread_mutex_lock(&g_lock);
         unsigned slot = present % RING;
-        if (g_ring[slot].present == present) sig_of(cam, g_ring[slot].sig[g_ring[slot].nsig < NSIG ? g_ring[slot].nsig++ : NSIG - 1]);
+        if (g_ring[slot].present == present) {
+            int k = g_ring[slot].nsig < NSIG ? g_ring[slot].nsig++ : NSIG - 1;
+            sig_of(cam, g_ring[slot].sig[k]);
+            memcpy(g_ring[slot].view1[k], view1, sizeof view1);
+        }
         pthread_mutex_unlock(&g_lock);
     }
     cam[-0x24 / 4] = 2.0f * atanf(s.ry);
@@ -425,6 +459,75 @@ void vr_camera_cbuf(int stage, uint64_t addr, uint32_t size) {
 }
 
 uint64_t vr_camera_drawn(void) { return g_drawn; }
+
+// Stereo pairs, the recomp's second run of a frame (eye 1): Legends: Arceus' per-view constants (vertex stage, 0x100
+// bytes: view-projection, view at +0x40, projection at +0x80, inverse view-projection at +0xc0) get eye 1's view and
+// what's made from it. Their layout is checked against the game's own numbers the first time (projection x view ==
+// view-projection): a layout that doesn't check out leaves them as they are (eye 1 = eye 0, logged once).
+static void mat_mul(const float *a, const float *b, float *o) {  // column-major: o = a * b
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+}
+static bool mat_inv(const float *m, float *o) {
+    double inv[16], det;
+    const float *a = m;
+    inv[0] = a[5]*a[10]*a[15] - a[5]*a[11]*a[14] - a[9]*a[6]*a[15] + a[9]*a[7]*a[14] + a[13]*a[6]*a[11] - a[13]*a[7]*a[10];
+    inv[4] = -a[4]*a[10]*a[15] + a[4]*a[11]*a[14] + a[8]*a[6]*a[15] - a[8]*a[7]*a[14] - a[12]*a[6]*a[11] + a[12]*a[7]*a[10];
+    inv[8] = a[4]*a[9]*a[15] - a[4]*a[11]*a[13] - a[8]*a[5]*a[15] + a[8]*a[7]*a[13] + a[12]*a[5]*a[11] - a[12]*a[7]*a[9];
+    inv[12] = -a[4]*a[9]*a[14] + a[4]*a[10]*a[13] + a[8]*a[5]*a[14] - a[8]*a[6]*a[13] - a[12]*a[5]*a[10] + a[12]*a[6]*a[9];
+    inv[1] = -a[1]*a[10]*a[15] + a[1]*a[11]*a[14] + a[9]*a[2]*a[15] - a[9]*a[3]*a[14] - a[13]*a[2]*a[11] + a[13]*a[3]*a[10];
+    inv[5] = a[0]*a[10]*a[15] - a[0]*a[11]*a[14] - a[8]*a[2]*a[15] + a[8]*a[3]*a[14] + a[12]*a[2]*a[11] - a[12]*a[3]*a[10];
+    inv[9] = -a[0]*a[9]*a[15] + a[0]*a[11]*a[13] + a[8]*a[1]*a[15] - a[8]*a[3]*a[13] - a[12]*a[1]*a[11] + a[12]*a[3]*a[9];
+    inv[13] = a[0]*a[9]*a[14] - a[0]*a[10]*a[13] - a[8]*a[1]*a[14] + a[8]*a[2]*a[13] + a[12]*a[1]*a[10] - a[12]*a[2]*a[9];
+    inv[2] = a[1]*a[6]*a[15] - a[1]*a[7]*a[14] - a[5]*a[2]*a[15] + a[5]*a[3]*a[14] + a[13]*a[2]*a[7] - a[13]*a[3]*a[6];
+    inv[6] = -a[0]*a[6]*a[15] + a[0]*a[7]*a[14] + a[4]*a[2]*a[15] - a[4]*a[3]*a[14] - a[12]*a[2]*a[7] + a[12]*a[3]*a[6];
+    inv[10] = a[0]*a[5]*a[15] - a[0]*a[7]*a[13] - a[4]*a[1]*a[15] + a[4]*a[3]*a[13] + a[12]*a[1]*a[7] - a[12]*a[3]*a[5];
+    inv[14] = -a[0]*a[5]*a[14] + a[0]*a[6]*a[13] + a[4]*a[1]*a[14] - a[4]*a[2]*a[13] - a[12]*a[1]*a[6] + a[12]*a[2]*a[5];
+    inv[3] = -a[1]*a[6]*a[11] + a[1]*a[7]*a[10] + a[5]*a[2]*a[11] - a[5]*a[3]*a[10] - a[9]*a[2]*a[7] + a[9]*a[3]*a[6];
+    inv[7] = a[0]*a[6]*a[11] - a[0]*a[7]*a[10] - a[4]*a[2]*a[11] + a[4]*a[3]*a[10] + a[8]*a[2]*a[7] - a[8]*a[3]*a[6];
+    inv[11] = -a[0]*a[5]*a[11] + a[0]*a[7]*a[9] + a[4]*a[1]*a[11] - a[4]*a[3]*a[9] - a[8]*a[1]*a[7] + a[8]*a[3]*a[5];
+    inv[15] = a[0]*a[5]*a[10] - a[0]*a[6]*a[9] - a[4]*a[1]*a[10] + a[4]*a[2]*a[9] + a[8]*a[1]*a[6] - a[8]*a[2]*a[5];
+    det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if (fabs(det) < 1e-30) return false;
+    for (int i = 0; i < 16; i++) o[i] = (float)(inv[i] / det);
+    return true;
+}
+static float mat_err(const float *a, const float *b) {  // (largest difference, relative to the larger value)
+    float e = 0;
+    for (int i = 0; i < 16; i++) e = fmaxf(e, fabsf(a[i] - b[i]) / fmaxf(1e-3f, fmaxf(fabsf(a[i]), fabsf(b[i]))));
+    return e;
+}
+int vr_camera_stereo_cbuf(int stage, uint64_t addr, uint32_t size, const void *in, void *out) {
+    (void)addr;
+    if (stage != 0 || size != 0x100) return 0;
+    const float *c = (const float *)in, *v = c + 16;
+    if (v[15] != 1.0f || v[3] != 0.0f || v[7] != 0.0f) return 0;
+    const float *v1 = NULL;
+    for (int i = 0; i < RING && !v1; i++)
+        if (g_ring[i].shot.pair)
+            for (int k = 0; k < g_ring[i].nsig && k < NSIG; k++)
+                if (sig_match(v, g_ring[i].sig[k]) && g_ring[i].view1[k][15] == 1.0f) { v1 = g_ring[i].view1[k]; break; }
+    if (!v1) return 0;
+    static int layout = -1;  // (1: checked; 0: not as expected - left alone)
+    if (layout < 0) {
+        float vp[16], ivp[16];
+        mat_mul(c + 32, v, vp);
+        bool ok_vp = mat_err(vp, c) < 1e-3f, ok_inv = mat_inv(c, ivp) && mat_err(ivp, c + 48) < 1e-2f;
+        layout = ok_vp && ok_inv;
+        VLOG("stereo pairs: the per-view constants %s (projection x view %s view-projection, its inverse %s)\n",
+             layout ? "take eye 1's view" : "don't check out", ok_vp ? "==" : "!=", ok_inv ? "matches" : "doesn't match");
+    }
+    if (!layout) {  // (back to one eye per frame: both eyes would see the same picture)
+        if (vr_pairs) vr_pairs = false, vr_api->set_stereo(0), VLOG("stereo pairs off: one eye per frame instead\n");
+        return 0;
+    }
+    float *o = (float *)out;
+    memcpy(o, in, size);
+    memcpy(o + 16, v1, 64);
+    mat_mul(c + 32, v1, o);
+    if (!mat_inv(o, o + 48)) return 0;
+    return 1;
+}
 
 bool vr_camera_shot(uint64_t present, VrShot *out) {
     pthread_mutex_lock(&g_lock);
