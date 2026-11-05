@@ -1,5 +1,5 @@
 // The game's own ball models (Legends: Arceus: romfs bin/chara/data/item/item_1NN - the Hisuian balls, item_100 the Poke
-// Ball ... in the order of their item ids), read from <game>/extracted/romfs: the mesh (.trmsh: shapes, their vertex
+// Ball ... in the order of their item ids), read from its RomFS (romfs.c vr_game_file): the mesh (.trmsh: shapes, their vertex
 // layout; .trmbf: the buffers - Trinity FlatBuffers, as Legends Studio's meshio reads them) and the color texture
 // (_obj_alb.bntx, BC7 sRGB; draw.c uploads it). Only what drawing needs: positions, normals, the first UVs, indices.
 #include <math.h>
@@ -33,19 +33,6 @@ static uint32_t fb_vec(Fb f, size_t t, int i, size_t *first) {  // (the count; *
     return u32(f, v);
 }
 static size_t fb_vec_table(Fb f, size_t first, uint32_t k) { return fb_deref(f, first + 4 * (size_t)k); }
-
-static uint8_t *read_file(const char *path, size_t *n) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *b = sz > 0 && sz < (64 << 20) ? malloc((size_t)sz) : NULL;
-    if (b && fread(b, 1, (size_t)sz, f) != (size_t)sz) free(b), b = NULL;
-    fclose(f);
-    *n = b ? (size_t)sz : 0;
-    return b;
-}
 
 static float half(uint16_t h) {
     uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
@@ -141,14 +128,14 @@ bool vr_ball_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t 
     if (!ok || !*nv || !*ni) { free(*verts), free(*idx); *verts = NULL, *idx = NULL, *nv = *ni = 0; return false; }
     return true;
 }
-// ... from <dir>/<name>.trmsh / .trmbf (Arceus' loose files)
+// ... from <dir>/<name>.trmsh / .trmbf (Arceus': dir a path in its RomFS)
 bool vr_ball_mesh(const char *dir, const char *name, float **verts, uint32_t *nv, uint32_t **idx, uint32_t *ni) {
     char p[1200];
     size_t mn = 0, bn = 0;
     snprintf(p, sizeof p, "%s/%s.trmsh", dir, name);
-    uint8_t *msh = read_file(p, &mn);
+    uint8_t *msh = vr_game_file(p, &mn);
     snprintf(p, sizeof p, "%s/%s.trmbf", dir, name);
-    uint8_t *mbf = read_file(p, &bn);
+    uint8_t *mbf = vr_game_file(p, &bn);
     bool ok = vr_ball_mesh_mem(msh, mn, mbf, bn, verts, nv, idx, ni);
     free(msh), free(mbf);
     return ok;

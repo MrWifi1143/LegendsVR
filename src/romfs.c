@@ -1,4 +1,8 @@
-// Legends Z-A's files, for the belt's ball models and icons: everything is in <game>/extracted/romfs/arc/data.trpfs
+// The game's files (vr_game_file: a path in its RomFS, "bin/..." / "arc/..."): read where the game reads them - the
+// romfs.bin image the start screen sets up (the runtime's romfs_image_file: where a file is in it) -, else a loose
+// <game>/extracted/romfs/<path> (a source checkout; an old one can be out of date: Z-A's lacked most Kalos Pokemon).
+//
+// Legends Z-A's files, for the belt's ball models and icons: everything is in its RomFS's arc/data.trpfs
 // (packs, mostly Oodle-compressed) indexed by data.trpfd - as the recomp's --extract-shaders reads them (runtime/
 // oodle_server.c): data.trpfd {0 [u64 file hash (FNV-1a 64 of its path)], 1 [pack name], 2 [{0 u64 pack index}]};
 // data.trpfs "ONEPACK\0", u64 offset of {0 [u64 FNV-1a of a pack name], 1 [u64 offset]}; a pack (TRPAK) {0 [u64 hash],
@@ -12,6 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 #include "vrmod.h"
 
@@ -52,48 +60,86 @@ static Fb g_fdb;
 static uint8_t *g_tab;           // data.trpfs's pack table
 static Fb g_tb;
 static uint64_t g_toff;
-static char g_trpfs[1200];
 static uint8_t *g_dec;           // (Oodle's decoder memory)
 
 typedef struct { uint64_t hash; int state; uint8_t *data; size_t n; char path[160]; } Req;  // (state 0 queued, 1 read, -1 failed)
 static Req g_req[64];
 static int g_nreq;
 
-static uint8_t *read_range(const char *path, uint64_t off, uint64_t n) {
-    FILE *f = fopen(path, "rb");
-    uint8_t *d = f ? malloc(n ? n : 1) : NULL;
-    bool ok = d && !fseeko(f, (off_t)off, SEEK_SET) && fread(d, 1, n, f) == n;
+// Where rel is: in the romfs.bin image (*fd its descriptor - the runtime's, read with pread -, *base the file's offset)
+// or a loose file (*fd -1, path)
+typedef bool (*ImageFileFn)(const char *path, int *fd, uint64_t *off, uint64_t *size);
+typedef struct { int fd; uint64_t base, size; char path[1200]; } Src;
+static bool src_open(Src *s, const char *rel) {
+    s->fd = -1, s->base = 0, s->size = 0;
+#ifndef _WIN32
+    static ImageFileFn image_file;
+    static bool looked;
+    if (!looked) image_file = (ImageFileFn)dlsym(RTLD_DEFAULT, "romfs_image_file"), looked = true;
+    if (image_file && image_file(rel, &s->fd, &s->base, &s->size)) return true;
+    s->fd = -1;
+#endif
+    const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
+    snprintf(s->path, sizeof s->path, "%s/extracted/romfs/%s", root && *root ? root : ".", rel);
+    FILE *f = fopen(s->path, "rb");
+    if (!f) return false;
+    fseeko(f, 0, SEEK_END);
+    long long n = ftello(f);
+    fclose(f);
+    s->size = n > 0 ? (uint64_t)n : 0;
+    return true;
+}
+static uint8_t *src_read(const Src *s, uint64_t off, uint64_t n) {
+    if (off > s->size || n > s->size - off) return NULL;
+    uint8_t *d = malloc(n ? n : 1);
+    if (!d) return NULL;
+#ifndef _WIN32
+    if (s->fd >= 0) {
+        for (uint64_t done = 0; done < n;) {
+            ssize_t r = pread(s->fd, d + done, n - done, (off_t)(s->base + off + done));
+            if (r <= 0) { free(d); return NULL; }
+            done += (uint64_t)r;
+        }
+        return d;
+    }
+#endif
+    FILE *f = fopen(s->path, "rb");
+    bool ok = f && !fseeko(f, (off_t)off, SEEK_SET) && fread(d, 1, n, f) == n;
     if (f) fclose(f);
     if (!ok) { free(d); return NULL; }
     return d;
 }
+uint8_t *vr_game_file(const char *rel, size_t *n) {
+    Src s;
+    *n = 0;
+    if (!src_open(&s, rel) || !s.size || s.size > (64u << 20)) return NULL;
+    uint8_t *d = src_read(&s, 0, s.size);
+    if (d) *n = (size_t)s.size;
+    return d;
+}
+
+static Src g_trpfs;
 
 static bool open_romfs(void) {
     if (g_state) return g_state > 0;
     g_state = -1;
-    const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
-    char fdp[1200];
-    snprintf(fdp, sizeof fdp, "%s/extracted/romfs/arc/data.trpfd", root && *root ? root : ".");
-    snprintf(g_trpfs, sizeof g_trpfs, "%s/extracted/romfs/arc/data.trpfs", root && *root ? root : ".");
-    FILE *f = fopen(fdp, "rb");
-    if (!f) { VLOG("romfs: no %s (the belt's Z-A models and icons not drawn)\n", fdp); return false; }
-    fseeko(f, 0, SEEK_END);
-    long long fdn = ftello(f);
-    fclose(f);
-    g_fd = fdn > 0 ? read_range(fdp, 0, (uint64_t)fdn) : NULL;
-    uint8_t *head = read_range(g_trpfs, 0, 16);
-    f = fopen(g_trpfs, "rb");
-    long long total = 0;
-    if (f) fseeko(f, 0, SEEK_END), total = ftello(f), fclose(f);
+    Src fd;
+    if (!src_open(&fd, "arc/data.trpfd") || !src_open(&g_trpfs, "arc/data.trpfs")) {
+        VLOG("romfs: no arc/data.trpfd / data.trpfs (the belt's Z-A models and icons not drawn)\n");
+        return false;
+    }
+    g_fd = src_read(&fd, 0, fd.size);
+    uint8_t *head = src_read(&g_trpfs, 0, 16);
     if (!g_fd || !head || memcmp(head, "ONEPACK", 7)) { free(head); VLOG("romfs: data.trpfd / data.trpfs not readable\n"); return false; }
     memcpy(&g_toff, head + 8, 8);
     free(head);
-    g_tab = g_toff < (uint64_t)total ? read_range(g_trpfs, g_toff, (uint64_t)total - g_toff) : NULL;
+    uint64_t total = g_trpfs.size;
+    g_tab = g_toff < total ? src_read(&g_trpfs, g_toff, total - g_toff) : NULL;
     if (!g_tab) return false;
-    g_fdb = (Fb){g_fd, (size_t)fdn}, g_tb = (Fb){g_tab, (size_t)((uint64_t)total - g_toff)};
+    g_fdb = (Fb){g_fd, (size_t)fd.size}, g_tb = (Fb){g_tab, (size_t)(total - g_toff)};
     g_dec = calloc(1, 0x80000);
     g_state = 1;
-    VLOG("romfs: data.trpfd read (%lld bytes)\n", fdn);
+    VLOG("romfs: data.trpfd read (%llu bytes, from %s)\n", (unsigned long long)fd.size, fd.fd >= 0 ? "romfs.bin" : "the romfs folder");
     return true;
 }
 
@@ -133,7 +179,7 @@ static uint8_t *read_file(struct Cpu *c, uint64_t hash, size_t *outn) {
     if (!found) return NULL;
     for (uint32_t k = 0; k < to; k++) { uint64_t o = f64u(g_tb, tot + 8 * (size_t)k); if (o > off && o < end) end = o; }
     if (end - off > (512u << 20)) return NULL;
-    uint8_t *pkd = read_range(g_trpfs, off, end - off), *out = NULL;
+    uint8_t *pkd = src_read(&g_trpfs, off, end - off), *out = NULL;
     if (!pkd) return NULL;
     Fb p = {pkd, (size_t)(end - off)};
     uint32_t nph, npf;
@@ -209,4 +255,35 @@ static void pump(struct Cpu *c) {
     for (int k = 0; k < g_nreq; k++)
         if (g_req[k].hash == h) g_req[k].data = d, g_req[k].n = n, g_req[k].state = d ? 1 : -1;
     pthread_mutex_unlock(&g_lock);
+}
+
+// Z-A's model folder of a Pokemon: its catalog (ik_pokemon/catalog/catalog/poke_resource_table.trpmcatalog: root vec 1
+// of {0 {0 u16 species, 1 u16 form, 2 u8 gender / variant}, 1 its .trmdl, under ik_pokemon/data/}) - Z-A keeps many
+// in folders of its own numbers (Fletchling 661: pm0753, Scatterbug 664: pm0706), as Legends Studio reads it.
+// *out: "ik_pokemon/data/pm0753/pm0753_00_00/pm0753_00_00" (the .trmdl's path, no extension). 1: there; 0: the catalog
+// not read yet (asked again later); -1: not catalogued / no catalog
+int vr_za_model_stem(int species, int form, char *out, size_t outn) {
+    static const char *const k_cat = "ik_pokemon/catalog/catalog/poke_resource_table.trpmcatalog";
+    size_t n = 0;
+    const uint8_t *d = vr_romfs_get(k_cat, &n);
+    if (!d) return vr_romfs_failed(k_cat) ? -1 : 0;
+    Fb b = {d, n};
+    uint32_t cnt;
+    size_t v = fvec(b, froot(b), 1, &cnt);
+    int best = -1, best_score = 0;  // (its form, gender / variant 0 first; else the species' first form)
+    for (uint32_t i = 0; i < cnt; i++) {
+        size_t e = fderef(b, v + 4 * (size_t)i), k = fderef(b, ffield(b, e, 0));
+        if (!e || !k) continue;
+        size_t fs = ffield(b, k, 0), ff = ffield(b, k, 1), fg = ffield(b, k, 2);
+        int sp = fs ? (int)(f32u(b, fs) & 0xffff) : 0, fm = ff ? (int)(f32u(b, ff) & 0xffff) : 0, g = fg && fg < n ? d[fg] : 0;
+        if (sp != species) continue;
+        int score = (fm == form ? 4 : fm == 0 ? 2 : 1) + (g == 0);
+        if (score > best_score) best_score = score, best = (int)i;
+    }
+    if (best < 0) return -1;
+    size_t e = fderef(b, v + 4 * (size_t)best), s = fderef(b, ffield(b, e, 1));
+    uint32_t len = s ? f32u(b, s) : 0;
+    if (!s || s + 4 + len > n || len < 7 || memcmp(d + s + 4 + len - 6, ".trmdl", 6)) return -1;
+    snprintf(out, outn, "ik_pokemon/data/%.*s", (int)(len - 6), (const char *)d + s + 4);
+    return 1;
 }

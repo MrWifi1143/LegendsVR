@@ -4,7 +4,7 @@
 // hands). Eye space from the frame's own eye pose and the image's tangents (VrShot), so they stay put on your body.
 //
 // A party ball shows its Pokemon's icon on top: the game's own small icon (romfs bin/appli/res_pokemon/icon_pokemon_s,
-// BC7 in Tegra block-linear layout: unswizzled here, uploaded as BC7 sRGB), read from <game>/extracted/romfs once.
+// BC7 in Tegra block-linear layout: unswizzled here, uploaded as BC7 sRGB), read from the game's RomFS once (romfs.c vr_game_file).
 //
 // LEGENDSVR_SC_SHOT=<present>: that present's eye 0 as the headset gets it (with the balls) to <game>/legendsvr_eye.ppm
 // (a test: the desktop window and the recomp's shots show the game's image only).
@@ -202,13 +202,11 @@ static uint32_t rd32(const uint8_t *b, size_t at) { uint32_t v; memcpy(&v, b + a
 static uint8_t *blocks_mem(const uint8_t *file, size_t n, uint32_t *w, uint32_t *h);
 static int g_blk_bpb = 16;                              // (the last blocks_mem's: bytes a block, its Vulkan format)
 static VkFormat g_blk_fmt = VK_FORMAT_BC7_SRGB_BLOCK;
-static uint8_t *icon_blocks(const char *path, uint32_t *w, uint32_t *h) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    static uint8_t file[1 << 20];
-    size_t n = fread(file, 1, sizeof file, f);
-    fclose(f);
-    return blocks_mem(file, n, w, h);
+static uint8_t *icon_blocks(const char *path, uint32_t *w, uint32_t *h) {  // (path: in the game's RomFS)
+    size_t n = 0;
+    uint8_t *file = vr_game_file(path, &n), *b = file ? blocks_mem(file, n, w, h) : NULL;
+    free(file);
+    return b;
 }
 static uint8_t *blocks_mem(const uint8_t *file, size_t n, uint32_t *w, uint32_t *h) {
     if (n < 0x40 || memcmp(file, "BNTX", 4) || rd32(file, 0x24) < 1) return NULL;
@@ -306,8 +304,12 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
     uint8_t *blocks = NULL;
     uint32_t w = 4, h = 4;
     if (sp && vr_api->title_id() == 0x0100F43008C44000ull) {  // (Z-A: in its romfs, read on a game thread - later)
-        char zp[200];
-        snprintf(zp, sizeof zp, "ik_pokemon/data/pm%04d/pm%04d_%02d_00/icon/pm%04d_%02d_00_00_%d.bntx", sp, sp, form, sp, form, shiny ? 1 : 0);
+        char zp[260], stem[200];  // (its folder: the catalog's - pm0753/pm0753_00_00/ for Fletchling; its icon/<stem>_00_<shiny>)
+        int st = vr_za_model_stem(sp, form, stem, sizeof stem);
+        if (st == 0) { c->failed = false; return &g_icons[0]; }  // (the catalog not read yet)
+        if (st < 0) snprintf(stem, sizeof stem, "ik_pokemon/data/pm%04d/pm%04d_%02d_00/pm%04d_%02d_00", sp, sp, form, sp, form);
+        const char *base = strrchr(stem, '/');
+        snprintf(zp, sizeof zp, "%.*s/icon%s_00_%d.bntx", (int)(base - stem), stem, base, shiny ? 1 : 0);
         size_t zn = 0;
         const uint8_t *zd = vr_romfs_get(zp, &zn);
         if (!zd) {
@@ -319,13 +321,11 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
         if (!blocks) { VLOG("draw: species %d's icon isn't BC7\n", sp); return &g_icons[0]; }
         c->has_paint = g_blk_fmt == VK_FORMAT_BC7_SRGB_BLOCK && vr_icon_color(blocks, w, h, c->paint);
     } else if (sp) {
-        const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
-        char path[1200];
+        char path[200];
         for (int tryi = 0; tryi < 4 && !blocks; tryi++) {  // (its form, its shininess; then plainer)
             int fm = tryi & 1 ? 0 : form;
             char rare = tryi < 2 && shiny ? 'r' : 'n';
-            snprintf(path, sizeof path, "%s/extracted/romfs/bin/appli/res_pokemon/icon_pokemon_s/pokeicon_s_%04d_%03d_000_n_00000000_fn_%c.bntx",
-                     root && *root ? root : ".", sp, fm, rare);
+            snprintf(path, sizeof path, "bin/appli/res_pokemon/icon_pokemon_s/pokeicon_s_%04d_%03d_000_n_00000000_fn_%c.bntx", sp, fm, rare);
             blocks = icon_blocks(path, &w, &h);
         }
         if (!blocks) { VLOG("draw: no icon for species %d form %d\n", sp, form); return &g_icons[0]; }
@@ -404,10 +404,9 @@ static Model *model(VkCommandBuffer cb, int k) {
         return m;
     }
     m->tried = true;
-    const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
-    char dir[1200], name[32], tex[1300];
+    char dir[200], name[32], tex[300];
     snprintf(name, sizeof name, "item_%03d", 100 + k);
-    snprintf(dir, sizeof dir, "%s/extracted/romfs/bin/chara/data/item/%s", root && *root ? root : ".", name);
+    snprintf(dir, sizeof dir, "bin/chara/data/item/%s", name);
     float *v;
     uint32_t *ix, nv, ni;
     if (!vr_ball_mesh(dir, name, &v, &nv, &ix, &ni)) { VLOG("draw: no ball model %s (the plain ball drawn)\n", name); return NULL; }
