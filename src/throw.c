@@ -388,105 +388,35 @@ static bool take_throw(uint64_t o, float *gv) {
     return done;
 }
 
-// Arceus: a physics body's place - its transform getter 0x7002adbdc4 (the body's engine vcall +0x120: v0 the
-// position, v1 the rotation), called from a hook (the guest's registers put back after)
-#define PLA_BODY_XFORM 0x7002adbdc4ull
-static bool pla_body_pos(struct Cpu *c, uint64_t o, float out[3]) {
-    if (!vr_api->guest_call || vr_api->abi < 4) return false;
-    uint8_t save[1024];
-    memcpy(save, c, sizeof save);
-    XREG(c, 0) = o;
-    vr_api->guest_call(c, PLA_BODY_XFORM);
-    out[0] = VREG_F(c, 0, 0), out[1] = VREG_F(c, 0, 1), out[2] = VREG_F(c, 0, 2);
-    memcpy(c, save, sizeof save);
-    return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]) && (out[0] != 0 || out[1] != 0 || out[2] != 0);
+// Arceus: the thrown ball's launch 0x7001a748b0(ball, params, ...) - the throw component (0x7001a8ed4c) hands its spare
+// ball (one kept ready per kind, built by 0x7001a8dc64 each frame) {+0 position, +0x10 rotation, +0x20 velocity, ...}:
+// while a belt throw is pending, the position is the hand's - the ball starts there
+#define PLA_LAUNCH 0x7001a748b0ull
+static int launch_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (!gptr(XREG(c, 1))) return 0;
+    float *p = (float *)(uintptr_t)XREG(c, 1);
+    pthread_mutex_lock(&g_lock);
+    bool use = g_pending.armed && g_pending.have_hand && vr_present_count <= g_pending.until;
+    T3 hp = g_pending.hand;
+    if (use) g_pending.have_hand = false;
+    pthread_mutex_unlock(&g_lock);
+    if (!use) return 0;
+    T3 off = {hp.x - p[0], hp.y - p[1], hp.z - p[2]};
+    if (tlen(off) > 1.5f) { VLOG("belt: the ball starts where the game has it (the hand %.2f m away)\n", tlen(off)); return 0; }
+    p[0] = hp.x, p[1] = hp.y, p[2] = hp.z;
+    VLOG("belt: the ball starts at your hand (%.2f m from the game's)\n", tlen(off));
+    return 0;  // (the launch runs with it)
 }
 
-// Arceus: the flight step's velocity read - the game's function first, then its result (v0) replaced. The ball is the
-// physics engine's (no position setter): to start it at the hand, the velocity the flight step sets back (its setter
-// 0x7002adb28c, after the game's drag and lift) carries the distance to cover - the step is 1/60 s; across, the ball
-// moves velocity x dt, up and down dt x (2 x the new velocity - the one before) (measured, steps 3-5 within 1 cm) -
-// for a few steps; the game reads its own velocity back (what was added taken out), its physics never sees the move
-#define PLA_VEL_SET 0x7002adb28cull
-#define PLA_VEL_SET_FROM 0x7001a71bfcull
-static struct {
-    uint64_t body;   // (the ball being brought to the hand; 0 none)
-    float want[3];   // (the distance to cover beyond its own path, this step)
-    float add[3];    // (what was added to the velocity it was given)
-    float applied[3];// (the velocity it was given)
-    float prev_y;    // (its up/down velocity before - the body's, as read)
-    float p0[3];     // (where it was)
-    float tg[3];     // (where it should be: the hand, carried on at the game's velocity)
-    float natural[3];// (the game's own velocity)
-    float dt;
-    int steps;
-    bool set;        // (the setter ran since the last read)
-} g_mv;
-static void mv_stop(void) { g_mv.body = 0; memset(g_mv.add, 0, 12); }
+// Arceus: the flight step's velocity read - the game's function first, then its result (v0) replaced
 static int vel_get_hook(struct Cpu *c, uint64_t addr) {
     if (XREG(c, 30) != g_bg->from) return 0;
     uint64_t o = XREG(c, 0);
     vr_api->call_original(c, addr);
     float v[3] = {VREG_F(c, 0, 0), VREG_F(c, 0, 1), VREG_F(c, 0, 2)};
-    if (g_mv.body && o == g_mv.body) {
-        g_mv.prev_y = v[1];
-        for (int i = 0; i < 3; i++) v[i] -= g_mv.add[i];  // (the game's velocity: the catch-up taken out)
-        VREG_F(c, 0, 0) = v[0], VREG_F(c, 0, 1) = v[1], VREG_F(c, 0, 2) = v[2];
-        float p1[3];
-        if (!g_mv.set || !pla_body_pos(c, o, p1)) { mv_stop(); return 1; }
-        g_mv.set = false;
-        float d[3] = {p1[0] - g_mv.p0[0], p1[1] - g_mv.p0[1], p1[2] - g_mv.p0[2]}, *va = g_mv.applied;
-        float vh = va[0] * va[0] + va[2] * va[2];
-        float dt = vh > 1e-6f ? (d[0] * va[0] + d[2] * va[2]) / vh : 0;  // (the time it moved for: across)
-        if (!(dt > 0.002f && dt < 0.1f)) { mv_stop(); VLOG("belt: ball step %d - dt %.4f, the move stopped\n", g_mv.steps, dt); return 1; }
-        for (int i = 0; i < 3; i++) g_mv.tg[i] += g_mv.natural[i] * dt;
-        float r[3] = {g_mv.tg[0] - p1[0], g_mv.tg[1] - p1[1], g_mv.tg[2] - p1[2]};
-        float rl = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
-        if (getenv("LEGENDSVR_BELT_DEBUG"))
-            VLOG("belt: ball step %d - moved %.2f %.2f %.2f in %.4f s at %.1f %.1f %.1f, %.2f m from the hand's path\n", g_mv.steps,
-                 d[0], d[1], d[2], dt, va[0], va[1], va[2], rl);
-        memcpy(g_mv.p0, p1, 12);
-        g_mv.dt = dt;
-        if (rl > 0.02f && ++g_mv.steps < 6 && rl < 2.0f) memcpy(g_mv.want, r, 12);
-        else {
-            VLOG("belt: the ball is on the hand's path (%.2f m off, %d steps)\n", rl, g_mv.steps);
-            g_mv.body = 0;  // (this step's velocity still has the last catch-up taken out: add kept for the read above)
-            memset(g_mv.add, 0, 12);
-        }
-        return 1;
-    }
-    float raw_y = v[1];
-    if (!take_throw(o, v)) return 1;  // (the game's function already ran)
-    VREG_F(c, 0, 0) = v[0], VREG_F(c, 0, 1) = v[1], VREG_F(c, 0, 2) = v[2];
-    pthread_mutex_lock(&g_lock);
-    T3 hp = g_pending.hand;
-    bool have = g_pending.have_hand;
-    g_pending.have_hand = false;
-    pthread_mutex_unlock(&g_lock);
-    float bp[3];
-    bool at = have && g_hand_start && pla_body_pos(c, o, bp);
-    T3 off = at ? (T3){hp.x - bp[0], hp.y - bp[1], hp.z - bp[2]} : (T3){0, 0, 0};
-    if (at && tlen(off) > 0.02f && tlen(off) < 1.5f) {
-        g_mv.body = o, g_mv.steps = 0, g_mv.set = false, g_mv.dt = 1.0f / 60, g_mv.prev_y = raw_y;
-        memcpy(g_mv.p0, bp, 12);
-        memset(g_mv.add, 0, 12);
-        g_mv.tg[0] = hp.x, g_mv.tg[1] = hp.y, g_mv.tg[2] = hp.z;
-        g_mv.want[0] = off.x, g_mv.want[1] = off.y, g_mv.want[2] = off.z;
-        VLOG("belt: the ball to your hand (%.2f m from the game's: %.2f %.2f %.2f -> %.2f %.2f %.2f)\n", tlen(off), bp[0], bp[1], bp[2], hp.x, hp.y, hp.z);
-    } else if (have && g_hand_start) VLOG("belt: the ball starts where the game has it (%s, %.2f m)\n", at ? "far" : "no position", tlen(off));
-    return 1;
-}
-// ... and the velocity the step sets back: the catch-up added (x1: the velocity, on the guest's stack)
-static int vel_set_hook(struct Cpu *c, uint64_t addr) {
-    (void)addr;
-    if (XREG(c, 30) != PLA_VEL_SET_FROM || !g_mv.body || XREG(c, 0) != g_mv.body || !gptr(XREG(c, 1))) return 0;
-    float *q = (float *)(uintptr_t)XREG(c, 1), dt = g_mv.dt;
-    memcpy(g_mv.natural, q, 12);
-    q[0] += g_mv.want[0] / dt, q[2] += g_mv.want[2] / dt;
-    q[1] = (q[1] + g_mv.want[1] / dt + g_mv.prev_y) * 0.5f;  // (up/down: dt (2 v - v before) = its own way + want)
-    for (int i = 0; i < 3; i++) g_mv.applied[i] = q[i], g_mv.add[i] = q[i] - g_mv.natural[i];
-    g_mv.set = true;
-    return 0;  // (the setter runs with it)
+    if (take_throw(o, v)) VREG_F(c, 0, 0) = v[0], VREG_F(c, 0, 1) = v[1], VREG_F(c, 0, 2) = v[2];
+    return 1;  // (the game's function already ran)
 }
 
 // Z-A: the ball's step - the projectile's velocity replaced before the step uses it. The step adds gravity to the
@@ -730,7 +660,7 @@ void vr_throw_install(uint64_t title_id) {
         if (k_belt[i].title == title_id) g_bg = &k_belt[i];
     if (!g_bg) return;
     vr_api->register_fnhook(g_bg->fn, g_bg->vel_off ? vel_obj_hook : vel_get_hook);
-    if (!g_bg->vel_off && g_hand_start) vr_api->register_fnhook(PLA_VEL_SET, vel_set_hook);
+    if (!g_bg->vel_off && g_hand_start) vr_api->register_fnhook(PLA_LAUNCH, launch_hook);
     g_hooked = true;
     if ((e = getenv("LEGENDSVR_DOMINANT_HAND"))) g_dom = strcmp(e, "left") != 0;
     for (size_t i = 0; i < sizeof k_wheel / sizeof *k_wheel; i++)

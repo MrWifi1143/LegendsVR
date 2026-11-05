@@ -106,7 +106,7 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 - The ball flies the way your hand went, 0.6x to 1.4x the game's speed with how hard you threw; within 20° of where the game
   aims (ZL lock) it takes the game's aim. Buzzes as you take, cycle, throw and recall.
 
-The ball starts at your hand (it's carried there in its first steps of flight; `LEGENDSVR_HAND_START=0`: from the
+The ball starts at your hand (`LEGENDSVR_HAND_START=0`: from the
 game's hand). In Legends Z-A the same belt: your party's balls (their Pokémon picked on the party bar), the empty ball
 over your shoulder is the aim's picker - its stick flick steps through your balls and the one in your hand is the one
 picked. Throw where the game lets you (not in Jubilife Village). `dominant_hand = left` for left-handed.
