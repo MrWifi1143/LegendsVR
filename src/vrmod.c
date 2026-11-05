@@ -270,6 +270,19 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
             VLOG("render shape %.3f (the eye's)\n", want);
         }
     }
+    // the 2D overlay's depth (plugin interface 8): drawn alike in both eyes it would sit at infinity, behind everything -
+    // eye 1's is moved by the disparity of LEGENDSVR_HUD_DEPTH meters (the eyes' separation x the image's focal length)
+    if (shot.valid && shot.pair && shot.rx > 0 && vr_api->abi >= 8 && vr_api->set_overlay_parallax) {
+        static float depth = -1, asked = -1;
+        if (depth < 0) depth = getenv("LEGENDSVR_HUD_DEPTH") ? (float)atof(getenv("LEGENDSVR_HUD_DEPTH")) : 2.0f;
+        float dx = shot.pose1.p[0] - shot.pose.p[0], dy = shot.pose1.p[1] - shot.pose.p[1], dz = shot.pose1.p[2] - shot.pose.p[2];
+        float ipd = sqrtf(dx * dx + dy * dy + dz * dz), px = depth > 0 ? (float)w * 0.5f / shot.rx * ipd / depth : 0;
+        if (fabsf(px - asked) > 0.5f) {
+            asked = px;
+            vr_api->set_overlay_parallax(px);
+            VLOG("interface %.1f pixels apart in the eyes (%.0f mm between them, %.1f m away)\n", px, ipd * 1000, depth);
+        }
+    }
     if (g_log_from && present >= g_log_from && present <= g_log_from + 16)  // LEGENDSVR_LOG_EYES=<present>
         VLOG("present %llu: drew the setup of %llu (eye %d%s, its field of view's tangents l %.3f r %.3f u %.3f d %.3f, drawn %.3f x %.3f), image %ux%u\n",
              (unsigned long long)present, (unsigned long long)vr_camera_drawn(), shot.valid ? shot.eye : -2, shot.pair ? " + 1" : "",

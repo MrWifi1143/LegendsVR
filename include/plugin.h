@@ -1,4 +1,4 @@
-// LegendsVR's copy of the recomp's runtime/plugin.h (LZ&A Recomp, LARECOMP_PLUGIN_ABI 7), without the recomp's own side:
+// LegendsVR's copy of the recomp's runtime/plugin.h (LZ&A Recomp, LARECOMP_PLUGIN_ABI 8), without the recomp's own side:
 // the interface a recomp implements to load this mod. Keep it in step with the recomp's; another recomp can implement it.
 // Runtime plugins: optional shared libraries loaded at startup, for mods that need code rather than files (the VR mod,
 // https://github.com/MrWifi1143/LegendsVR). Loaded from LARECOMP_PLUGINS (paths separated by ':') and from
@@ -11,9 +11,9 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define LARECOMP_PLUGIN_ABI 7  // (2: set_pad, set_render_height; 3: ldn_relay_*; 4: guest_call, data_root, present_count,
+#define LARECOMP_PLUGIN_ABI 8  // (2: set_pad, set_render_height; 3: ldn_relay_*; 4: guest_call, data_root, present_count,
                                 // hooks.game_frame; 5: watch, watch_reset, hooks.game_start; 6: set_stereo, hooks.frame_eye,
-                                // hooks.stereo_cbuf; 7: set_render_shape - a plugin checks abi first)
+                                // hooks.stereo_cbuf; 7: set_render_shape; 8: set_overlay_parallax - a plugin checks abi first)
 
 struct Cpu;  // runtime/cpu.h: the guest registers - x[0..30] at byte 0 (8 each), sp at 256, v[0..31] at 512 (16 each)
 
@@ -70,6 +70,11 @@ typedef struct {
     // 1920 x 1080 frame, squeezed into that shape - a camera whose frustum has the same shape comes out undistorted (its
     // 2D overlay squeezed). The window shows the image in its own shape, fitted. Takes effect at the next frame.
     void (*set_render_shape)(float w_over_h);
+    // ---- ABI 8
+    // Stereo: eye 1's 2D overlay (the game's interface drawn into its final image - not its full-screen passes) this many
+    // pixels to the left: drawn the same in both eyes it sits at infinity, behind everything; a VR mod gives it the
+    // disparity of a distance (its eyes' separation x the image's focal length / the distance). 0: none.
+    void (*set_overlay_parallax)(float pixels);
 } LarecompPluginApi;
 
 typedef struct {

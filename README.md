@@ -82,6 +82,7 @@ roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes inst
 | `LEGENDSVR_BODY_TURN` | 70 | degrees the chest may turn toward your view (0: never) |
 | `LEGENDSVR_ARM_SCALE` | 1 | your hands' distance from your head x this (1: where your hands really are; 0: scaled to the character's arm over an adult's, 0.62 m) |
 | `LEGENDSVR_RESOLUTION` | 1 | the render height x this of the headset's recommended eye height (0: the game's own setting) |
+| `LEGENDSVR_HUD_DEPTH` | 2 | meters away the game's interface (ball count, prompts) appears (0: at infinity, as drawn) |
 | `LEGENDSVR_EYE_SHAPED` | 1 | 0: the game's image 16:9 (the desktop window normal; about half of it drawn for nothing) |
 | `LEGENDSVR_WRIST_OFFSET` | 0.07 | meters from where the controller is held back to the wrist |
 | `LEGENDSVR_PALM_OFFSET` | 0.025 | meters from the handle's middle (the grip pose) to the hand, toward its back |
