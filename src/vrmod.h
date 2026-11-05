@@ -66,6 +66,8 @@ extern volatile float vr_image_aspect;
 bool vr_camera_install(uint64_t title_id);
 // input.c -> camera.c: snap turns - whether this game's free camera can take them, and one step (+1 right, -1 left)
 bool vr_camera_can_snap(void);
+// camera.c: an event (a cutscene, a talk) runs and is shown on the virtual screen (LEGENDSVR_CUTSCENE=screen)
+bool vr_event_active(void);
 void vr_camera_snap(int dir);
 // vrmod.c -> camera.c: the views the next game frames should render
 void vr_camera_set_views(const VrViews *v);

@@ -700,6 +700,7 @@ static int skeleton_update(struct Cpu *c, uint64_t addr) {
 
 static int palette_maker(struct Cpu *c, uint64_t addr) {
     uint64_t sk = t_skel, body = vr_player_body();
+    if (vr_event_active()) return 0;  // (an event on the virtual screen: the player as the game draws it)
     int n = (int)(int16_t)XREG(c, 4);
     if (!sk || !body || n <= 0 || n > MAXB || *(const uint64_t *)(uintptr_t)(sk + g_game->bones_off) != XREG(c, 2)) return 0;
     const float *wm = (const float *)(uintptr_t)(sk + g_game->world_off), *bp = (const float *)(uintptr_t)(body + 0x90);

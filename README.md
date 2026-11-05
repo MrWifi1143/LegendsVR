@@ -49,6 +49,10 @@ fingers are found by the skeleton's shape (no table of joints to keep). The pose
 thumb-on-a-button poses): no hand is ever stiff and flat. Tracked fingers go through a One Euro filter (no shimmer,
 no lag on quick moves), and a tracked hand sits at your real wrist, so it shows without a controller too.
 
+**Cutscenes and talks (Legends: Arceus): on the virtual screen**, as the game films them, your character drawn as
+the game poses it - no camera motion forced around you (an event script running is the sign: it never runs in free
+roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes instead (Legends Z-A: always, for now).
+
 **Everything else (and loading screens): cinema mode.** The game's picture on a big screen in front of you.
 
 ## Settings
@@ -85,6 +89,7 @@ no lag on quick moves), and a tracked hand sits at your real wrist, so it shows 
 | `LEGENDSVR_BELT` | 1 | 0: no Poké Ball belt |
 | `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
 | `LEGENDSVR_SNAP_DEG` | 30 | degrees a snap turn turns |
+| `LEGENDSVR_CUTSCENE` | screen | Legends: Arceus: cutscenes and talks on the virtual screen, the game's own camera (`follow`: head-tracked from your character's eyes) |
 | `LEGENDSVR_YAW_STEP` | 20 | snap turning: the game camera's own turns (a cutscene's pan, a gamepad's stick) reach your view in steps of this many degrees, never as a slide (0: as they come) |
 
 **The Poké Ball belt (prototype, Legends: Arceus).** Reach to your hip and squeeze the grip: a ball is in your hand.

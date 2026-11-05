@@ -233,7 +233,7 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImage
 // render height the headset wants for it (render thread, g_lock held)
 static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     VrShot shot = {0};
-    if (g_camera) {
+    if (g_camera && !vr_event_active()) {  // (an event: on the virtual screen - no setup, cinema mode)
         uint64_t drawn = vr_camera_drawn();
         measure_delay(present, drawn);
         if (drawn && drawn + 8 > present && drawn < present) vr_camera_shot(drawn, &shot);
