@@ -40,12 +40,16 @@ static struct {
     float best_speed;      // (meters / s)
     T3 prev_p;
     bool have_prev;
+    volatile bool belt;    // (the grip at the belt or a ball in hand: its L / R kept from the game)
 } g_hand[2];
 static volatile uint64_t g_press_until;   // (ZR held until this present)
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { bool armed; uint64_t until; T3 dir; float scale; } g_pending;  // (the next new ball takes this)
 
 uint64_t vr_throw_buttons(void) { return vr_present_count < g_press_until ? 1ull << 9 : 0; }  // (bit 9: ZR)
+// the buttons kept from the game: a hand's L / R (bits 6, 7) while it grips at the belt or holds a ball - the Touch and
+// Index controllers' grip is the game's L / R too
+uint64_t vr_throw_mask(void) { return (g_hand[0].belt ? 1ull << 6 : 0) | (g_hand[1].belt ? 1ull << 7 : 0); }
 
 // Each scene camera update (game thread): the hands in the world, their velocity (world units / s), the grips
 void vr_throw_update(const VrThrowIn *in) {
@@ -70,10 +74,12 @@ void vr_throw_update(const VrThrowIn *in) {
         bool at_belt = below > 0.45f && below < 0.95f && tlen(across) / m < 0.45f;
         bool grip = in->grip[h] > 0.6f;
         float speed = tlen(v) / m;
+        s->belt = (at_belt && in->grip[h] > 0.2f) || s->state != IDLE;
         switch (s->state) {
         case IDLE:
             if (at_belt && grip) {
                 s->state = HOLDING, s->t_state = in->present;
+                vr_haptic(h, 0.5f, 0.04f);
                 VLOG("belt: %s hand took a ball\n", h ? "right" : "left");
             }
             break;
@@ -83,6 +89,7 @@ void vr_throw_update(const VrThrowIn *in) {
             if (speed > 1.8f && tdot(v, t3(in->forward)) > 0) {
                 s->state = THROWN, s->t_state = in->present;
                 g_press_until = in->present + 6;
+                vr_haptic(h, 0.9f, 0.08f);
                 s->best_speed = 0;
             }
             break;

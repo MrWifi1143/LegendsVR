@@ -16,7 +16,7 @@
 enum { B_A, B_B, B_X, B_Y, B_LSTICK, B_RSTICK, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, NBTN };
 static const char *const k_btn_name[NBTN] = {"a", "b", "x", "y", "lstick", "rstick", "l", "r", "zl", "zr", "plus", "minus",
                                              "dpad_left", "dpad_up", "dpad_right", "dpad_down"};
-enum { ST_L = NBTN, ST_R, A_GRIP, A_TRIG, A_ITOUCH, A_TTOUCH, NACT };  // (the sticks: vector2 actions; then the fingers'
+enum { ST_L = NBTN, ST_R, A_GRIP, A_TRIG, A_ITOUCH, A_TTOUCH, A_HAPTIC, NACT };  // (the sticks: vector2 actions; then the fingers'
 // inputs, per hand: the grip's and the trigger's pull, the trigger touched, the thumb on something)
 #define A_FINGERS A_GRIP
 static XrAction g_act[NACT];
@@ -38,6 +38,7 @@ static const Bind k_frame[] = {
     {A_TTOUCH, RH "thumbstick/touch"}, {A_TTOUCH, RH "a/touch"}, {A_TTOUCH, RH "b/touch"}, {A_TTOUCH, RH "x/touch"},
     {A_TTOUCH, RH "y/touch"}, {A_TTOUCH, LH "dpad_up/touch"}, {A_TTOUCH, LH "dpad_down/touch"},
     {A_TTOUCH, LH "dpad_left/touch"}, {A_TTOUCH, LH "dpad_right/touch"},
+    {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"},
 };
 static const Bind k_touch[] = {
     {-1, LH "grip/pose"}, {-1, RH "grip/pose"},
@@ -48,6 +49,7 @@ static const Bind k_touch[] = {
     {A_ITOUCH, LH "trigger/touch"}, {A_ITOUCH, RH "trigger/touch"}, {A_TTOUCH, LH "thumbstick/touch"},
     {A_TTOUCH, RH "thumbstick/touch"}, {A_TTOUCH, RH "a/touch"}, {A_TTOUCH, RH "b/touch"}, {A_TTOUCH, LH "x/touch"},
     {A_TTOUCH, LH "y/touch"}, {A_TTOUCH, LH "thumbrest/touch"}, {A_TTOUCH, RH "thumbrest/touch"},
+    {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"},
 };
 static const Bind k_index[] = {
     {-1, LH "grip/pose"}, {-1, RH "grip/pose"},
@@ -58,12 +60,15 @@ static const Bind k_index[] = {
     {A_ITOUCH, LH "trigger/touch"}, {A_ITOUCH, RH "trigger/touch"}, {A_TTOUCH, LH "thumbstick/touch"},
     {A_TTOUCH, RH "thumbstick/touch"}, {A_TTOUCH, LH "a/touch"}, {A_TTOUCH, RH "a/touch"}, {A_TTOUCH, LH "b/touch"},
     {A_TTOUCH, RH "b/touch"}, {A_TTOUCH, LH "trackpad/touch"}, {A_TTOUCH, RH "trackpad/touch"},
+    {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"},
 };
-static const Bind k_simple[] = {{-1, LH "grip/pose"}, {-1, RH "grip/pose"}, {B_A, RH "select/click"}, {B_PLUS, LH "menu/click"}};
+static const Bind k_simple[] = {{-1, LH "grip/pose"}, {-1, RH "grip/pose"}, {B_A, RH "select/click"}, {B_PLUS, LH "menu/click"},
+                                {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"}};
 static const Bind k_vive[] = {{-1, LH "grip/pose"}, {-1, RH "grip/pose"}, {B_ZL, LH "trigger/value"}, {B_ZR, RH "trigger/value"},
                               {B_L, LH "squeeze/click"}, {B_R, RH "squeeze/click"}, {B_PLUS, LH "menu/click"},
                               {A_GRIP, LH "squeeze/click"}, {A_GRIP, RH "squeeze/click"}, {A_TRIG, LH "trigger/value"},
-                              {A_TRIG, RH "trigger/value"}, {A_TTOUCH, LH "trackpad/touch"}, {A_TTOUCH, RH "trackpad/touch"}};
+                              {A_TRIG, RH "trigger/value"}, {A_TTOUCH, LH "trackpad/touch"}, {A_TTOUCH, RH "trackpad/touch"},
+                              {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"}};
 
 static void suggest(XrInstance inst, const char *profile, const Bind *b, size_t n, XrAction grip) {
     XrActionSuggestedBinding sb[64];
@@ -84,10 +89,11 @@ static void suggest(XrInstance inst, const char *profile, const Bind *b, size_t 
 void vr_input_setup(XrInstance inst, XrActionSet set, XrAction grip, bool frame_ext) {
     xrStringToPath(inst, "/user/hand/left", &g_hand_path[0]);
     xrStringToPath(inst, "/user/hand/right", &g_hand_path[1]);
-    static const char *const fname[] = {"grip_curl", "trigger_curl", "trigger_touch", "thumb_touch"};
+    static const char *const fname[] = {"grip_curl", "trigger_curl", "trigger_touch", "thumb_touch", "haptic"};
     for (int i = 0; i < NACT; i++) {
         XrActionType ty = i < NBTN ? XR_ACTION_TYPE_BOOLEAN_INPUT : i < A_FINGERS ? XR_ACTION_TYPE_VECTOR2F_INPUT
-                        : i == A_GRIP || i == A_TRIG ? XR_ACTION_TYPE_FLOAT_INPUT : XR_ACTION_TYPE_BOOLEAN_INPUT;
+                        : i == A_GRIP || i == A_TRIG ? XR_ACTION_TYPE_FLOAT_INPUT : i == A_HAPTIC ? XR_ACTION_TYPE_VIBRATION_OUTPUT
+                        : XR_ACTION_TYPE_BOOLEAN_INPUT;
         XrActionCreateInfo ac = {XR_TYPE_ACTION_CREATE_INFO, NULL, "", ty};
         if (i >= A_FINGERS) ac.countSubactionPaths = 2, ac.subactionPaths = g_hand_path;  // (per hand)
         const char *n = i < NBTN ? k_btn_name[i] : i == ST_L ? "left_stick" : i == ST_R ? "right_stick" : fname[i - A_FINGERS];
@@ -328,6 +334,14 @@ static void fingers_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFi
     if (test < 0 && (test = getenv("LEGENDSVR_TEST_JOINTS") != NULL)) fingers_selftest();
 }
 
+static volatile int g_buzz_ms[2];
+static volatile float g_buzz_amp[2];
+void vr_haptic(int hand, float amplitude, float seconds) {
+    if (hand < 0 || hand > 1) return;
+    g_buzz_amp[hand] = amplitude;
+    __atomic_store_n(&g_buzz_ms[hand], (int)(seconds * 1000) > 0 ? (int)(seconds * 1000) : 1, __ATOMIC_RELAXED);
+}
+
 // Turning (LEGENDSVR_TURN): "snap" (the default) - a flick of the right stick across turns the view a step at once
 // (camera.c), the stick's sideways tilt kept from the game; "smooth": the stick turns the game's camera as on a gamepad.
 // (The player's own gamepad always turns it the game's way.) A flick: past 0.7, then back under 0.3 before the next.
@@ -363,5 +377,13 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFingers 
         }
     }
     b |= vr_throw_buttons();  // (the belt's throw: ZR)
+    b &= ~vr_throw_mask();     // (a grip at the belt isn't the game's L / R)
+    for (int h = 0; h < 2; h++) {  // (buzzes asked for since the last poll)
+        int ms = __atomic_exchange_n(&g_buzz_ms[h], 0, __ATOMIC_RELAXED);
+        if (ms <= 0 || !g_act[A_HAPTIC] || !focused) continue;
+        XrHapticVibration hv = {XR_TYPE_HAPTIC_VIBRATION, NULL, (XrDuration)ms * 1000000, XR_FREQUENCY_UNSPECIFIED, g_buzz_amp[h]};
+        XrHapticActionInfo hi = {XR_TYPE_HAPTIC_ACTION_INFO, NULL, g_act[A_HAPTIC], g_hand_path[h]};
+        xrApplyHapticFeedback(s, &hi, (const XrHapticBaseHeader *)&hv);
+    }
     vr_api->set_pad(b, ax[0], ax[1], ax[2], ax[3]);
 }
