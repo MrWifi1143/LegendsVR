@@ -330,6 +330,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 hv.hand_valid[h] = true;
                 hv.hand[h] = (VrPose){{0, 0, 0, 1}, {hp[0] + (h ? 0.22f : -0.2f), hp[1] - (h ? 0.12f : 0.3f) + 0.08f * sinf(t + h),
                                                     hp[2] - 0.4f + 0.1f * cosf(t * 0.7f + h)}};
+                if (getenv("LEGENDSVR_TEST_REACH")) {  // (the hands through reach poses, 1 s each: high, wide, low, crossed, far, close)
+                    static const float P[6][2][3] = {{{-0.25f, 0.35f, -0.25f}, {0.25f, 0.35f, -0.25f}}, {{-0.65f, -0.1f, -0.05f}, {0.65f, -0.1f, -0.05f}},
+                                                     {{-0.25f, -0.85f, -0.15f}, {0.25f, -0.85f, -0.15f}}, {{0.2f, -0.35f, -0.3f}, {-0.2f, -0.35f, -0.3f}},
+                                                     {{-0.15f, -0.2f, -0.7f}, {0.15f, -0.2f, -0.7f}}, {{-0.1f, -0.35f, -0.15f}, {0.1f, -0.35f, -0.15f}}};
+                    const float *q = P[(present / 60) % 6][h], *hp2 = hv.head.p;
+                    for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hp2[i] + q[i];
+                }
                 if (hv.fingers[h].wrist_valid) memcpy(hv.fingers[h].wrist.p, hv.hand[h].p, 12);  // (LEGENDSVR_TEST_TRACK: put there)
                 if (getenv("LEGENDSVR_TEST_ONEHAND") && atoi(getenv("LEGENDSVR_TEST_ONEHAND")) != h) hv.hand_valid[h] = false;  // (only that one)
                 static long tthrow = -1;  // (LEGENDSVR_TEST_THROW=<present>: the right hand to the hip, a grip, a swing ahead and right)
