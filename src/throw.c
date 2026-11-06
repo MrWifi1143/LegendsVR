@@ -136,7 +136,7 @@ static struct {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static T3 g_last_head, g_last_feet, g_last_fwd;  // (research log; realball.c's test placement)
 static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, used; T3 hand; bool have_hand; double rel_t; bool exact; T3 vel; } g_pending;
-static float g_gain = 2.0f;  // LEGENDSVR_THROW_GAIN: the let-go ball's velocity x this (your hand's speed, in the game's world)  // (the next new ball
+static float g_gain = 2.5f;  // LEGENDSVR_THROW_GAIN: the let-go ball's velocity x this (your hand's speed, in the game's world)  // (the next new ball
 // takes this; id: the throw it is for, used: the last throw a ball took - one ball a throw)
 
 // Presses for the game, one after another (the input thread sends them each headset frame): the wheel's mode, its

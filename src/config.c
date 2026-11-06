@@ -86,7 +86,7 @@ static const char k_template[] =
     "# the belt's balls: real (the game's own balls in the world; let go, the game's physics flies them - Arceus), or drawn\n"
     "# belt_balls = real\n"
     "# a let-go ball's velocity x this (your hand's speed in the game's world)\n"
-    "# throw_gain = 2\n"
+    "# throw_gain = 2.5\n"
     "# battles: follow (first person, from your trainer's eyes) or screen (the game's battle camera on the virtual screen)\n"
     "# battle = follow\n"
     "# cutscenes and talks: follow (first person) or screen (the game's own camera on the virtual screen)\n"

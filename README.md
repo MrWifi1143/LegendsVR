@@ -112,7 +112,7 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_PAIRS` | 1 | 0: one eye per frame, alternating (as with a recomp before plugin interface 6) |
 | `LEGENDSVR_BELT` | 1 | 0: no Poké Ball belt |
 | `LEGENDSVR_AIM_ASSIST` | 10 | belt, drawn balls / `throw_on = swing` only: a throw within this many degrees of the game's aim (its ZL lock on a Pokémon) takes the game's direction (0: never) |
-| `LEGENDSVR_THROW_GAIN` | 2 | a let-go ball's velocity x this |
+| `LEGENDSVR_THROW_GAIN` | 2.5 | a let-go ball's velocity x this (a firm throw, ~8 m/s, lands near the game's own speed) |
 | `LEGENDSVR_HUD_SCALE` | 0.6 | the game's interface in first person, x the eye's width (1: edge to edge) |
 | `LEGENDSVR_CROUCH` | 1 | 0: your crouching doesn't crouch your character |
 | `LEGENDSVR_WAIT_GPU` | on with SteamVR | 1: an eye's image goes to the compositor once drawn (SteamVR 2.19.1 reads it unfinished: a Steam Frame's sharp gaze region showed an old image) |
@@ -128,7 +128,7 @@ script running (never in free roam) and the battle updater (only while a battle 
   that Pokémon's color (the color its icon shows most; `belt_marks = icon` for the icon instead, `both`, `none`); the
   one your hand can take glows. Squeeze the grip near one and throw it: that Pokémon is sent out.
 - **It stays in your hand until you let go.** Open your hand moving and the ball leaves it with your hand's velocity
-  (x `throw_gain`, 2) and flies by physics - gravity, a bounce, rolling to a stop; open it still and it drops at your feet
+  (x `throw_gain`, 2.5) and flies by physics - gravity, a bounce, rolling to a stop; open it still and it drops at your feet
   (gone 8 s after it stops). A throw also throws the game's own ball, for the catch or the send-out: it takes over from
   yours where yours has got to, as fast, about 0.2 s later - one ball the whole way. `throw_on = swing`: the old trigger
   (a fast swing throws).
