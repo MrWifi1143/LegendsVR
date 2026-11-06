@@ -61,7 +61,7 @@ static float g_params[0x40];     // (launch params: guest-readable - the plugin'
 // hand-over to the game's thrown ball (vr_realball_take); hidden after FREE_S seconds (dropped: it lay there that long)
 #define RB_FREE 4
 #define FREE_S 8.0
-static struct { uint64_t ball; float v0[3], pos[3], vel[3], v[3]; int steps; double t, last; bool have, rest; } g_free[RB_FREE];
+static struct { uint64_t ball; float v0[3], pos[3], vel[3], v[3]; int steps; double t, last; bool have, rest; int tag; } g_free[RB_FREE];
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec * 1e-9; }
 
 static bool gp(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
@@ -78,22 +78,35 @@ bool vr_realball_is(uint64_t ball) {  // (one of ours - the belt's throw takes n
     return r;
 }
 // the slot's ball let go with velocity v (world units / s): off its place, to the game's physics (true: there was one)
-bool vr_realball_release(int slot, const float v[3]) {
+bool vr_realball_release(int slot, const float v[3], int tag) {
     if (!g_on || slot < 0 || slot >= RB_MAX) return false;
     pthread_mutex_lock(&g_lk);
     uint64_t b = g_b[slot].ball;
     int k = -1;
     for (int i = 0; b && i < RB_FREE; i++) if (!g_free[i].ball || k < 0 || g_free[i].t < g_free[k].t) k = i;
     if (b && k >= 0) {
-        g_free[k].ball = b, memcpy(g_free[k].v0, v, 12), g_free[k].steps = 0, g_free[k].t = now_s(), g_free[k].have = false;
+        g_free[k].ball = b, memcpy(g_free[k].v0, v, 12), g_free[k].steps = 0, g_free[k].t = now_s(), g_free[k].have = false, g_free[k].tag = tag;
         g_b[slot].ball = 0;  // (the slot takes a new ball)
     }
     pthread_mutex_unlock(&g_lk);
     if (b) VLOG("realball: let go - %.1f %.1f %.1f\n", v[0], v[1], v[2]);
     return b && k >= 0;
 }
+static uint64_t g_hide_free;  // (a let-go ball to hide at the next spare call)
+// a let-go ball lying (or rolling) within r of p picked up again: hidden, its tag back (-1: none there) - the hand holds it
+int vr_realball_pick(const float p[3], float r) {
+    int tag = -1;
+    pthread_mutex_lock(&g_lk);
+    for (int i = 0; i < RB_FREE && tag < 0; i++) {
+        if (!g_free[i].ball || !g_free[i].have || g_free[i].t < 0) continue;
+        float dx = g_free[i].pos[0] - p[0], dy = g_free[i].pos[1] - p[1], dz = g_free[i].pos[2] - p[2];
+        float sp = fabsf(g_free[i].vel[0]) + fabsf(g_free[i].vel[1]) + fabsf(g_free[i].vel[2]);
+        if (dx * dx + dy * dy + dz * dz < r * r && sp < 3.0f) tag = g_free[i].tag, g_hide_free = g_free[i].ball, g_free[i].t = -1e9;
+    }
+    pthread_mutex_unlock(&g_lk);
+    return tag;
+}
 // a let-go ball's place and velocity now, and it hidden (the game's own thrown ball takes over from there)
-static uint64_t g_hide_free;
 bool vr_realball_take(float pos[3], float vel[3]) {
     bool ok = false;
     pthread_mutex_lock(&g_lk);

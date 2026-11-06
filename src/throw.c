@@ -319,8 +319,21 @@ void vr_throw_update(const VrThrowIn *in) {
         bool at_shoulder = h == g_dom && ctl_ready() && back > 0.0f && below < 0.25f && below > -0.35f && side > -0.1f && side < 0.4f;
         s->belt = ((at_belt || near_slot >= 0 || at_shoulder) && in->grip[h] > 0.2f) || s->state != IDLE;
         switch (s->state) {
-        case IDLE:
+        case IDLE: {
             if (!grabbed) break;
+            // a ball you let go of, lying (or rolling) within reach of your hand: picked up again - what it was
+            float pp[3] = {p.x, p.y, p.z};
+            int tag = !g_za && vr_realball_on() ? vr_realball_pick(pp, 0.25f * m * us) : -1;
+            if (tag >= 0) {
+                s->state = HOLDING, s->kind = tag >> 8, s->slot = tag & 0xff, s->t_state = in->present, s->stick_armed = false;
+                pthread_mutex_lock(&g_lock);
+                if (s->kind == K_POKE) q_push(Q_MODE, 1, 0, 0, 0), q_push(Q_SLOT, s->slot, 0, 0, 0);
+                else if (s->kind == K_BALL) q_push(Q_MODE, 0, 0, 0, 0);
+                pthread_mutex_unlock(&g_lock);
+                vr_haptic(h, 0.5f, 0.04f);
+                VLOG("belt: %s hand picked up the ball it let go of (%s)\n", h ? "right" : "left", s->kind == K_POKE ? "a party ball" : "an empty ball");
+                break;
+            }
             if (near_slot >= 0) {  // (a party ball: the wheel to that Pokemon)
                 s->state = HOLDING, s->kind = K_POKE, s->slot = near_slot, s->t_state = in->present;
                 pthread_mutex_lock(&g_lock);
@@ -342,6 +355,7 @@ void vr_throw_update(const VrThrowIn *in) {
                 VLOG("belt: %s hand took a ball\n", h ? "right" : "left");
             }
             break;
+        }
         case HOLDING: {
             // the hand's fastest of the last ~0.1 s (6 updates): what a throw takes - a release comes as the hand slows
             float recent = 0;
@@ -357,7 +371,7 @@ void vr_throw_update(const VrThrowIn *in) {
             if (real && !grip) {
                 T3 rv = recent > 0.3f ? recent_v : v;
                 float vg[3] = {rv.x * g_gain, rv.y * g_gain, rv.z * g_gain};
-                vr_realball_release(6, vg);
+                vr_realball_release(6, vg, s->kind << 8 | (s->kind == K_POKE ? s->slot : 0));
                 if (!release_throw) {  // (dropped: no throw - the ball falls where you let it go)
                     s->state = THROWN, s->released = true, s->t_state = in->present;
                     VLOG("belt: let go at %.1f m/s - dropped\n", recent);

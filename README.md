@@ -131,7 +131,7 @@ script running (never in free roam) and the battle updater (only while a battle 
   (x `throw_gain`, 2.5) and flies by physics - gravity, a bounce, rolling to a stop; open it still and it drops at your feet
   (gone 8 s after it stops). A throw also throws the game's own ball, for the catch or the send-out: it takes over from
   yours where yours has got to, as fast, about 0.2 s later - one ball the whole way. `throw_on = swing`: the old trigger
-  (a fast swing throws).
+  (a fast swing throws). A ball you dropped can be picked up again: squeeze the grip with your hand on it.
 - **Calling it back:** grab its ball again, point it ahead, hold the trigger and flick your wrist back.
 - **An empty ball over your shoulder:** reach over your dominant hand's shoulder and squeeze; while you hold it, flick that
   hand's stick sideways for the next / last kind of ball (the stick doesn't snap turn then; the ball in your hand takes

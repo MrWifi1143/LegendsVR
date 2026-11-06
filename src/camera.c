@@ -569,6 +569,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     else if (k < 70) memcpy(hv.hand[h].p, hip, 12);
                     else for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (out[i] - hip[i]) * fminf(u, 1.0f);
                     hv.fingers[h].grip = k >= 40 && k < 80 ? 1.0f : 0.0f;
+                    if (getenv("LEGENDSVR_TEST_DROP") && k >= 100) {  // (then down to the dropped ball on the ground, and a grip: picked up)
+                        float g[3] = {hip[0], hp[1] - 1.55f, hip[2]}, f = fminf((float)(k - 100) / 60.0f, 1.0f);
+                        for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (g[i] - hip[i]) * f;
+                        hv.fingers[h].grip = k >= 170 && k < 260 ? 1.0f : 0.0f;
+                    }
                     // its velocity as a runtime gives it (tracking space): per headset frame, over the time between them
                     static long last_k = -1;
                     static float prev[3], vel[3];

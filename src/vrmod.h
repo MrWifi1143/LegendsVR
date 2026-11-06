@@ -137,7 +137,8 @@ float vr_user_size(void);  // (camera.c: your eye height over an average adult's
 float vr_body_eye_height(void);  // (body.c: the character's eyes over its feet standing, world units; 0 not known yet)  // (throw.c: the head in the game's world, its level forward)
 void vr_realball_install(uint64_t title_id);       // (realball.c: the game's own balls placed in the world - Arceus)
 void vr_realball_want(int n, const float (*pos)[3], const uint16_t *item, const bool *visible);
-bool vr_realball_release(int slot, const float v[3]);  // (that slot's ball let go: the game's physics flies it from v)
+bool vr_realball_release(int slot, const float v[3], int tag);  // (that slot's ball let go, flown from v; tag: what it was)
+int vr_realball_pick(const float p[3], float r);  // (a let-go ball within r of p taken back: its tag, -1 none)
 bool vr_realball_take(float pos[3], float vel[3]);     // (the let-go ball's place and velocity now, it hidden: the game's thrown one takes over)  // (n balls at pos[i]: item ids, shown - or NULL)
 bool vr_realball_on(void);
 bool vr_realball_is(uint64_t ball);
