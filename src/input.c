@@ -33,7 +33,8 @@ static const Bind k_frame[] = {
     {B_DOWN, LH "dpad_down/click"}, {B_L, LH "bumper/click"}, {B_R, RH "bumper/click"}, {B_ZL, LH "trigger/value"},
     {B_ZR, RH "trigger/value"}, {B_LSTICK, LH "thumbstick/click"}, {B_RSTICK, RH "thumbstick/click"},
     {ST_L, LH "thumbstick"}, {ST_R, RH "thumbstick"},
-    {A_GRIP, LH "grip/value"}, {A_GRIP, RH "grip/value"}, {A_TRIG, LH "trigger/value"}, {A_TRIG, RH "trigger/value"},
+    {A_GRIP, LH "grip/value"}, {A_GRIP, RH "grip/value"},  // (SteamVR 2.18 on the PC refuses these: squeeze/value it is)
+    {A_GRIP, LH "squeeze/value"}, {A_GRIP, RH "squeeze/value"}, {A_TRIG, LH "trigger/value"}, {A_TRIG, RH "trigger/value"},
     {A_ITOUCH, LH "trigger/touch"}, {A_ITOUCH, RH "trigger/touch"}, {A_TTOUCH, LH "thumbstick/touch"},
     {A_TTOUCH, RH "thumbstick/touch"}, {A_TTOUCH, RH "a/touch"}, {A_TTOUCH, RH "b/touch"}, {A_TTOUCH, RH "x/touch"},
     {A_TTOUCH, RH "y/touch"}, {A_TTOUCH, LH "dpad_up/touch"}, {A_TTOUCH, LH "dpad_down/touch"},
@@ -83,7 +84,27 @@ static void suggest(XrInstance inst, const char *profile, const Bind *b, size_t 
     xrStringToPath(inst, profile, &prof);
     XrInteractionProfileSuggestedBinding is = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, NULL, prof, (uint32_t)k, sb};
     XrResult r = xrSuggestInteractionProfileBindings(inst, &is);
-    if (!XR_SUCCEEDED(r)) VLOG("controller bindings for %s refused (%d)\n", profile, r);
+    if (XR_SUCCEEDED(r)) return;
+    // one path the runtime doesn't have refuses them all (SteamVR 2.18 on the PC: the Frame's controllers lost every
+    // button): each tried alone with the grips, the refused ones dropped and logged, the rest suggested together
+    XrActionSuggestedBinding ok[64];
+    size_t m = 0;
+    for (size_t i = 0; i < k; i++) {
+        XrActionSuggestedBinding one[3];
+        uint32_t c = 0;
+        for (size_t g = 0; g < k; g++) if (sb[g].action == grip) one[c++] = sb[g];
+        if (sb[i].action != grip) one[c++] = sb[i];
+        XrInteractionProfileSuggestedBinding t = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, NULL, prof, c, one};
+        if (XR_SUCCEEDED(xrSuggestInteractionProfileBindings(inst, &t))) ok[m++] = sb[i];
+        else {
+            char path[256];
+            uint32_t len = 0;
+            if (XR_SUCCEEDED(xrPathToString(inst, sb[i].binding, sizeof path, &len, path))) VLOG("controller binding %s %s refused (%d)\n", profile, path, r);
+        }
+    }
+    is.countSuggestedBindings = (uint32_t)m, is.suggestedBindings = ok;
+    r = xrSuggestInteractionProfileBindings(inst, &is);
+    VLOG("controller bindings for %s: %zu of %zu %s\n", profile, m, k, XR_SUCCEEDED(r) ? "taken" : "refused again");
 }
 
 void vr_input_setup(XrInstance inst, XrActionSet set, XrAction grip, bool frame_ext) {

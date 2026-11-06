@@ -243,6 +243,8 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImage
 
 // The setup a presented frame drew with, as its constants showed (or, without a match, by the latency); asks for the
 // render height the headset wants for it (render thread, g_lock held)
+static uint32_t g_asked_h;  // (the render height last asked for)
+static volatile float g_eye_fov_v;  // (the left eye's field of view, top to bottom, radians: locate_views)
 static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     VrShot shot = {0};
     if (g_camera && !vr_event_active()) {  // (an event: on the virtual screen - no setup, cinema mode)
@@ -259,11 +261,25 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
         static int es = -1;  // (eye-shaped: the image is the eye's shape, its height the eye's - not first a 16:9 one's)
         if (es < 0) es = !(getenv("LEGENDSVR_EYE_SHAPED") && atoi(getenv("LEGENDSVR_EYE_SHAPED")) == 0) && vr_api->abi >= 7;
         uint32_t want = (uint32_t)(g_rec_h * g_res * (hy > 0 && !es ? shot.ry / hy : 1.0f) + 0.5f);
-        static uint32_t asked;
-        if (!asked || want > asked * 1.03f || want < asked * 0.97f) {
-            asked = want;
+        if (!g_asked_h || want > g_asked_h * 1.03f || want < g_asked_h * 0.97f) {
+            g_asked_h = want;
             vr_api->set_render_height(want);
             VLOG("render height %u (the headset's %u x %.2f)\n", want, g_rec_h, g_res);
+        }
+    }
+    // Cinema mode (Arceus: its title, menus, loading, the scenes without a camera): the picture is a 16:9 screen ~45
+    // degrees tall - drawn at the headset's full eye size (3496 lines, square, on a Steam Frame) the compositor shrank it
+    // 2.5 times onto the screen and smeared it (text unreadable); now as many lines as the screen covers of the headset's
+    // pixels (x1.25), 16:9 - sharp, and the game draws a fraction of it
+    bool arceus = vr_api->title_id() == 0x01001F5010DFA000ull;
+    if (!shot.valid && arceus && g_rec_h && g_res > 0 && api_v2()) {
+        float fv = g_eye_fov_v > 0.3f ? g_eye_fov_v : 1.75f;  // (radians, the eye's height)
+        float scr = 2.0f * atanf(g_screen_w * 9.0f / 16.0f * 0.5f / g_distance);
+        uint32_t want = (uint32_t)fminf(fmaxf((float)g_rec_h * g_res * scr / fv * 1.25f, 720.0f), (float)g_rec_h * g_res);
+        if (!g_asked_h || want > g_asked_h * 1.03f || want < g_asked_h * 0.97f) {
+            g_asked_h = want;
+            vr_api->set_render_height(want);
+            VLOG("render height %u for the screen (%.0f of the eye's %.0f degrees)\n", want, scr * 57.3f, fv * 57.3f);
         }
     }
     // Eye-shaped (plugin interface 7; LEGENDSVR_EYE_SHAPED=0: 16:9): the game's image in the eye's own shape - the headset
@@ -274,7 +290,7 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     // (while an event or a battle is on the virtual screen - Arceus: its interface, letterbox included, is made for 16:9 -
     // the image is 16:9 again: in the eye's shape the letterbox crossed the middle of the screen; Z-A fixes its screen
     // size at the start - a later change stretched its window - so it keeps the eye's shape)
-    bool cine = !shot.valid && g_camera && vr_event_active() && vr_api->title_id() == 0x01001F5010DFA000ull;
+    bool cine = !shot.valid && arceus;  // (cinema mode or an event on the screen: 16:9 for the screen)
     if (eye_shaped && (shot.valid || cine) && vr_api->abi >= 7 && vr_api->set_render_shape) {
         // (the headset's recommended eye size's shape - as asked at the start, which a recomp that fixes its screen size then
         // kept: asking for the field of view's own ratio later stretched Z-A's desktop window)
@@ -457,6 +473,7 @@ static void locate_views(XrTime t) {
         v.eye[i] = pose_of(xv[i].pose);
         v.fov[i] = (VrFov){tanf(xv[i].fov.angleLeft), tanf(xv[i].fov.angleRight), tanf(xv[i].fov.angleUp), tanf(xv[i].fov.angleDown)};
     }
+    g_eye_fov_v = xv[0].fov.angleUp - xv[0].fov.angleDown;
     if (g_grip && g_state == XR_SESSION_STATE_FOCUSED) {  // (the controllers: actions sync only while focused)
         XrActiveActionSet as = {g_actions, XR_NULL_PATH};
         XrActionsSyncInfo si = {XR_TYPE_ACTIONS_SYNC_INFO, NULL, 1, &as};
