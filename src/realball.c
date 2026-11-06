@@ -16,6 +16,8 @@
 // 1749 Leaden, 1750 Gigaton, 1771 Origin, 1785 Strange).
 // The params are the kind's description, not just its id: the throw component's builder 0x7001a8d454 takes it from
 // 0x7001818414(item table, item id) (returning at 0x7001a8d5d8 / 0x7001a8d954) - that call is given our id too.
+// A Jet Ball plays its own wind swirl for about a second when it's launched (placed) - as when thrown; not found
+// how to leave it out (not the flight effects 0x7001a78f9c, not the parts 0x7001a74640 switches).
 // LEGENDSVR_REALBALL_TEST=<n>[:<item>,<item>...]: n balls side by side 1.2 m before your eyes (a test).
 #include <math.h>
 #include <pthread.h>
@@ -42,7 +44,7 @@
 #define RB_BALL_VT 0x7004137538ull
 #define RB_MAX 8
 
-static bool g_on;
+static bool g_on, g_belt;  // (on; the belt asks for its balls - not in the test)
 static pthread_mutex_t g_lk = PTHREAD_MUTEX_INITIALIZER;
 // slots: g_b[i] is the ball for wanted place i (0: none yet); a slot wanted with another kind than its ball lets that
 // ball go (hidden; the game ends it when its life runs out) and takes a new one
@@ -58,9 +60,9 @@ static float g_params[0x40];     // (launch params: guest-readable - the plugin'
 static bool gp(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
 static uint64_t rd64(uint64_t a) { return *(const uint64_t *)(uintptr_t)a; }
 
-bool vr_realball_on(void) { return g_on; }
+bool vr_realball_on(void) { return g_on && g_belt; }  // (the belt's balls are real)
 bool vr_realball_is(uint64_t ball) {  // (one of ours - the belt's throw takes no notice of them)
-    if (!g_on || !ball) return false;
+    if (!g_on || !ball) return false;  // (g_on: the test's balls count too)
     bool r = false;
     pthread_mutex_lock(&g_lk);
     for (int i = 0; i < RB_MAX; i++) r |= g_b[i].ball == ball;
@@ -247,7 +249,7 @@ void vr_realball_install(uint64_t title_id) {
     const char *it = e ? strchr(e, ':') : NULL;
     for (int i = 0; it && i < RB_MAX; i++) { g_test_item[i] = (uint16_t)atoi(it + 1); it = strchr(it + 1, ','); }
     if (!g_test && !belt) return;  // (belt_balls = real: the belt's party balls; or the test)
-    g_on = true;
+    g_on = true, g_belt = belt && !g_test;
     vr_api->register_fnhook(RB_SPAWN, spawn_hook);
     vr_api->register_fnhook(RB_VEL_SET, vel_hook);
     vr_api->register_fnhook(RB_ITEM_DESC, desc_hook);
