@@ -374,6 +374,7 @@ void vr_throw_update(const VrThrowIn *in) {
                 vr_realball_release(6, vg, s->kind << 8 | (s->kind == K_POKE ? s->slot : 0));
                 if (!release_throw) {  // (dropped: no throw - the ball falls where you let it go)
                     s->state = THROWN, s->released = true, s->t_state = in->present;
+                    vr_haptic(h, 0.25f, 0.03f);  // (a light one: it left your hand)
                     VLOG("belt: let go at %.1f m/s - dropped\n", recent);
                     break;
                 }
