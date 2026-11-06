@@ -33,6 +33,17 @@
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static VrViews g_views;
 static float g_scale = 1.0f;      // LEGENDSVR_WORLD_SCALE: game units per meter (Legends: Arceus' world is in meters)
+// Your height matched to the character's (LEGENDSVR_MATCH_HEIGHT=0: off, your movement 1:1 in meters): your head's and
+// hands' movement is scaled by the character's eye height over yours, so your reach is its reach - its arms don't
+// stretch for a tall player's hands or bunch up for a short one's - and the world, the hands, your eyes' distance apart
+// all scale alike, so your hands still look exactly where they are. Your eye height: LEGENDSVR_HEIGHT (your height,
+// cm - eyes at 93.5% of it) or, auto, measured over the floor (the runtime's STAGE space): the highest you've stood
+// (a second's average), from 3 s of standing on - seated it's taken as 1.35 m at least; again after a recenter.
+static bool g_match = true;
+static float g_height_cm;         // (0: auto)
+static float g_user_eye;          // (meters; 0 not known yet: an average adult's 1.63 m)
+static float g_k = 1.0f;          // (your movement's scale, eased toward the target)
+static volatile bool g_user_reset;
 static bool g_keep_pitch;          // LEGENDSVR_KEEP_PITCH=1: the game camera's pitch stays (the head adds to it)
 static bool g_stereo = true;       // LEGENDSVR_STEREO=0: mono
 static bool g_no_head;             // LEGENDSVR_TEST_NOHEAD=1: the head pose is ignored (tests: the simulated headset wobbles)
@@ -160,7 +171,7 @@ static VrShot shot_for(uint64_t present) {
 // Where your head was at the start (the first valid views): first person puts that at the character's head, so only
 // your head's movement from there moves the eyes
 static volatile bool g_origin_have;
-void vr_camera_recenter(void) { g_origin_have = false; }  // (vrmod.c: the headset's space was recentered)
+void vr_camera_recenter(void) { g_origin_have = false, g_user_reset = true; }  // (vrmod.c: the headset's space was recentered: your height measured again too)
 static V3 head_origin(void) {
     bool have = g_origin_have;
     static V3 o;
@@ -171,6 +182,42 @@ static V3 head_origin(void) {
     }
     pthread_mutex_unlock(&g_lock);
     return o;
+}
+
+// Your eye height (meters) and the scale your movement takes (track_scale: world units per meter of it)
+static float user_eye(void) {
+    if (g_height_cm > 0) return g_height_cm * 0.00935f;
+    return g_user_eye > 0 ? g_user_eye : 1.63f;
+}
+float vr_user_size(void) { return user_eye() / 1.63f; }
+static float track_scale(float dt) {
+    VrViews v;
+    pthread_mutex_lock(&g_lock);
+    v = g_views;
+    pthread_mutex_unlock(&g_lock);
+    static float avg, since, best;
+    if (g_user_reset) g_user_reset = false, since = 0, best = 0;
+    if (g_height_cm <= 0 && v.valid && v.floor_valid && v.eye_floor > 0.5f && v.eye_floor < 2.5f) {
+        avg = since > 0 ? avg + (v.eye_floor - avg) * fminf(dt, 1.0f) : v.eye_floor;  // (a second's average: no jumps)
+        since += dt;
+        if (since > 3.0f && avg > best + 0.005f) {
+            best = avg;
+            float e = fminf(fmaxf(best, 1.35f), 2.05f);
+            if (fabsf(e - g_user_eye) > 0.01f) {
+                g_user_eye = e;
+                float ce = vr_body_eye_height() / g_scale + g_eye_up;
+                VLOG("your eyes %.2f m over the floor (the character's %.2f m): your movement x%.2f\n", e, ce,
+                     g_match && ce > 0.5f ? fminf(fmaxf(ce / e, 0.6f), 1.5f) : 1.0f);
+            }
+        }
+    }
+    float ce = vr_body_eye_height() / g_scale + g_eye_up, kt = g_match && ce > 0.5f ? fminf(fmaxf(ce / user_eye(), 0.6f), 1.5f) : 1.0f;
+    static float said_ce;
+    if (ce > 0.5f && fabsf(ce - said_ce) > 0.02f)
+        said_ce = ce, VLOG("the character's eyes %.2f m over its feet, yours %.2f m%s: your movement x%.2f\n", ce, user_eye(),
+                           g_height_cm > 0 ? " (height)" : g_user_eye > 0 ? " (measured)" : " (not measured yet: an average adult's)", kt);
+    g_k += (kt - g_k) * fminf(dt, 1.0f);  // (eased over a second: a new measure doesn't jerk the view)
+    return g_scale * g_k;
 }
 
 // The guest's registers: x0..x30 are the first 31 64-bit words of struct Cpu (runtime/cpu.h)
@@ -242,17 +289,19 @@ static float target_dist2(uint64_t body, uint64_t cam) {
     if (fabsf(p[1] - t[1]) > 3.0f) return 1e30f;
     return (p[0] - t[0]) * (p[0] - t[0]) + (p[2] - t[2]) * (p[2] - t[2]);
 }
-static void body_choose(uint64_t cam) {  // (at a frame's first body step: the frame before's nearest against the one kept)
-    static unsigned far;
+// Once found, the player's body is LOCKED: the camera's target only finds it (the camera looks at whoever acts in a
+// cutscene - the professor running, a Pokemon - and the eyes went into them). It's let go only once the game stops
+// stepping it (gone: a new area, a reload) - then the nearest to the target is taken up again.
+static bool in_event(void);
+static volatile uint64_t g_body_step;  // (the frame the kept body was last stepped by the physics)
+static void body_choose(uint64_t cam) {  // (at a frame's first body step)
+    (void)cam;
     uint64_t cur = g_body, cand = g_cand;
     g_cand = 0;
-    bool cur_ok = cur && *(const uint64_t *)(uintptr_t)cur == g_game->body_vtable;
-    if (cur_ok && target_dist2(cur, cam) < 2.5f * 2.5f) { far = 0; return; }
-    if (cur_ok && ++far < 30) return;
-    if (!cand || cand == cur) return;
-    far = 0;
-    VLOG("the player's body: %llx (present %llu)\n", (unsigned long long)cand, (unsigned long long)vr_present_count);
-    g_body = cand;
+    bool cur_ok = cur && *(const uint64_t *)(uintptr_t)cur == g_game->body_vtable && vr_present_count - g_body_step < 90;
+    if (cur_ok || !cand || cand == cur) return;
+    VLOG("the player's body: %llx (present %llu) - kept from now on\n", (unsigned long long)cand, (unsigned long long)vr_present_count);
+    g_body = cand, g_body_step = vr_present_count;
 }
 static int body_seen(struct Cpu *c, uint64_t addr) {
     (void)addr;
@@ -263,6 +312,7 @@ static int body_seen(struct Cpu *c, uint64_t addr) {
     static float best;
     uint64_t cam = g_main;
     if (!cam) return 0;
+    if (o == g_body) g_body_step = vr_present_count;
     if (frame != vr_present_count) frame = vr_present_count, body_choose(cam), best = 2.0f * 2.0f;  // (within 2 m)
     float d = target_dist2(o, cam);
     if (d < best) best = d, g_cand = o;
@@ -278,6 +328,7 @@ uint64_t vr_player_body(void) {
 static bool player_at(uint64_t cam_obj, V3 *out) {
     uint64_t b = g_body;
     if (g_game->target_off && (!b || *(const uint64_t *)(uintptr_t)b != g_game->body_vtable)) {  // (no body yet: the target)
+        if (in_event()) return false;  // (not in an event: the target is whoever acts)
         const float *t = (const float *)(uintptr_t)(cam_obj + g_game->target_off);
         *out = v3(t[0], t[1], t[2]);
         return isfinite(t[0]) && (t[0] != 0 || t[1] != 0 || t[2] != 0);
@@ -321,10 +372,27 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         pthread_mutex_unlock(&g_lock);
     }
     if (!main) return 1;
+    // (LEGENDSVR_TEST_LEAN=<m>: your head swaying across and back and forth that far, 8 s around - the body following it)
+    static float test_lean = -1;
+    if (test_lean < 0) test_lean = getenv("LEGENDSVR_TEST_LEAN") ? (float)atof(getenv("LEGENDSVR_TEST_LEAN")) : 0;
+    float tlo[3] = {0, 0, 0};
+    if (test_lean > 0) {
+        float t = (float)present * (6.2831853f / 480.0f);
+        tlo[0] = test_lean * sinf(t), tlo[2] = -test_lean * sinf(2.0f * t) * 0.6f;
+        for (int i = 0; i < 3; i++) s.pose.p[i] += tlo[i], s.pose1.p[i] += tlo[i];
+    }
     // the base: the game camera, levelled unless asked not to
     V3 Zb = norm(Z), Yb = norm(Y);
     if (!g_keep_pitch) {
         V3 flat = v3(Zb.x, 0, Zb.z);
+        // first person in a cutscene, a talk, a battle: facing as your character's body faces - the game's camera there
+        // cuts and pans around (behind the professor looking back at you): its turn would be yours
+        float bf[3];
+        if (g_first && in_event() && vr_body_facing(bf)) {
+            flat = v3(-bf[0], 0, -bf[2]);
+            static int said;
+            if (!said++) VLOG("events: facing as the player's body faces (not the cutscene camera)\n");
+        }
         if (dot(flat, flat) > 1e-6f) Zb = norm(flat), Yb = v3(0, 1, 0);
         // The view's turn in steps (snap turning on; LEGENDSVR_YAW_STEP degrees, 0: off): the game's camera turning on
         // its own - a cutscene's pan, a gamepad's stick - would turn the world around you smoothly, the strongest nausea
@@ -353,12 +421,23 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     V3 feet = v3(0, 0, 0);
     bool first = g_first && player_at(self, &feet);
     V3 origin = v3(0, 0, 0);  // (first person: your head where you stood at the start is the character's head)
+    V3 joint = v3(0, 0, 0);   // (the head joint the eyes were put on, world; 0 none)
+    float ts;                 // (world units per meter of your movement: your height matched to the character's)
+    {
+        static struct timespec lt;
+        struct timespec nt;
+        clock_gettime(CLOCK_MONOTONIC, &nt);
+        float dt = lt.tv_sec ? (float)(nt.tv_sec - lt.tv_sec) + (float)(nt.tv_nsec - lt.tv_nsec) * 1e-9f : 0;
+        lt = nt;
+        ts = track_scale(fminf(dt, 0.25f));
+    }
     if (first) {  // (the head: above the feet, in front of the face along the levelled view)
         V3 fwd = norm(v3(-Zb.x, 0, -Zb.z));
         float hp[3], hf[3], hu[3];
         static V3 rel;  // (the head from the feet, smoothed)
         static bool have_rel;
         if (vr_body_head(hp, hf, hu)) {
+            joint = v3(hp[0], hp[1], hp[2]);
             V3 r = sub(v3(hp[0], hp[1], hp[2]), feet);
             if (!have_rel || dot(sub(r, rel), sub(r, rel)) > 1.0f * g_scale * g_scale) rel = r, have_rel = true;  // (a jump: taken at once)
             else {  // (followed with a time constant: the stride's bob - ±7 cm, 3.3 a second running - stays out of your eyes)
@@ -379,12 +458,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         origin = head_origin();
     }
     V3 head_world = eye;  // (where your starting head is in the world: the hands are placed from it)
-    eye = add(eye, mul(TO_WORLD(sub(v3(s.pose.p[0], s.pose.p[1], s.pose.p[2]), origin)), g_scale));
+    eye = add(eye, mul(TO_WORLD(sub(v3(s.pose.p[0], s.pose.p[1], s.pose.p[2]), origin)), ts));
     {   // the controllers in the world (the upper body's IK reaches for them: body.c)
         VrViews hv;
         pthread_mutex_lock(&g_lock);
         hv = g_views;
         pthread_mutex_unlock(&g_lock);
+        for (int i = 0; i < 3; i++) hv.head.p[i] += tlo[i];  // (LEGENDSVR_TEST_LEAN)
         if (g_test_hands && hv.valid) {  // (made up: in front of the head, the left lower, both waving slowly)
             float t = (float)present * 0.01f;
             for (int h = 0; h < 2; h++) {
@@ -471,9 +551,10 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         }
         V3 pf = v3(0, 0, 0);
         VrBody b = {.valid = player_at(self, &pf), .first = first, .feet = {pf.x, pf.y, pf.z}, .yaw = atan2f(-Zb.x, -Zb.z),
-                    .scale = g_scale};
-        V3 hd = add(head_world, mul(TO_WORLD(sub(v3(hv.head.p[0], hv.head.p[1], hv.head.p[2]), origin)), g_scale));
+                    .scale = ts, .head_joint = {joint.x, joint.y, joint.z}};
+        V3 hd = add(head_world, mul(TO_WORLD(sub(v3(hv.head.p[0], hv.head.p[1], hv.head.p[2]), origin)), ts));
         b.head[0] = hd.x, b.head[1] = hd.y, b.head[2] = hd.z;
+        b.lean[0] = hd.x - head_world.x, b.lean[1] = hd.y - head_world.y, b.lean[2] = hd.z - head_world.z;
         for (int h = 0; h < 2; h++) {
             b.fingers[h] = hv.fingers[h];
             if (vr_throw_holding(h)) {  // (a ball in that hand: the fingers closed around it - the belt's sign, with the buzz)
@@ -483,13 +564,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             }
             if (hv.valid && hv.fingers[h].wrist_valid) {  // (hand tracking: the real wrist, world; the hand shows without a controller too)
                 const VrPose *wp = &hv.fingers[h].wrist;
-                V3 w = add(head_world, mul(TO_WORLD(sub(v3(wp->p[0], wp->p[1], wp->p[2]), origin)), g_scale));
+                V3 w = add(head_world, mul(TO_WORLD(sub(v3(wp->p[0], wp->p[1], wp->p[2]), origin)), ts));
                 b.wrist_valid[h] = true, b.wrist[h][0] = w.x, b.wrist[h][1] = w.y, b.wrist[h][2] = w.z;
                 V3 ax[3] = {TO_WORLD(qrot(wp->q, v3(1, 0, 0))), TO_WORLD(qrot(wp->q, v3(0, 1, 0))), TO_WORLD(qrot(wp->q, v3(0, 0, 1)))};
                 for (int k = 0; k < 3; k++) b.wrist_rot[h][k * 3] = ax[k].x, b.wrist_rot[h][k * 3 + 1] = ax[k].y, b.wrist_rot[h][k * 3 + 2] = ax[k].z;
             }
             if (!hv.valid || !hv.hand_valid[h]) continue;
-            V3 w = add(head_world, mul(TO_WORLD(sub(v3(hv.hand[h].p[0], hv.hand[h].p[1], hv.hand[h].p[2]), origin)), g_scale));
+            V3 w = add(head_world, mul(TO_WORLD(sub(v3(hv.hand[h].p[0], hv.hand[h].p[1], hv.hand[h].p[2]), origin)), ts));
             b.hand_valid[h] = true, b.hand[h][0] = w.x, b.hand[h][1] = w.y, b.hand[h][2] = w.z;
             V3 ax[3] = {TO_WORLD(qrot(hv.hand[h].q, v3(1, 0, 0))), TO_WORLD(qrot(hv.hand[h].q, v3(0, 1, 0))),
                         TO_WORLD(qrot(hv.hand[h].q, v3(0, 0, 1)))};
@@ -505,7 +586,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             V3 fw = TO_WORLD(qrot(hv.head.q, v3(0, 0, -1)));
             fw = norm(sub(fw, mul(Yb, dot(fw, Yb))));
             VrThrowIn ti = {.present = present, .dt = dt, .head = {b.head[0], b.head[1], b.head[2]}, .up = {Yb.x, Yb.y, Yb.z},
-                            .forward = {fw.x, fw.y, fw.z}, .scale = g_scale};
+                            .forward = {fw.x, fw.y, fw.z}, .scale = ts};
             for (int h = 0; h < 2; h++) {
                 ti.hand_valid[h] = b.hand_valid[h];
                 memcpy(ti.hand[h], b.hand[h], 12);
@@ -517,7 +598,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     ti.avel_valid[h] = true, ti.hand_avel[h][0] = aw.x, ti.hand_avel[h][1] = aw.y, ti.hand_avel[h][2] = aw.z;
                 }
                 if (hv.vel_valid[h]) {
-                    V3 vw = mul(TO_WORLD(v3(hv.hand_vel[h][0], hv.hand_vel[h][1], hv.hand_vel[h][2])), g_scale);
+                    V3 vw = mul(TO_WORLD(v3(hv.hand_vel[h][0], hv.hand_vel[h][1], hv.hand_vel[h][2])), ts);
                     ti.vel_valid[h] = true, ti.hand_vel[h][0] = vw.x, ti.hand_vel[h][1] = vw.y, ti.hand_vel[h][2] = vw.z;
                 }
             }
@@ -535,7 +616,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     float view1[16] = {0};
     if (s.pair) {  // eye 1's view: its own turn and place in the same base, from the same head anchor
         V3 X1 = TO_WORLD(qrot(s.pose1.q, v3(1, 0, 0))), Y1 = TO_WORLD(qrot(s.pose1.q, v3(0, 1, 0))), Z1 = TO_WORLD(qrot(s.pose1.q, v3(0, 0, 1)));
-        V3 e1 = add(add(head_world, mul(TO_WORLD(sub(v3(s.pose1.p[0], s.pose1.p[1], s.pose1.p[2]), origin)), g_scale)), g_test_cam);
+        V3 e1 = add(add(head_world, mul(TO_WORLD(sub(v3(s.pose1.p[0], s.pose1.p[1], s.pose1.p[2]), origin)), ts)), g_test_cam);
         float m[16] = {X1.x, Y1.x, Z1.x, 0, X1.y, Y1.y, Z1.y, 0, X1.z, Y1.z, Z1.z, 0, -dot(X1, e1), -dot(Y1, e1), -dot(Z1, e1), 1};
         memcpy(view1, m, sizeof m);
     }
@@ -604,6 +685,14 @@ static int view_visible_hook(struct Cpu *c, uint64_t addr) {
     return 0;
 }
 bool vr_battle_active(void) { return g_game && g_game->battle_fn && vr_present_count < g_battle_until; }
+static bool in_event(void);
+bool vr_in_event(void) { return in_event(); }
+static bool in_event(void) {  // (an event or a battle running, whatever is shown for it)
+    bool on = vr_battle_active() || (g_game && g_game->event_fn && vr_present_count < g_event_until);
+    static int last = -1;
+    if (on != last) last = on, VLOG("%s (present %llu)\n", on ? "an event: the player's body kept" : "free play", (unsigned long long)vr_present_count);
+    return on;
+}
 bool vr_event_active(void) {
     bool ev = g_cutscene_screen && g_game && g_game->event_fn && vr_present_count < g_event_until;
     bool bt = g_battle_screen && vr_battle_active();
@@ -635,6 +724,8 @@ static int turn_hook(struct Cpu *c, uint64_t addr) {
 bool vr_camera_install(uint64_t title_id) {
     const char *e;
     if ((e = getenv("LEGENDSVR_WORLD_SCALE"))) g_scale = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_MATCH_HEIGHT"))) g_match = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_HEIGHT")) && atof(e) > 0) g_height_cm = (float)atof(e) < 3.0f ? (float)atof(e) * 100.0f : (float)atof(e);  // (cm, or meters)
     if ((e = getenv("LEGENDSVR_KEEP_PITCH"))) g_keep_pitch = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_STEREO"))) g_stereo = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_TEST_NOHEAD"))) g_no_head = atoi(e) != 0;

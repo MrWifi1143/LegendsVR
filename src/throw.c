@@ -209,8 +209,8 @@ static void belt_real(const VrThrowIn *in, float m) {
     bool vis[7];
     for (int k = 0; k < 6; k++) {  // (slots 0..5: the party's balls on the belt)
         float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
-        for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * cf + rt[i] * cr) * BELT_R * m;
-        pos[k][1] -= BELT_DROP * m;
+        for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * cf + rt[i] * cr) * BELT_R * m * vr_user_size();
+        pos[k][1] -= BELT_DROP * m * vr_user_size();
         int sp, fm, ball = 28;
         bool sh;
         item[k] = k < np ? (vr_party_mon(k, &sp, &fm, &sh, &ball) && caught_item(ball) ? caught_item(ball) : 1710) : 0;
@@ -259,7 +259,8 @@ void vr_throw_update(const VrThrowIn *in) {
         T3 rel = tsub(p, t3(in->head));
         float below = -tdot(rel, t3(in->up)) / m;
         T3 across = {rel.x - in->up[0] * tdot(rel, t3(in->up)), rel.y - in->up[1] * tdot(rel, t3(in->up)), rel.z - in->up[2] * tdot(rel, t3(in->up))};
-        bool at_belt = below > 0.45f && below < 0.95f && tlen(across) / m < 0.45f;
+        float us = vr_user_size();  // (your size: the belt's band on you)
+        bool at_belt = below > 0.45f * us && below < 0.95f * us && tlen(across) / m < 0.45f * us;
         static int dbg = -1;  // (LEGENDSVR_BELT_DEBUG=1: what the belt sees, every 10th present)
         if (dbg < 0) dbg = getenv("LEGENDSVR_BELT_DEBUG") != NULL;
         if (dbg && in->present % 10 == 0)
@@ -285,9 +286,9 @@ void vr_throw_update(const VrThrowIn *in) {
         }
         for (int k = 0; k < nparty && ctl_ready(); k++) {
             float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f;
-            float cf = cosf(th) * BELT_R, cr = sinf(th) * BELT_R * sd;
-            T3 b = {in->head[0] + (-up.x * BELT_DROP + fw.x * cf + rt.x * cr) * m, in->head[1] + (-up.y * BELT_DROP + fw.y * cf + rt.y * cr) * m,
-                    in->head[2] + (-up.z * BELT_DROP + fw.z * cf + rt.z * cr) * m};
+            float dr = BELT_DROP * us, cf = cosf(th) * BELT_R * us, cr = sinf(th) * BELT_R * us * sd;  // (your size: the belt on you)
+            T3 b = {in->head[0] + (-up.x * dr + fw.x * cf + rt.x * cr) * m, in->head[1] + (-up.y * dr + fw.y * cf + rt.y * cr) * m,
+                    in->head[2] + (-up.z * dr + fw.z * cf + rt.z * cr) * m};
             float d = tlen(tsub(p, b)) / m;
             if (d < best) best = d, near_slot = k;
         }
@@ -648,8 +649,8 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         if (taken) continue;  // (in your hand: drawn there)
         float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
         VrBall *b = &out[n++];
-        for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * BELT_R;
-        b->p[1] -= BELT_DROP;
+        for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * BELT_R * vr_user_size();
+        b->p[1] -= BELT_DROP * vr_user_size();
         b->up[0] = 0, b->up[1] = 1, b->up[2] = 0;
         {   // (turned so its back - the paint's side - faces your head: its button away from you)
             float dx = b->p[0] - s->head.p[0], dz = b->p[2] - s->head.p[2], dl = sqrtf(dx * dx + dz * dz);

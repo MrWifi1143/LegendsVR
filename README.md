@@ -41,6 +41,13 @@ still and upright on them, its chest turned toward where you look, its arms reac
 with the fingers as above; an arm without a controller keeps the game's swing. `LEGENDSVR_BODY=game`: as the game
 animates it.
 
+**Your height, matched.** The character is shorter (or taller) than you: your head's and hands' movement is scaled
+by its eye height over yours, so your reach is its reach - its arms neither stretch for a tall player's hands nor bunch
+up for a short one's - and since the world, your hands and your eyes' distance apart all scale alike, your hands still
+look exactly where they are. Your height comes from the floor (or `height = 180` in cm), and the Poké Ball belt sits
+at your hips by it. With `body = arms` the body also follows your head: lean and the chest leans with you, step and it
+steps under you (drawn only - the character the game moves stays put).
+
 **Your fingers.** With a Valve Index or a Steam Frame (SteamVR's hand tracking, `XR_EXT_hand_tracking`, from their
 finger sensing) every finger joint bends as yours does, held as around the controller. With other controllers (Quest /
 Touch, Vive...) from what they sense: the grip closes the middle, ring and little fingers, the trigger the index (resting
@@ -50,7 +57,9 @@ thumb-on-a-button poses): no hand is ever stiff and flat. Tracked fingers go thr
 no lag on quick moves), and a tracked hand sits at your real wrist, so it shows without a controller too.
 
 **Cutscenes, talks and battles: first person** - you're there, from your character's eyes, as the game moves it
-(`cutscene = follow`, `battle = follow`, the defaults). In battle the game's letterbox stays hidden (made for a 16:9
+(`cutscene = follow`, `battle = follow`, the defaults). Your eyes stay in your character's body (found once, then kept
+for good - the cutscene camera looks at whoever acts, never where you are) and face the way its body faces: the
+cutscene camera's cuts and pans don't turn you, your head does the looking. In battle the game's letterbox stays hidden (made for a 16:9
 picture, in the headset it crossed the middle of your view); your Pokémon's panel and the menus stay. `cutscene = screen` /
 `battle = screen`: the game's own camera on a virtual screen instead (16:9 while it's up) - the signs are an event
 script running (never in free roam) and the battle updater (only while a battle runs).
@@ -69,6 +78,9 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_STEREO` | 1 | 0: mono, one view for both eyes (smoother at 30 fps, no depth) |
 | `LEGENDSVR_KEEP_PITCH` | 0 | 1: keep the game camera's pitch (your head adds to it) |
 | `LEGENDSVR_WORLD_SCALE` | 1 | game units per meter of head movement |
+| `LEGENDSVR_HEIGHT` | auto | your height (cm), for matching it to the character's. Auto: your eye height measured over the floor (SteamVR's play area) - the highest you've stood, from 3 s of standing on, again after a Reset View; seated it's taken as at least 1.35 m, so set it if you play seated |
+| `LEGENDSVR_MATCH_HEIGHT` | 1 | 0: your movement 1:1 in meters whatever your height and the character's (1: scaled by the character's eye height over yours - its arms reach exactly as far as yours) |
+| `LEGENDSVR_BODY_FOLLOW` | 1 | `body = arms`: 0 keeps the body where the game has it when you lean or step (1: the chest leans toward your head, up to 25 degrees, and the body steps under it for the rest - drawn only) |
 | `LEGENDSVR_PREDICT_MS` | measured | how far ahead the head pose is predicted (default: the measured delay from a camera update to its image - frames between them x the frame time) |
 | `LEGENDSVR_SCREEN_M` / `LEGENDSVR_DISTANCE_M` | 3.2 / 2.2 | cinema screen width and distance, meters |
 | `LEGENDSVR_FIRST_PERSON` | 1 | 0: the game's third-person camera (head-tracked around it) |

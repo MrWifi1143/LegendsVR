@@ -41,12 +41,25 @@ static float g_wrist = 0.07f;     // LEGENDSVR_WRIST_OFFSET: meters from where t
 static float g_palm = 0.025f;     // LEGENDSVR_PALM_OFFSET: meters from the handle's middle (the grip pose) to the hand's, toward its back
 
 // the player's head as last posed (camera.c puts the eyes there)
-static struct { bool valid; float p[3], fwd[3], up[3]; uint64_t present; } g_head;
+static struct { bool valid; float p[3], fwd[3], up[3], facing[3]; uint64_t present; } g_head;  // (facing: the body's, level - its model's -z)
+static volatile float g_char_eye;  // (the character's head joint over its feet in the bind pose - standing - world units)
+float vr_body_eye_height(void) { return g_char_eye; }
+// LEGENDSVR_BODY_FOLLOW=0: the body stays where the game has it when you lean or step (body = arms; the default
+// follows: the chest leans toward your head, up to 25 degrees, and the body steps under it for the rest)
+static bool g_follow = true;
 
 void vr_body_set(const VrBody *b) {
     pthread_mutex_lock(&g_lock);
     g_body = *b;
     pthread_mutex_unlock(&g_lock);
+}
+
+bool vr_body_facing(float f[3]) {  // (where the player's body faces, level, world: cutscenes look from it)
+    pthread_mutex_lock(&g_lock);
+    bool ok = g_head.valid && vr_present_count - g_head.present < 30;
+    if (ok) memcpy(f, g_head.facing, 12);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
 }
 
 bool vr_body_head(float p[3], float fwd[3], float up[3]) {
@@ -352,6 +365,7 @@ static void pose_head(Pose *ps, const float *wm) {
     V3 hw = add(T, add(mul(X, bpos(ps, head).x), add(mul(Y, bpos(ps, head).y), mul(Z, bpos(ps, head).z))));
     M3 hr = bone_rot(ps, head), hb = bind_rot(ps, head), hbt = m3_t(&hb);
     M3 rel = m3_mul(&hr, &hbt);  // (the bind pose's +z (forward) and +y (up), as the head is now)
+    g_char_eye = bind_pos(ps, head).y * len(X);  // (the model stands on its origin)
     V3 f = m3v(&rel, FWD), u = m3v(&rel, v3(0, 1, 0));
     V3 fw = norm(add(mul(X, f.x), add(mul(Y, f.y), mul(Z, f.z)))), uw = norm(add(mul(X, u.x), add(mul(Y, u.y), mul(Z, u.z))));
     pthread_mutex_lock(&g_lock);
@@ -359,6 +373,23 @@ static void pose_head(Pose *ps, const float *wm) {
     g_head.p[0] = hw.x, g_head.p[1] = hw.y, g_head.p[2] = hw.z;
     g_head.fwd[0] = fw.x, g_head.fwd[1] = fw.y, g_head.fwd[2] = fw.z;
     g_head.up[0] = uw.x, g_head.up[1] = uw.y, g_head.up[2] = uw.z;
+    // the body's facing: the chest's (the spine joint's forward, level) - a cutscene turns the character by its
+    // animation, not by the model's place (its -z stays put: the eyes looked away from who's talking)
+    // (the character walks along its model's +z: measured 2026-11-05 - stick forward on the beach moved the player
+    // (0.94, -0.35), the model's +z; FWD below is the -z the IK's math is written around, its view vector negated too)
+    V3 fc = norm(v3(Z.x, 0, Z.z));  // (the model's own +z: the fallback)
+    int spine = bone_at(ps, S_SPINE);
+    if (spine >= 0) {
+        M3 sr = bone_rot(ps, spine), sb = bind_rot(ps, spine), sbt = m3_t(&sb), srl = m3_mul(&sr, &sbt);
+        V3 sf = m3v(&srl, FWD), sw = add(mul(X, sf.x), add(mul(Y, sf.y), mul(Z, sf.z)));
+        V3 sl = v3(-sw.x, 0, -sw.z);  // (the chest's -FWD: where it faces)
+        if (len(sl) > 1e-4f) {
+            if (getenv("LEGENDSVR_FACING_LOG") && vr_present_count % 120 == 0)
+                VLOG("facing: chest %.2f %.2f, model -z %.2f %.2f, head %.2f %.2f\n", norm(sl).x, norm(sl).z, fc.x, fc.z, fw.x, fw.z);
+            fc = norm(sl);
+        }
+    }
+    g_head.facing[0] = fc.x, g_head.facing[1] = 0, g_head.facing[2] = fc.z;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -439,8 +470,29 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
         M3 r = m3_axis(v3(0, 1, 0), ang);
         turn_tree(ps, spine, &r, bpos(ps, spine));
     }
-    pose_head(ps, wm);
-    // the arms: your hands' place from your head, at the character's head; the hands turned as the controllers are
+    pose_head(ps, wm);  // (the eyes go on the head as the game has it - before the body follows your head, or it would chase itself)
+    V3 head_pre = head >= 0 ? bpos(ps, head) : v3(0, 0, 0);  // (the hands are placed from it: where the eyes were put)
+    // the body follows your head: the chest leans toward where your head went (about the spine, up to 25 degrees), and
+    // what that doesn't cover the whole body steps (drawn only: the game's character stays where it is). Only across:
+    // crouching would put the feet in the ground.
+    if (g_follow && g_mode == BODY_ARMS && vb->first && vb->valid && head >= 0 && spine >= 0) {
+        V3 lw = at3(vb->lean);
+        V3 l = mul(DIR_MODEL(lw), len(lw) / sc);  // (model units)
+        V3 hl = v3(l.x, 0, l.z);
+        float d = len(hl), L = len(sub(bpos(ps, head), bpos(ps, spine)));
+        if (d > 1e-4f && L > 1e-4f) {
+            V3 dir = mul(hl, 1.0f / d);
+            float reach = L * sinf(25.0f * 3.14159265f / 180.0f), a = fminf(d, reach), th = asinf(a / L);
+            M3 r = m3_between(v3(0, 1, 0), add(mul(v3(0, 1, 0), cosf(th)), mul(dir, sinf(th))));
+            turn_tree(ps, spine, &r, bpos(ps, spine));
+            float step = fminf(d - a, 1.5f * vb->scale / sc);  // (at most 1.5 m: walking off in your room isn't followed)
+            if (step > 0)
+                for (int i = 0; i < ps->n; i++) ps->b[i * 16 + 12] += dir.x * step, ps->b[i * 16 + 14] += dir.z * step;
+            if (getenv("LEGENDSVR_FOLLOW_LOG") && vr_present_count % 60 == 0)
+                VLOG("follow: your head %.3f m across, chest leans %.1f deg, body steps %.3f m\n", d * sc / vb->scale, th * 57.3f, step * sc / vb->scale);
+        }
+    }
+    // the arms: your hands' place from the head the eyes were put on, at the character's head; the hands turned as the controllers are
     if (g_ik && head >= 0 && vb->valid) {
         float as = g_arm_scale;
         int a0 = bone_at(ps, S_ARM_01), a1 = bone_at(ps, S_ARM_02), a2 = bone_at(ps, S_HAND);
@@ -448,7 +500,8 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
             as = a0 >= 0 && a1 >= 0 && a2 >= 0
                      ? (len(sub(bpos(ps, a1), bpos(ps, a0))) + len(sub(bpos(ps, a2), bpos(ps, a1)))) * sc / (0.62f * vb->scale)
                      : 1.0f;
-        V3 head_m = bpos(ps, head), you = at3(vb->head);
+        V3 head_m = head_pre, you = at3(vb->head_joint);
+        if (vb->head_joint[0] == 0 && vb->head_joint[1] == 0 && vb->head_joint[2] == 0) you = sub(at3(vb->head), at3(vb->lean));
         for (int h = 0; h < 2; h++) {
             if (!vb->hand_valid[h]) continue;
             int side = h == 0 ? 1 : -1;  // (your left hand is the character's left: its +x)
@@ -698,13 +751,34 @@ static int skeleton_update(struct Cpu *c, uint64_t addr) {
     return 1;
 }
 
+// A cutscene acts with its own copy of the player (Legends: Arceus' intro: the field body stands frozen, facing the sea,
+// while a copy talks to the professor): the copy is the skeleton built the same as the player's - the same bones, hung
+// the same way (the outfit's hair, hat and clothes make that the player's alone) - somewhere else, while an event runs.
+// The eyes go into it then; the field body is left as the game has it.
+static volatile uint32_t g_sig;           // (the player's skeleton: its bone count and parents, hashed)
+static volatile uint64_t g_copy, g_copy_seen;
+static uint32_t skel_sig(const int16_t *par, int n) {
+    uint32_t h = 2166136261u ^ (uint32_t)n;
+    for (int i = 0; i < n; i++) h = (h ^ (uint16_t)par[i]) * 16777619u;
+    return h;
+}
+
 static int palette_maker(struct Cpu *c, uint64_t addr) {
     uint64_t sk = t_skel, body = vr_player_body();
     if (vr_event_active()) return 0;  // (an event on the virtual screen: the player as the game draws it)
     int n = (int)(int16_t)XREG(c, 4);
     if (!sk || !body || n <= 0 || n > MAXB || *(const uint64_t *)(uintptr_t)(sk + g_game->bones_off) != XREG(c, 2)) return 0;
     const float *wm = (const float *)(uintptr_t)(sk + g_game->world_off), *bp = (const float *)(uintptr_t)(body + 0x90);
-    if (fabsf(wm[12] - bp[0]) + fabsf(wm[13] - bp[1]) + fabsf(wm[14] - bp[2]) > 0.5f) return 0;  // (not the player)
+    const int16_t *par = (const int16_t *)(uintptr_t)*(const uint64_t *)(uintptr_t)(sk + g_game->parents_off);
+    if (fabsf(wm[12] - bp[0]) + fabsf(wm[13] - bp[1]) + fabsf(wm[14] - bp[2]) > 0.5f) {  // (not the player's field body)
+        if (!g_sig || !vr_in_event() || skel_sig(par, n) != g_sig) return 0;
+        if (g_copy != sk && g_copy && vr_present_count - g_copy_seen < 30) return 0;  // (one copy: the one taken)
+        if (g_copy != sk) VLOG("the cutscene's copy of the player: skeleton %llx (present %llu) - the eyes in it\n", (unsigned long long)sk, (unsigned long long)vr_present_count);
+        g_copy = sk, g_copy_seen = vr_present_count;
+    } else {
+        g_sig = skel_sig(par, n);
+        if (g_copy && vr_present_count - g_copy_seen < 30 && vr_in_event()) return 0;  // (a copy acts: the field body as the game has it)
+    }
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;  // (one copy: the player's is posed once at a time)
     static float bones[MAXB * 16];
     static Pose ps;
@@ -774,6 +848,7 @@ void vr_body_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_WRIST_OFFSET"))) g_wrist = (float)atof(e);
     if ((e = getenv("LEGENDSVR_PALM_OFFSET"))) g_palm = (float)atof(e);
     if ((e = getenv("LEGENDSVR_STILL_UPPER"))) g_still_upper = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_BODY_FOLLOW"))) g_follow = atoi(e) != 0;
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
         if (k_games[i].title == title_id) g_game = &k_games[i];
     if (!g_game) return;

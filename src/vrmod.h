@@ -44,6 +44,8 @@ typedef struct {
     float hand_avel[2][3]; // (their turning, rad/s, when the runtime gives it)
     bool avel_valid[2];
     VrFingers fingers[2];
+    bool floor_valid;      // (the eyes' height over the floor - the runtime's STAGE space - for your height)
+    float eye_floor;
 } VrViews;
 
 // What the game camera of one frame was set up with: which eye (-1: both, mono), from where, the eye's field of view
@@ -95,7 +97,9 @@ int vr_camera_stereo_cbuf(int stage, uint64_t addr, uint32_t size, const void *i
 // hands are now and how the hands are turned (their x, y, z axes), the world's scale (units per meter), first person
 typedef struct {
     bool valid, first;
-    float feet[3], yaw, head[3], scale;
+    float feet[3], yaw, head[3], scale;  // (scale: world units per meter of your movement - your height matched)
+    float head_joint[3];  // (the character's head joint as the eyes were put on it: the hands are placed from it)
+    float lean[3];        // (your head's move from the character's: world units - the body follows it)
     bool hand_valid[2];
     float hand[2][3], hand_rot[2][9];
     VrFingers fingers[2];
@@ -125,7 +129,9 @@ typedef struct {
 #define BELT_R 0.22f
 #define BELT_DROP 0.62f
 void vr_throw_install(uint64_t title_id);
-bool vr_throw_head(float head[3], float fwd[3]);  // (throw.c: the head in the game's world, its level forward)
+bool vr_throw_head(float head[3], float fwd[3]);
+float vr_user_size(void);  // (camera.c: your eye height over an average adult's, 1.63 m - the belt's size on you)
+float vr_body_eye_height(void);  // (body.c: the character's eyes over its feet standing, world units; 0 not known yet)  // (throw.c: the head in the game's world, its level forward)
 void vr_realball_install(uint64_t title_id);       // (realball.c: the game's own balls placed in the world - Arceus)
 void vr_realball_want(int n, const float (*pos)[3], const uint16_t *item, const bool *visible);  // (n balls at pos[i]: item ids, shown - or NULL)
 bool vr_realball_on(void);
@@ -165,3 +171,5 @@ uint64_t vr_player_body(void);
 void vr_body_set(const VrBody *b);
 // body.c -> camera.c: the player character's head joint as last drawn (world), its forward and up; false: not known
 bool vr_body_head(float p[3], float fwd[3], float up[3]);
+bool vr_body_facing(float f[3]);
+bool vr_in_event(void);  // (camera.c: a cutscene, a talk or a battle runs - whatever is shown for it)  // (body.c: where the player's body faces, level, world)

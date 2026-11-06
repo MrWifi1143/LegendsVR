@@ -34,7 +34,7 @@ volatile uint64_t vr_present_count;
 static XrInstance g_inst = XR_NULL_HANDLE;
 static XrSystemId g_system = XR_NULL_SYSTEM_ID;
 static XrSession g_session = XR_NULL_HANDLE;
-static XrSpace g_local = XR_NULL_HANDLE, g_view_space = XR_NULL_HANDLE;
+static XrSpace g_local = XR_NULL_HANDLE, g_view_space = XR_NULL_HANDLE, g_stage = XR_NULL_HANDLE;
 // The controllers: one pose action (the grip: where a hand holds it) for both hands, its space per hand
 static XrActionSet g_actions = XR_NULL_HANDLE;
 static XrAction g_grip = XR_NULL_HANDLE;
@@ -164,6 +164,17 @@ static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev
     XR_OK(xrCreateReferenceSpace(g_session, &rs, &g_local));
     rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     XR_OK(xrCreateReferenceSpace(g_session, &rs, &g_view_space));
+    {   // the floor (STAGE: its origin on the floor of your play area) - how tall you stand, for matching your height
+        XrReferenceSpaceType types[16];
+        uint32_t nt = 0;
+        if (XR_SUCCEEDED(xrEnumerateReferenceSpaces(g_session, 16, &nt, types)))
+            for (uint32_t i = 0; i < nt; i++)
+                if (types[i] == XR_REFERENCE_SPACE_TYPE_STAGE) {
+                    rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+                    if (!XR_SUCCEEDED(xrCreateReferenceSpace(g_session, &rs, &g_stage))) g_stage = XR_NULL_HANDLE;
+                }
+        VLOG("floor: %s\n", g_stage ? "the runtime's stage space" : "none (your height from legendsvr.ini's height)");
+    }
     XrViewConfigurationView vc[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
     uint32_t nv = 0;
     if (XR_OK(xrEnumerateViewConfigurationViews(g_inst, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &nv, vc)) && nv) {
@@ -436,6 +447,12 @@ static void locate_views(XrTime t) {
         !XR_SUCCEEDED(xrLocateSpace(g_view_space, g_local, t, &head)))
         return;
     VrViews v = {.valid = true, .head = pose_of(head.pose)};
+    if (g_stage) {
+        XrSpaceLocation st = {XR_TYPE_SPACE_LOCATION};
+        if (XR_SUCCEEDED(xrLocateSpace(g_view_space, g_stage, t, &st)) && (st.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+            (st.locationFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT))
+            v.floor_valid = true, v.eye_floor = st.pose.position.y;
+    }
     for (int i = 0; i < 2; i++) {
         v.eye[i] = pose_of(xv[i].pose);
         v.fov[i] = (VrFov){tanf(xv[i].fov.angleLeft), tanf(xv[i].fov.angleRight), tanf(xv[i].fov.angleUp), tanf(xv[i].fov.angleDown)};
