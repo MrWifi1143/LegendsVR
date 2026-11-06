@@ -56,6 +56,13 @@ static bool g_want_vis[RB_MAX];
 static uint16_t g_test_item[RB_MAX];
 static int g_test;
 static float g_params[0x40];     // (launch params: guest-readable - the plugin's memory is the guest's)
+// Let go (vr_realball_release): a slot's ball handed to the game's flight physics - its first step takes the hand's
+// velocity, every later one is the game's own (gravity, drag); where it is and how fast, each step, for a throw's
+// hand-over to the game's thrown ball (vr_realball_take); hidden after FREE_S seconds (dropped: it lay there that long)
+#define RB_FREE 4
+#define FREE_S 8.0
+static struct { uint64_t ball; float v0[3], pos[3], vel[3], v[3]; int steps; double t, last; bool have, rest; } g_free[RB_FREE];
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec * 1e-9; }
 
 static bool gp(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
 static uint64_t rd64(uint64_t a) { return *(const uint64_t *)(uintptr_t)a; }
@@ -66,8 +73,38 @@ bool vr_realball_is(uint64_t ball) {  // (one of ours - the belt's throw takes n
     bool r = false;
     pthread_mutex_lock(&g_lk);
     for (int i = 0; i < RB_MAX; i++) r |= g_b[i].ball == ball;
+    for (int i = 0; i < RB_FREE; i++) r |= g_free[i].ball == ball;
     pthread_mutex_unlock(&g_lk);
     return r;
+}
+// the slot's ball let go with velocity v (world units / s): off its place, to the game's physics (true: there was one)
+bool vr_realball_release(int slot, const float v[3]) {
+    if (!g_on || slot < 0 || slot >= RB_MAX) return false;
+    pthread_mutex_lock(&g_lk);
+    uint64_t b = g_b[slot].ball;
+    int k = -1;
+    for (int i = 0; b && i < RB_FREE; i++) if (!g_free[i].ball || k < 0 || g_free[i].t < g_free[k].t) k = i;
+    if (b && k >= 0) {
+        g_free[k].ball = b, memcpy(g_free[k].v0, v, 12), g_free[k].steps = 0, g_free[k].t = now_s(), g_free[k].have = false;
+        g_b[slot].ball = 0;  // (the slot takes a new ball)
+    }
+    pthread_mutex_unlock(&g_lk);
+    if (b) VLOG("realball: let go - %.1f %.1f %.1f\n", v[0], v[1], v[2]);
+    return b && k >= 0;
+}
+// a let-go ball's place and velocity now, and it hidden (the game's own thrown ball takes over from there)
+static uint64_t g_hide_free;
+bool vr_realball_take(float pos[3], float vel[3]) {
+    bool ok = false;
+    pthread_mutex_lock(&g_lk);
+    int k = -1;
+    for (int i = 0; i < RB_FREE; i++) if (g_free[i].ball && g_free[i].have && (k < 0 || g_free[i].t > g_free[k].t)) k = i;
+    if (k >= 0 && now_s() - g_free[k].t < 1.0) {
+        memcpy(pos, g_free[k].pos, 12), memcpy(vel, g_free[k].vel, 12), ok = true;
+        g_hide_free = g_free[k].ball, g_free[k].t = -1e9;  // (hidden at the next spare call, then let go for good)
+    }
+    pthread_mutex_unlock(&g_lk);
+    return ok;
 }
 // item[i]: 0 no ball in slot i, 0xffff whatever kind its ball is
 void vr_realball_want(int n, const float (*pos)[3], const uint16_t *item, const bool *visible) {
@@ -119,9 +156,20 @@ static int spawn_hook(struct Cpu *c, uint64_t addr) {
             }
         }
     }
-    uint64_t act[2 * RB_MAX];  // (show / hide calls to make: ball, 1 / 0)
+    uint64_t act[2 * RB_MAX + RB_FREE];  // (show / hide calls to make: ball, 1 / 0)
     int nact = 0;
     pthread_mutex_lock(&g_lk);
+    if (g_hide_free) act[nact++] = g_hide_free << 1, g_hide_free = 0;
+    for (int i = 0; i < RB_FREE; i++) {  // (let-go balls: gone, or their time up - hidden, the game ends them)
+        if (!g_free[i].ball) continue;
+        if (!gp(g_free[i].ball) || rd64(g_free[i].ball) != RB_BALL_VT) { g_free[i].ball = 0; continue; }
+        if (now_s() - g_free[i].t > FREE_S) act[nact++] = g_free[i].ball << 1, g_free[i].ball = 0;
+        else if (getenv("LEGENDSVR_BELT_DEBUG") && now_s() - g_free[i].t < 1.5) {
+            uint64_t b = g_free[i].ball, life = rd64(b + 0x5f0);
+            VLOG("realball: let-go %llx state %u %u %u life %u\n", (unsigned long long)b, *(const uint32_t *)(uintptr_t)(b + 0x5f8),
+                 *(const uint32_t *)(uintptr_t)(b + 0x5fc), *(const uint32_t *)(uintptr_t)(b + 0x618), gp(life) ? *(const uint16_t *)(uintptr_t)(life + 0x1f0) : 0);
+        }
+    }
     for (int i = 0; i < RB_MAX; i++) {
         if (!g_b[i].ball) continue;
         if (!gp(g_b[i].ball) || rd64(g_b[i].ball) != RB_BALL_VT) {
@@ -221,7 +269,55 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
             memcpy(vff, g_b[i].vff, 12);
         }
     pthread_mutex_unlock(&g_lk);
-    if (k < 0) return 0;
+    if (k < 0) {  // (a let-go ball: its first step the hand's velocity, then the game's physics)
+        int f = -1;
+        pthread_mutex_lock(&g_lk);
+        for (int i = 0; ball && i < RB_FREE; i++) if (g_free[i].ball == ball) f = i;
+        float v0[3];
+        int steps = 0;
+        if (f >= 0) memcpy(v0, g_free[f].v0, 12), steps = g_free[f].steps++;
+        pthread_mutex_unlock(&g_lk);
+        if (f < 0) return 0;
+        // its flight is the mod's: plain physics - gravity from the hand's velocity, a bounce off the ground (the
+        // player's feet' height), rolling to a stop - given to the game's step as its velocity (the game's own flight
+        // steers a thrown ball and lifts it: dropped at rest, one drifted 0.8 m/s sideways), its life kept up (once not
+        // the spare any more, the game cut it to 10 frames)
+        float *q = (float *)(uintptr_t)XREG(c, 1);
+        uint64_t life = rd64(ball + 0x5f0);
+        if (gp(life)) *(uint16_t *)(uintptr_t)(life + 0x1f0) = 900;
+        uint8_t save[1024];
+        memcpy(save, c, sizeof save);
+        vr_api->guest_call(c, RB_BODY_XFORM);
+        float p[3] = {VREG_F(c, 0, 0), VREG_F(c, 0, 1), VREG_F(c, 0, 2)};
+        memcpy(c, save, sizeof save);
+        if (!isfinite(p[0])) return 0;
+        double now = now_s();
+        float ground = vr_throw_feet_y(), r = 0.06f, v[3];
+        pthread_mutex_lock(&g_lk);
+        if (g_free[f].ball != ball) { pthread_mutex_unlock(&g_lk); return 0; }
+        if (steps == 0) memcpy(g_free[f].v, v0, 12), g_free[f].last = now, g_free[f].rest = false;
+        float dt = (float)fmin(fmax(now - g_free[f].last, 0.004), 0.05);
+        g_free[f].last = now;
+        memcpy(v, g_free[f].v, 12);
+        if (steps > 0 && !g_free[f].rest) v[1] -= 9.8f * dt;
+        if (isfinite(ground) && p[1] <= ground + r && v[1] < 0) {  // (on the ground: a bounce, or rolling to a stop)
+            if (v[1] < -1.5f) v[1] = -v[1] * 0.35f, v[0] *= 0.7f, v[2] *= 0.7f;
+            else v[1] = 0, v[0] *= 0.9f, v[2] *= 0.9f;
+            if (fabsf(v[0]) + fabsf(v[2]) < 0.05f && v[1] == 0) v[0] = v[2] = 0, g_free[f].rest = true, g_free[f].t = now;  // (hidden FREE_S after it came to rest)
+        }
+        if (g_free[f].rest) v[0] = v[1] = v[2] = 0;
+        memcpy(g_free[f].v, v, 12);
+        memcpy(q, v, 12);
+        q[1] += 9.8f / 60;  // (the game's step adds its own gravity after this: taken back - the fall is the mod's)
+        memcpy(g_free[f].pos, p, 12), memcpy(g_free[f].vel, v, 12), g_free[f].have = true;
+        pthread_mutex_unlock(&g_lk);
+        // (no spin)
+        uint64_t body = XREG(c, 0);
+        if (gp(body) && *(const uint32_t *)(uintptr_t)(body + 0x7c) == 2) memset((void *)(uintptr_t)(body + 0x400), 0, 16), *(uint8_t *)(uintptr_t)(body + 0x3f0) = 1;
+        if (getenv("LEGENDSVR_BELT_DEBUG") && steps % 6 == 0)
+            VLOG("realball: let-go ball step %d at %.2f %.2f %.2f, velocity %.2f %.2f %.2f\n", steps, p[0], p[1], p[2], q[0], q[1], q[2]);
+        return 0;
+    }
     uint64_t life = rd64(ball + 0x5f0);
     if (gp(life)) *(uint16_t *)(uintptr_t)(life + 0x1f0) = 900;
     float *q = (float *)(uintptr_t)XREG(c, 1);
@@ -245,7 +341,7 @@ void vr_realball_install(uint64_t title_id) {
     if (title_id != 0x01001F5010DFA000ull || !vr_api->guest_call || vr_api->abi < 4) return;
     const char *e = getenv("LEGENDSVR_REALBALL_TEST"), *bb = getenv("LEGENDSVR_BELT_BALLS");
     g_test = e ? atoi(e) : 0;
-    bool belt = bb && !strcmp(bb, "real");
+    bool belt = !(bb && !strcmp(bb, "drawn"));  // (the default since 2026-11-05: the ball in hand is let go to the game's physics)
     const char *it = e ? strchr(e, ':') : NULL;
     for (int i = 0; it && i < RB_MAX; i++) { g_test_item[i] = (uint16_t)atoi(it + 1); it = strchr(it + 1, ','); }
     if (!g_test && !belt) return;  // (belt_balls = real: the belt's party balls; or the test)

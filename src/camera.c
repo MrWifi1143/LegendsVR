@@ -530,6 +530,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                         float th = (BELT_A0 - BELT_STEP * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
                         hip[0] = hp[0] + sinf(th) * BELT_R, hip[1] = hp[1] - BELT_DROP, hip[2] = hp[2] - cosf(th) * BELT_R;
                     } else if (tg && !strcmp(tg, "shoulder")) hip[0] = hp[0] + 0.15f, hip[1] = hp[1] + 0.05f, hip[2] = hp[2] + 0.18f;
+                    if (getenv("LEGENDSVR_TEST_DROP")) memcpy(out, hip, sizeof out);  // (no swing: the grip just opened - a drop)
                     float u = k < 40 ? 1.0f : k < 70 ? 1.0f : k < 80 ? (float)(k - 70) / 10.0f : 1.0f;
                     const float *from = k < 70 ? hv.hand[h].p : hip;
                     if (k < 40) for (int i = 0; i < 3; i++) hv.hand[h].p[i] = from[i] + (hip[i] - from[i]) * (float)k / 40.0f;

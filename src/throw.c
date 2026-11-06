@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "vrmod.h"
 
@@ -36,7 +37,11 @@
 
 static bool g_on = true;
 static bool g_hooked;
-static float g_assist = 20.0f;  // LEGENDSVR_AIM_ASSIST (degrees; 0: the hand's way always)
+static float g_assist = 10.0f;  // LEGENDSVR_AIM_ASSIST (degrees; 0: the hand's way always)
+// LEGENDSVR_THROW_ON=swing: the old trigger (a fast swing ahead throws, the grip still held); the default: letting go of
+// the grip with the hand moving throws - the ball leaves your hand when you open it, on your hand's path
+static bool g_throw_swing;
+static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec * 1e-9; }
 // where the game's throw velocity is: Arceus reads it through a getter (v0 after the call), Z-A's ball step keeps it in
 // the projectile (x0 + vel_off, before the step)
 static const struct BeltGame {
@@ -121,6 +126,7 @@ static struct {
     T3 hist_v[24];         // (the hand's last velocities, world units / s)
     int nh;
     T3 best_v;             // (the swing's fastest, at the throw)
+    bool released;         // (thrown by letting go: the pending throw set then)
     float best_speed;      // (meters / s)
     T3 prev_p, last_v;     // (the hand's place and velocity when it last moved - without the runtime's velocity)
     float acc_dt;
@@ -129,7 +135,8 @@ static struct {
 } g_hand[2];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static T3 g_last_head, g_last_feet, g_last_fwd;  // (research log; realball.c's test placement)
-static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, used; T3 hand; bool have_hand; } g_pending;  // (the next new ball
+static struct { bool armed; uint64_t until; T3 dir; float scale; unsigned id, used; T3 hand; bool have_hand; double rel_t; bool exact; T3 vel; } g_pending;
+static float g_gain = 2.0f;  // LEGENDSVR_THROW_GAIN: the let-go ball's velocity x this (your hand's speed, in the game's world)  // (the next new ball
 // takes this; id: the throw it is for, used: the last throw a ball took - one ball a throw)
 
 // Presses for the game, one after another (the input thread sends them each headset frame): the wheel's mode, its
@@ -226,6 +233,13 @@ static void belt_real(const VrThrowIn *in, float m) {
     item[6] = hh < 0 ? 0xffff  // (nothing held: whatever it is, ready)
               : g_hand[hh].kind == K_POKE ? item[g_hand[hh].slot] : (uint16_t)(sel >= 1710 && sel <= 1785 ? sel : 1710);
     if (!item[6]) item[6] = 1710;
+    {   // (a throw waiting for the game's ball - ZR pressed, not launched yet: no new ball for the hand - it would take the
+        // spare the game throws)
+        pthread_mutex_lock(&g_lock);
+        bool waiting = g_pending.armed && g_pending.used != g_pending.id && in->present <= g_pending.until;
+        pthread_mutex_unlock(&g_lock);
+        if (waiting && hh < 0) item[6] = 0;
+    }
     for (int i = 0; i < 3; i++) pos[6][i] = in->hand[hp][i] + in->hand_dir[hp][i] * 0.035f * m;
     vis[6] = hh >= 0;
     vr_realball_want(7, (const float (*)[3])pos, item, vis);
@@ -320,8 +334,29 @@ void vr_throw_update(const VrThrowIn *in) {
                 VLOG("belt: %s hand took a ball\n", h ? "right" : "left");
             }
             break;
-        case HOLDING:
-            if (!grip && speed < 1.0f) {
+        case HOLDING: {
+            // the hand's fastest of the last ~0.1 s (6 updates): what a throw takes - a release comes as the hand slows
+            float recent = 0;
+            T3 recent_v = v;
+            for (int k = 0; k < s->nh && k < 6; k++) {
+                float sp = tlen(s->hist_v[k]) / m;
+                if (sp > recent) recent = sp, recent_v = s->hist_v[k];
+            }
+            bool release_throw = !g_throw_swing && !grip && recent > 1.2f;
+            // a real ball in hand (belt_balls = real, Arceus): let go, it leaves your hand with its velocity and the game's
+            // physics flies it - dropped, it falls; thrown, the game's own ball takes over from it (launch_hook)
+            bool real = !g_za && vr_realball_on() && !g_throw_swing;
+            if (real && !grip) {
+                T3 rv = recent > 0.3f ? recent_v : v;
+                float vg[3] = {rv.x * g_gain, rv.y * g_gain, rv.z * g_gain};
+                vr_realball_release(6, vg);
+                if (!release_throw) {  // (dropped: no throw - the ball falls where you let it go)
+                    s->state = THROWN, s->released = true, s->t_state = in->present;
+                    VLOG("belt: let go at %.1f m/s - dropped\n", recent);
+                    break;
+                }
+            }
+            if (!grip && !release_throw && (g_throw_swing ? speed < 1.0f : true)) {
                 if (g_za && s->kind == K_BALL) {  // (Z-A: the aim given up - B, ZR let go)
                     pthread_mutex_lock(&g_lock);
                     q_push(Q_PRESS, 0, BTN_B, 6, 4), q_push(Q_HOLD, 0, BTN_ZR, 0, 0);
@@ -356,8 +391,9 @@ void vr_throw_update(const VrThrowIn *in) {
                 }
                 break;  // (the trigger held: no throw)
             }
-            // the swing: fast and forward - the game's throw starts now (its ball leaves ~0.13 s later)
-            if (speed > 1.8f && tdot(v, t3(in->forward)) > 0) {
+            // the throw: the grip let go with the hand moving (or LEGENDSVR_THROW_ON=swing: fast and forward) - the game's
+            // throw starts now (its ball leaves ~0.13 s later: launch_hook puts it where it has got to on your hand's path)
+            if (release_throw || (g_throw_swing && speed > 1.8f && tdot(v, t3(in->forward)) > 0)) {
                 if (s->kind == K_POKE) g_out[s->slot] = true;
                 s->state = THROWN, s->t_state = in->present;
                 pthread_mutex_lock(&g_lock);
@@ -365,13 +401,25 @@ void vr_throw_update(const VrThrowIn *in) {
                 else if (g_za && s->kind == K_BALL) q_push(Q_HOLD, 0, BTN_ZR, 0, 0);  // (Z-A: ZR let go throws)
                 else q_push(Q_PRESS, 0, BTN_ZR, 6, 0);
                 g_pending.id++;
+                if (release_throw && !(g_za && s->kind == K_POKE)) {  // (taken at the release, not after it)
+                    float l = tlen(recent_v);
+                    g_pending.armed = true, g_pending.until = in->present + 45;
+                    g_pending.dir = (T3){recent_v.x / l, recent_v.y / l, recent_v.z / l};
+                    g_pending.scale = fminf(fmaxf(recent / 4.0f, 0.5f), 1.5f);
+                    g_pending.hand = p, g_pending.have_hand = true, g_pending.rel_t = mono_s(), g_pending.exact = false;
+                    if (real) g_pending.exact = true;  // (launch_hook: the let-go ball's place and velocity, as they are then)
+                    s->released = true;
+                    VLOG("belt: let go at %.1f m/s - thrown from your hand\n", recent);
+                }
                 pthread_mutex_unlock(&g_lock);
                 vr_haptic(h, 0.9f, 0.08f);
                 s->best_speed = 0;
             }
             break;
+        }
         case THROWN: {
             if (s->recalled) { if (in->present > s->t_state + 30) s->state = IDLE, s->recalled = false; break; }
+            if (s->released) { if (in->present > s->t_state + 45) s->state = IDLE, s->released = false; break; }  // (all set at the release)
             // the fastest of the swing so far (the last ~0.2 s) - what the ball takes when the game lets it go
             for (int k = 0; k < s->nh && k < 12; k++) {
                 float sp = tlen(s->hist_v[k]) / m;
@@ -412,6 +460,13 @@ static bool take_throw(uint64_t o, float *gv) {
         float gx = gv[0], gy = gv[1], gz = gv[2];
         float gl = sqrtf(gx * gx + gy * gy + gz * gz), sp = gl * g_pending.scale;
         T3 d = g_pending.dir;
+        if (g_pending.exact) {  // (the let-go ball's own velocity, as the game's physics had it: one ball on, no assist)
+            gv[0] = g_pending.vel.x, gv[1] = g_pending.vel.y, gv[2] = g_pending.vel.z;
+            VLOG("belt: thrown - the let-go ball's velocity %.1f %.1f %.1f\n", gv[0], gv[1], gv[2]);
+            g_pending.armed = false, g_pending.used = g_pending.id;
+            pthread_mutex_unlock(&g_lock);
+            return true;
+        }
         // aim assist: a swing within LEGENDSVR_AIM_ASSIST degrees of where the game aims (its lock on a Pokemon with ZL,
         // or the view) takes the game's direction - its aim is what catching is tuned for
         float cosang = gl > 0 ? (d.x * gx + d.y * gy + d.z * gz) / gl : -1;
@@ -438,12 +493,31 @@ static int launch_hook(struct Cpu *c, uint64_t addr) {
     float *p = (float *)(uintptr_t)XREG(c, 1);
     pthread_mutex_lock(&g_lock);
     bool use = g_pending.armed && g_pending.have_hand && vr_present_count <= g_pending.until;
-    T3 hp = g_pending.hand;
+    T3 hp = g_pending.hand, dir = g_pending.dir;
+    double rel = g_pending.rel_t;
+    float scale = g_pending.scale;
     if (use) g_pending.have_hand = false;
     pthread_mutex_unlock(&g_lock);
     if (!use) return 0;
+    float fp[3], fv[3];
+    if (vr_realball_take(fp, fv)) {  // (the let-go ball: the game's ball goes on from where it has got to, as fast)
+        pthread_mutex_lock(&g_lock);
+        g_pending.vel = (T3){fv[0], fv[1], fv[2]}, g_pending.exact = true;
+        pthread_mutex_unlock(&g_lock);
+        VLOG("belt: the game's ball takes over from the let-go one at %.2f %.2f %.2f (%.2f m from the game's)\n", fp[0], fp[1], fp[2],
+             sqrtf((fp[0] - p[0]) * (fp[0] - p[0]) + (fp[1] - p[1]) * (fp[1] - p[1]) + (fp[2] - p[2]) * (fp[2] - p[2])));
+        p[0] = fp[0], p[1] = fp[1], p[2] = fp[2];
+        return 0;
+    }
+    pthread_mutex_lock(&g_lock);
+    g_pending.exact = false;
+    pthread_mutex_unlock(&g_lock);
+    if (rel > 0) {  // (thrown by letting go: where the ball has got to on its way since - the game launches it ~0.13 s late)
+        float gs = sqrtf(p[8] * p[8] + p[9] * p[9] + p[10] * p[10]) * scale, dt = fminf((float)(mono_s() - rel), 0.4f);
+        hp.x += dir.x * gs * dt, hp.y += dir.y * gs * dt - 0.5f * 9.8f * dt * dt, hp.z += dir.z * gs * dt;
+    }
     T3 off = {hp.x - p[0], hp.y - p[1], hp.z - p[2]};
-    if (tlen(off) > 1.5f) { VLOG("belt: the ball starts where the game has it (the hand %.2f m away)\n", tlen(off)); return 0; }
+    if (tlen(off) > 6.0f) { VLOG("belt: the ball starts where the game has it (the hand %.2f m away)\n", tlen(off)); return 0; }
     p[0] = hp.x, p[1] = hp.y, p[2] = hp.z;
     VLOG("belt: the ball starts at your hand (%.2f m from the game's)\n", tlen(off));
     return 0;  // (the launch runs with it)
@@ -698,6 +772,8 @@ void vr_throw_install(uint64_t title_id) {
     const char *e = getenv("LEGENDSVR_BELT");
     if (e && !strcmp(e, "0")) g_on = false;
     if ((e = getenv("LEGENDSVR_AIM_ASSIST"))) g_assist = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_THROW_ON"))) g_throw_swing = !strcmp(e, "swing");
+    if ((e = getenv("LEGENDSVR_THROW_GAIN"))) g_gain = (float)atof(e);
     if ((e = getenv("LEGENDSVR_HAND_START"))) g_hand_start = atoi(e) != 0;
     if (!g_on) return;
     for (size_t i = 0; i < sizeof k_belt / sizeof *k_belt; i++)
@@ -719,6 +795,7 @@ void vr_throw_install(uint64_t title_id) {
 }
 
 // The head's last place in the game's world and where it looks (level) - false before the first camera update
+float vr_throw_feet_y(void) { return g_last_feet.y; }  // (the ground a let-go ball lands on: the player's feet' height)
 bool vr_throw_head(float head[3], float fwd[3]) {
     if (g_last_head.x == 0 && g_last_head.y == 0 && g_last_head.z == 0) return false;
     head[0] = g_last_head.x, head[1] = g_last_head.y, head[2] = g_last_head.z;
