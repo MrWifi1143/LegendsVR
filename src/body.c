@@ -384,9 +384,16 @@ static void pose_head(Pose *ps, const float *wm) {
         V3 sf = m3v(&srl, FWD), sw = add(mul(X, sf.x), add(mul(Y, sf.y), mul(Z, sf.z)));
         V3 sl = v3(-sw.x, 0, -sw.z);  // (the chest's -FWD: where it faces)
         if (len(sl) > 1e-4f) {
+            // (the chest only once it has stayed turned well away from the model - over 40 degrees for 1.2 s: a cutscene
+            // turning the character by its animation; a throw's wind-up twists it for a moment - the view didn't follow)
+            static uint64_t away_since;
+            V3 cs = norm(sl);
+            bool away = dot(cs, fc) < cosf(40.0f * 3.14159265f / 180.0f);
+            if (!away) away_since = 0;
+            else if (!away_since) away_since = vr_present_count;
             if (getenv("LEGENDSVR_FACING_LOG") && vr_present_count % 120 == 0)
-                VLOG("facing: chest %.2f %.2f, model -z %.2f %.2f, head %.2f %.2f\n", norm(sl).x, norm(sl).z, fc.x, fc.z, fw.x, fw.z);
-            fc = norm(sl);
+                VLOG("facing: chest %.2f %.2f, model %.2f %.2f, head %.2f %.2f%s\n", cs.x, cs.z, fc.x, fc.z, fw.x, fw.z, away ? " (chest away)" : "");
+            if (away && vr_present_count - away_since > 72) fc = cs;
         }
     }
     g_head.facing[0] = fc.x, g_head.facing[1] = 0, g_head.facing[2] = fc.z;
