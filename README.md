@@ -244,10 +244,13 @@ slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target
 
 ## Not yet
 
-- Tried on real hardware: everything here was checked with Monado's simulated headset and made-up controllers only.
+- Real hardware: first tried in a Steam Frame (SteamVR 2.19.1, streaming) on 2026-11-05 - cutscenes, the name entry,
+  the controllers, culling and the cinema screen were fixed from it; throwing by letting go, crouching, hud_scale and
+  the swapchain lock fix were checked with Monado's simulated headset and made-up controllers only so far. Seated:
+  `crouch = 0` (sitting down reads as crouching).
 - The belt: the balls are drawn over the game's image (no depth from the game: your game hands don't hide them) and only
   in the headset (not the desktop window); recall only knows what the belt sent out.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
-- Legs from your real height. (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
+- Legs from your real height; crouching only crouches (no kneeling). (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
   your head is then becomes the character's head.)
 - Legends Z-A's near plane (the first-person arms close to the eyes may clip).
