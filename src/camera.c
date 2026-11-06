@@ -502,7 +502,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 // (your drop: from your eye height over the floor when the runtime has a floor, else from where your head
                 // was at the start)
                 float bind = vr_body_eye_height(), ue = user_eye(), drop = g_origin_have ? head_origin().y - s.pose.p[1] : 0;
-                if (g_floor_eye > 0) drop = ue - g_floor_eye;
+                if (g_floor_eye > 0 && tlo[1] == 0) drop = ue - g_floor_eye;  // (LEGENDSVR_TEST_CROUCH's made-up crouch: from the start)
                 bool gc = bind > 0 && r.y < 0.75f * bind;  // (the character crouched)
                 if (r.y > 0.97f * bind) stand_y = r.y;  // (upright: not on the way down)
                 bool w = want ? drop > 0.20f * ue : drop > 0.28f * ue;

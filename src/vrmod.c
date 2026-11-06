@@ -574,8 +574,8 @@ static void locate_views(XrTime t) {
     VrViews v = {.valid = true, .head = pose_of(head.pose)};
     if (g_stage) {
         XrSpaceLocation st = {XR_TYPE_SPACE_LOCATION};
-        if (XR_SUCCEEDED(xrLocateSpace(g_view_space, g_stage, t, &st)) && (st.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
-            (st.locationFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT))
+        // (valid is enough: a runtime may not mark the view as tracked in the stage space - your height then never measured)
+        if (XR_SUCCEEDED(xrLocateSpace(g_view_space, g_stage, t, &st)) && (st.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
             v.floor_valid = true, v.eye_floor = st.pose.position.y;
     }
     for (int i = 0; i < 2; i++) {
