@@ -111,7 +111,12 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_PALM_OFFSET` | 0.025 | meters from the handle's middle (the grip pose) to the hand, toward its back |
 | `LEGENDSVR_PAIRS` | 1 | 0: one eye per frame, alternating (as with a recomp before plugin interface 6) |
 | `LEGENDSVR_BELT` | 1 | 0: no Poké Ball belt |
-| `LEGENDSVR_AIM_ASSIST` | 20 | belt: a throw within this many degrees of the game's aim (its ZL lock on a Pokémon) takes the game's direction (0: never) |
+| `LEGENDSVR_AIM_ASSIST` | 10 | belt, drawn balls / `throw_on = swing` only: a throw within this many degrees of the game's aim (its ZL lock on a Pokémon) takes the game's direction (0: never) |
+| `LEGENDSVR_THROW_GAIN` | 2 | a let-go ball's velocity x this |
+| `LEGENDSVR_HUD_SCALE` | 0.6 | the game's interface in first person, x the eye's width (1: edge to edge) |
+| `LEGENDSVR_CROUCH` | 1 | 0: your crouching doesn't crouch your character |
+| `LEGENDSVR_WAIT_GPU` | on with SteamVR | 1: an eye's image goes to the compositor once drawn (SteamVR 2.19.1 reads it unfinished: a Steam Frame's sharp gaze region showed an old image) |
+| `LEGENDSVR_CULL_FIX` | 1 | 0: the game decides what to draw from its own camera (characters vanish when you look away from where it faces) |
 | `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
 | `LEGENDSVR_SNAP_DEG` | 30 | degrees a snap turn turns |
 | `LEGENDSVR_CUTSCENE` | screen | cutscenes and talks on the virtual screen, the game's own camera (`follow`: head-tracked from your character's eyes) |
