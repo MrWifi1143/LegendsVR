@@ -395,8 +395,24 @@ static void hook_frame_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint
 }
 
 // The frame's commands are on the queue: its images can go to the compositor
+// LEGENDSVR_WAIT_GPU (default: on with SteamVR): before an eye's image goes to the compositor, the GPU work that drew it
+// is waited for - SteamVR 2.19.1's compositor reads it without waiting (its own bug, ValveSoftware/SteamVR-for-Linux
+// #1046 / #1047): below the headset's rate a Steam Frame's sharp gaze region was an old or half-drawn image
+static int g_wait_gpu = -1;
 static void hook_frame_submitted(void) {
     vr_draw_shot_submitted();
+    if (g_wait_gpu > 0 && (g_held[0] || g_held[1]) && g_queue) {
+        static double total;
+        static unsigned n;
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        vr_api->queue_lock();
+        vkQueueWaitIdle(g_queue);
+        vr_api->queue_unlock();
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        total += (double)(b.tv_sec - a.tv_sec) * 1e3 + (double)(b.tv_nsec - a.tv_nsec) * 1e-6;
+        if (++n == 600) VLOG("wait_gpu: %.2f ms a frame waited for the GPU\n", total / n), total = 0, n = 0;
+    }
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < 2; i++)
         if (g_held[i]) {
@@ -579,6 +595,7 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     const char *e = getenv("LEGENDSVR");
     if (e && !strcmp(e, "0")) return 1;
     if ((e = getenv("LEGENDSVR_SCREEN_M"))) g_screen_w = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_WAIT_GPU"))) g_wait_gpu = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_DISTANCE_M"))) g_distance = (float)atof(e);
     if ((e = getenv("LEGENDSVR_LATENCY"))) g_latency = (unsigned)atoi(e), g_fixed_latency = true;
     if ((e = getenv("LEGENDSVR_PREDICT_MS"))) g_predict_ms = (float)atof(e);
@@ -613,6 +630,16 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     }
     XrSystemProperties sp = {XR_TYPE_SYSTEM_PROPERTIES};
     if (XR_OK(xrGetSystemProperties(g_inst, g_system, &sp))) VLOG("headset: %s\n", sp.systemName);
+    {   // the runtime: SteamVR 2.19's compositor reads a released image without waiting for the work that drew it
+        XrInstanceProperties ip = {XR_TYPE_INSTANCE_PROPERTIES};
+        if (XR_SUCCEEDED(xrGetInstanceProperties(g_inst, &ip))) {
+            VLOG("runtime: %s %u.%u.%u\n", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion), XR_VERSION_MINOR(ip.runtimeVersion),
+                 XR_VERSION_PATCH(ip.runtimeVersion));
+            if (g_wait_gpu < 0) g_wait_gpu = strstr(ip.runtimeName, "SteamVR") != NULL;
+        }
+        if (g_wait_gpu < 0) g_wait_gpu = 0;
+        if (g_wait_gpu) VLOG("images handed over once drawn (wait_gpu)\n");
+    }
     {   // the headset's eye size, asked for at once: a recomp that fixes its screen size when the game starts (Legends Z-A)
         // takes it from there; others follow frame_shot's finer request later
         XrViewConfigurationView vc[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
