@@ -192,13 +192,16 @@ typedef struct {
     uint64_t turn_fn, yaw_off;        // (the free camera's input turn, x0 = that camera, and its yaw in radians: snap turns; 0 none)
     uint64_t turn_lr;                 // (the turn only when called from there; 0: any call)
     uint64_t event_fn; unsigned event_hold;  // (called while an event - a cutscene, a talk - runs; presents it lasts after)
+    uint64_t battle_fn;               // (called while a battle runs; 0 none)
 } Game;
 static const Game k_games[] = {
     {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, 0x320, 0x234, 0x7002fee4e0ull, 0x7004187048ull, "Legends: Arceus 1.1.1",
      0x700193d16cull, 0x360, 0,
      // (an event script's step, once an update while any runs - never in free roam: measured 0 calls walking the field,
      // 1 a frame from the trigger near Volo through his whole scene)
-     0x70015ba460ull, 15},
+     0x70015ba460ull, 15,
+     // (the battle list updater - runs only while battle state [battle+0xf8] is 7: a battle in progress)
+     0x700089b190ull},
     // Legends Z-A (main build id B1F12FD919EAE86A): 0x70018cff60 also computes the projection from the field of
     // view, and serves several cameras a frame (shadows, reflections...) - the scene's is found by its view (below)
     // (its body function is given every character's body - people, Pokemon - not only the player's: the player's is the
@@ -570,14 +573,33 @@ bool vr_camera_can_snap(void) { return g_game && g_game->turn_fn; }
 // Events (cutscenes, talks: LEGENDSVR_CUTSCENE=screen, the default): while one runs the game's own camera is left
 // alone - its picture goes on the virtual screen (vrmod.c's cinema mode), the player's body is drawn as the game poses
 // it (body.c) - no camera motion forced around you. LEGENDSVR_CUTSCENE=follow: head-tracked from your character's eyes.
-static volatile uint64_t g_event_until;
-static int g_cutscene_screen = 1;
+// Battles (LEGENDSVR_BATTLE=screen, the default) the same way: the game's battle camera, its close-ups, its letterbox
+// and menus as they're made for - on the screen; LEGENDSVR_BATTLE=follow: first person (the trainer's eyes).
+static volatile uint64_t g_event_until, g_battle_until;
+static int g_cutscene_screen = 1, g_battle_screen = 1;
 static int event_hook(struct Cpu *c, uint64_t addr) {
     (void)c, (void)addr;
     g_event_until = vr_present_count + g_game->event_hold;
     return 0;
 }
-bool vr_event_active(void) { return g_cutscene_screen && g_game && g_game->event_fn && vr_present_count < g_event_until; }
+static int battle_hook(struct Cpu *c, uint64_t addr) {
+    (void)c, (void)addr;
+    g_battle_until = vr_present_count + 15;
+    return 0;
+}
+bool vr_battle_active(void) { return g_game && g_game->battle_fn && vr_present_count < g_battle_until; }
+bool vr_event_active(void) {
+    bool ev = g_cutscene_screen && g_game && g_game->event_fn && vr_present_count < g_event_until;
+    bool bt = g_battle_screen && vr_battle_active();
+    static int last = -1;
+    int now = bt ? 2 : ev ? 1 : 0;
+    if (now != last) {
+        VLOG("%s (present %llu)\n", now == 2 ? "a battle: on the screen" : now == 1 ? "an event: on the screen" : "first person again",
+             (unsigned long long)vr_present_count);
+        last = now;
+    }
+    return ev || bt;
+}
 void vr_camera_snap(int dir) {
     g_snap_present = vr_present_count;
     __atomic_add_fetch(&g_snap_steps, dir, __ATOMIC_RELAXED);
@@ -614,6 +636,7 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_SNAP_DEG"))) g_snap_deg = (float)atof(e);
     if ((e = getenv("LEGENDSVR_YAW_STEP"))) g_yaw_step = (float)atof(e);
     if ((e = getenv("LEGENDSVR_CUTSCENE"))) g_cutscene_screen = strcmp(e, "follow") != 0;
+    if ((e = getenv("LEGENDSVR_BATTLE"))) g_battle_screen = strcmp(e, "follow") != 0;
     if ((e = getenv("LEGENDSVR_TURN")) && !strcmp(e, "smooth")) g_snap_on = false;
     if ((e = getenv("LEGENDSVR_TEST_SNAP"))) g_test_snap = strtoull(e, NULL, 10);
     if ((e = getenv("LEGENDSVR_CAMERA")) && !strcmp(e, "0")) return false;  // cinema mode only
@@ -624,6 +647,7 @@ bool vr_camera_install(uint64_t title_id) {
             if (g_game->body_fn) vr_api->register_fnhook(g_game->body_fn, body_seen);
             if (g_game->turn_fn) vr_api->register_fnhook(g_game->turn_fn, turn_hook);
             if (g_game->event_fn) vr_api->register_fnhook(g_game->event_fn, event_hook);
+            if (g_game->battle_fn) vr_api->register_fnhook(g_game->battle_fn, battle_hook);
             vr_body_install(title_id);
             VLOG("%s: the render camera update at %llx\n", g_game->name, (unsigned long long)g_game->update);
             return true;

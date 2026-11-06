@@ -53,6 +53,10 @@ no lag on quick moves), and a tracked hand sits at your real wrist, so it shows 
 the game poses it - no camera motion forced around you (an event script running is the sign: it never runs in free
 roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes instead.
 
+**Battles (Arceus): on the virtual screen too** (`battle = screen`, the default) - the game's battle camera, its
+close-ups, letterbox and menus as made, the screen 16:9 while it's up (the eye's shape put the letterbox across the
+middle). `battle = follow`: first person from your trainer's eyes (the letterbox then still crosses the view).
+
 **Everything else (and loading screens): cinema mode.** The game's picture on a big screen in front of you.
 
 ## Settings

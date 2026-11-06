@@ -69,6 +69,8 @@ static const char k_template[] =
     "# belt_marks = paint\n"
     "# the belt's party balls: drawn (over the image), or real (the game's own balls in the world - Arceus, testing)\n"
     "# belt_balls = drawn\n"
+    "# battles: screen (the game's battle camera and menus on the virtual screen, as cutscenes) or follow (first person)\n"
+    "# battle = screen\n"
     "# smooth: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once\n"
     "# turn = snap\n"
     "# degrees a snap turn turns\n"

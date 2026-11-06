@@ -260,15 +260,19 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     // 68.6 frames a second) - the window then shows that shape, fitted; the 2D overlay is squeezed in it
     static int eye_shaped = -1;
     if (eye_shaped < 0) eye_shaped = !(getenv("LEGENDSVR_EYE_SHAPED") && atoi(getenv("LEGENDSVR_EYE_SHAPED")) == 0);
-    if (eye_shaped && shot.valid && vr_api->abi >= 7 && vr_api->set_render_shape) {
+    // (while an event or a battle is on the virtual screen - Arceus: its interface, letterbox included, is made for 16:9 -
+    // the image is 16:9 again: in the eye's shape the letterbox crossed the middle of the screen; Z-A fixes its screen
+    // size at the start - a later change stretched its window - so it keeps the eye's shape)
+    bool cine = !shot.valid && g_camera && vr_event_active() && vr_api->title_id() == 0x01001F5010DFA000ull;
+    if (eye_shaped && (shot.valid || cine) && vr_api->abi >= 7 && vr_api->set_render_shape) {
         // (the headset's recommended eye size's shape - as asked at the start, which a recomp that fixes its screen size then
         // kept: asking for the field of view's own ratio later stretched Z-A's desktop window)
-        float want = g_rec_w && g_rec_h ? (float)g_rec_w / (float)g_rec_h : 0;
+        float want = cine ? 16.0f / 9.0f : g_rec_w && g_rec_h ? (float)g_rec_w / (float)g_rec_h : 0;
         static float asked;
         if (want > 0 && (!asked || fabsf(want - asked) > 0.02f * asked)) {
             asked = want;
             vr_api->set_render_shape(want);
-            VLOG("render shape %.3f (the eye's)\n", want);
+            VLOG("render shape %.3f (%s)\n", want, cine ? "16:9 for the screen" : "the eye's");
         }
     }
     // the 2D overlay's depth (plugin interface 8): drawn alike in both eyes it would sit at infinity, behind everything -
