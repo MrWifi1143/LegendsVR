@@ -340,9 +340,19 @@ static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w
     if (g_held[eye]) return;
     if ((!e->sc || w != e->w || h != e->h || fmt != e->src_fmt) && !make_swapchain(e, fmt, w, h)) return;
     uint32_t idx;
+    struct timespec ta, tb;
+    clock_gettime(CLOCK_MONOTONIC, &ta);
     if (!XR_OK(xrAcquireSwapchainImage(e->sc, NULL, &idx))) return;
     XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, 100000000};  // 100 ms
     if (!XR_OK(xrWaitSwapchainImage(e->sc, &wi))) { xrReleaseSwapchainImage(e->sc, NULL); return; }
+    {   // (how long the game's render thread waited for the compositor to give an image back: logged every 600 copies)
+        clock_gettime(CLOCK_MONOTONIC, &tb);
+        static double sum, worst;
+        static unsigned n;
+        double ms = (double)(tb.tv_sec - ta.tv_sec) * 1e3 + (double)(tb.tv_nsec - ta.tv_nsec) * 1e-6;
+        sum += ms, worst = ms > worst ? ms : worst;
+        if (++n == 600) VLOG("swapchain waits: %.2f ms an image on average, %.1f at worst\n", sum / n, worst), sum = worst = 0, n = 0;
+    }
     VkImage dst = e->img[idx].image;
     barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     barrier(cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
