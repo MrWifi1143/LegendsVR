@@ -576,7 +576,7 @@ bool vr_camera_can_snap(void) { return g_game && g_game->turn_fn; }
 // Battles (LEGENDSVR_BATTLE=screen, the default) the same way: the game's battle camera, its close-ups, its letterbox
 // and menus as they're made for - on the screen; LEGENDSVR_BATTLE=follow: first person (the trainer's eyes).
 static volatile uint64_t g_event_until, g_battle_until;
-static int g_cutscene_screen = 1, g_battle_screen = 1;
+static int g_cutscene_screen = 0, g_battle_screen = 0;  // (first person by default - you're there; "screen": the virtual screen)
 static int event_hook(struct Cpu *c, uint64_t addr) {
     (void)c, (void)addr;
     g_event_until = vr_present_count + g_game->event_hold;
@@ -585,6 +585,22 @@ static int event_hook(struct Cpu *c, uint64_t addr) {
 static int battle_hook(struct Cpu *c, uint64_t addr) {
     (void)c, (void)addr;
     g_battle_until = vr_present_count + 15;
+    return 0;
+}
+// First-person battles (battle = follow): the battle's letterbox - ViewCinemaMask (vtable 0x70040f9a40, the layout
+// bin/appli/battle/bin/battle_cinema_mask_00_lyt.bin), drawn for a 16:9 picture: in the eye's shape it crossed the
+// middle of your view as two dark bands - kept hidden: the views' show/hide 0x7000c42690(view, visible, ...) is asked
+// for hidden when it's that view
+#define PLA_VIEW_VISIBLE 0x7000c42690ull
+#define PLA_CINEMA_MASK_VT 0x70040f9a40ull
+static int view_visible_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    uint64_t v = XREG(c, 0);
+    if (!g_battle_screen && (XREG(c, 1) & 1) && v >= 0x7000000000ull && v < 0x8000000000ull && *(const uint64_t *)(uintptr_t)v == PLA_CINEMA_MASK_VT) {
+        XREG(c, 1) &= ~1ull;
+        static int said;
+        if (!said++) VLOG("battle: its letterbox kept hidden (first person)\n");
+    }
     return 0;
 }
 bool vr_battle_active(void) { return g_game && g_game->battle_fn && vr_present_count < g_battle_until; }
@@ -635,8 +651,8 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_TEST_HANDS"))) g_test_hands = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_SNAP_DEG"))) g_snap_deg = (float)atof(e);
     if ((e = getenv("LEGENDSVR_YAW_STEP"))) g_yaw_step = (float)atof(e);
-    if ((e = getenv("LEGENDSVR_CUTSCENE"))) g_cutscene_screen = strcmp(e, "follow") != 0;
-    if ((e = getenv("LEGENDSVR_BATTLE"))) g_battle_screen = strcmp(e, "follow") != 0;
+    if ((e = getenv("LEGENDSVR_CUTSCENE"))) g_cutscene_screen = !strcmp(e, "screen");
+    if ((e = getenv("LEGENDSVR_BATTLE"))) g_battle_screen = !strcmp(e, "screen");
     if ((e = getenv("LEGENDSVR_TURN")) && !strcmp(e, "smooth")) g_snap_on = false;
     if ((e = getenv("LEGENDSVR_TEST_SNAP"))) g_test_snap = strtoull(e, NULL, 10);
     if ((e = getenv("LEGENDSVR_CAMERA")) && !strcmp(e, "0")) return false;  // cinema mode only
@@ -648,6 +664,7 @@ bool vr_camera_install(uint64_t title_id) {
             if (g_game->turn_fn) vr_api->register_fnhook(g_game->turn_fn, turn_hook);
             if (g_game->event_fn) vr_api->register_fnhook(g_game->event_fn, event_hook);
             if (g_game->battle_fn) vr_api->register_fnhook(g_game->battle_fn, battle_hook);
+            if (title_id == 0x01001F5010DFA000ull) vr_api->register_fnhook(PLA_VIEW_VISIBLE, view_visible_hook);
             vr_body_install(title_id);
             VLOG("%s: the render camera update at %llx\n", g_game->name, (unsigned long long)g_game->update);
             return true;

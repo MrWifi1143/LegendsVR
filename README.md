@@ -49,13 +49,11 @@ fingers are found by the skeleton's shape (no table of joints to keep). The pose
 thumb-on-a-button poses): no hand is ever stiff and flat. Tracked fingers go through a One Euro filter (no shimmer,
 no lag on quick moves), and a tracked hand sits at your real wrist, so it shows without a controller too.
 
-**Cutscenes and talks: on the virtual screen**, as the game films them, your character drawn as
-the game poses it - no camera motion forced around you (an event script running is the sign: it never runs in free
-roam). `LEGENDSVR_CUTSCENE=follow`: head-tracked from your character's eyes instead.
-
-**Battles (Arceus): on the virtual screen too** (`battle = screen`, the default) - the game's battle camera, its
-close-ups, letterbox and menus as made, the screen 16:9 while it's up (the eye's shape put the letterbox across the
-middle). `battle = follow`: first person from your trainer's eyes (the letterbox then still crosses the view).
+**Cutscenes, talks and battles: first person** - you're there, from your character's eyes, as the game moves it
+(`cutscene = follow`, `battle = follow`, the defaults). In battle the game's letterbox stays hidden (made for a 16:9
+picture, in the headset it crossed the middle of your view); your Pokémon's panel and the menus stay. `cutscene = screen` /
+`battle = screen`: the game's own camera on a virtual screen instead (16:9 while it's up) - the signs are an event
+script running (never in free roam) and the battle updater (only while a battle runs).
 
 **Everything else (and loading screens): cinema mode.** The game's picture on a big screen in front of you.
 
