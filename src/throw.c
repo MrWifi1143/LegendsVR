@@ -247,6 +247,8 @@ static void belt_real(const VrThrowIn *in, float m) {
         if (waiting && hh < 0) item[6] = 0;
     }
     for (int i = 0; i < 3; i++) pos[6][i] = in->hand[hp][i] + in->hand_dir[hp][i] * 0.035f * m;
+    if (!in->hand_valid[hp])  // (that hand not tracked: kept by you, hidden - not dragged to the world's origin)
+        for (int i = 0; i < 3; i++) pos[6][i] = in->head[i] - in->up[i] * 0.5f * m;
     vis[6] = hh >= 0;
     vr_realball_want(7, (const float (*)[3])pos, item, vis);
 }
