@@ -48,6 +48,15 @@ look exactly where they are. Your height comes from the floor (or `height = 180`
 at your hips by it. With `body = arms` the body also follows your head: lean and the chest leans with you, step and it
 steps under you (drawn only - the character the game moves stays put).
 
+**Crouch for real.** Crouch and your character crouches too (Legends: Arceus' sneak - B pressed for you, the left stick
+at rest); stand up and it stands. A crouch you made with B stays. `crouch = 0`: off.
+
+**The interface where you can read it.** The game's interface (the dialogue, the ball counter, the hints) is pulled in
+from the lenses' rim toward the middle of your view: `hud_scale` (0.6) of the eye's width.
+
+**What the game draws follows your view** (Arceus): it decides what to draw from its camera's direction; in first person
+that's set to where you look, so nobody vanishes when you turn your head to them or a cutscene's camera looks away.
+
 **Your fingers.** With a Valve Index or a Steam Frame (SteamVR's hand tracking, `XR_EXT_hand_tracking`, from their
 finger sensing) every finger joint bends as yours does, held as around the controller. With other controllers (Quest /
 Touch, Vive...) from what they sense: the grip closes the middle, ring and little fingers, the trigger the index (resting
@@ -113,17 +122,20 @@ script running (never in free roam) and the battle updater (only while a battle 
   across the front (34° apart), each the game's own model of the ball its Pokémon was caught in, with a streak of paint in
   that Pokémon's color (the color its icon shows most; `belt_marks = icon` for the icon instead, `both`, `none`); the
   one your hand can take glows. Squeeze the grip near one and throw it: that Pokémon is sent out.
+- **It stays in your hand until you let go.** Open your hand moving and the ball leaves it with your hand's velocity
+  (x `throw_gain`, 2) and flies by physics - gravity, a bounce, rolling to a stop; open it still and it drops at your feet
+  (gone 8 s after it stops). A throw also throws the game's own ball, for the catch or the send-out: it takes over from
+  yours where yours has got to, as fast, about 0.2 s later - one ball the whole way. `throw_on = swing`: the old trigger
+  (a fast swing throws).
 - **Calling it back:** grab its ball again, point it ahead, hold the trigger and flick your wrist back.
 - **An empty ball over your shoulder:** reach over your dominant hand's shoulder and squeeze; while you hold it, flick that
   hand's stick sideways for the next / last kind of ball (the stick doesn't snap turn then; the ball in your hand takes
   that kind's colors). Throw it to catch.
-- The ball flies the way your hand went, 0.6x to 1.4x the game's speed with how hard you threw; within 20° of where the game
-  aims (ZL lock) it takes the game's aim. Buzzes as you take, cycle, throw and recall.
+- Buzzes as you take, cycle, throw and recall.
 
-**Real balls (Arceus, testing):** `belt_balls = real` in legendsvr.ini makes the belt's party balls and the ball in
-your hand the game's own Poké Balls - real objects in the world, lit and shadowed like everything else, each the kind
-its Pokémon was caught in (no items are used). Not tried in a headset yet: report how they sit on the belt, whether
-they keep up as you walk and turn, and whether the game's aim ever locks onto them.
+**Real balls (Arceus, the default):** the belt's party balls and the ball in your hand are the game's own Poké Balls -
+real objects in the world, lit and shadowed like everything else, each the kind its Pokémon was caught in (no items are
+used). `belt_balls = drawn`: drawn over the image instead (no throwing physics then).
 
 The ball starts at your hand (`LEGENDSVR_HAND_START=0`: from the
 game's hand). In Legends Z-A the same belt: your party's balls (their Pokémon picked on the party bar), the empty ball
@@ -231,6 +243,6 @@ slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target
 - The belt: the balls are drawn over the game's image (no depth from the game: your game hands don't hide them) and only
   in the headset (not the desktop window); recall only knows what the belt sent out.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
-- Legs and crouching from your real height. (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
+- Legs from your real height. (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
   your head is then becomes the character's head.)
 - Legends Z-A's near plane (the first-person arms close to the eyes may clip).
