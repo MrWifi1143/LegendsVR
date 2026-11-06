@@ -508,7 +508,8 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 bool w = want ? drop > 0.20f * ue : drop > 0.28f * ue;
                 bool arceus = g_game->target_off == 0x320;  // (Arceus: B crouches - in Z-A B is something else)
                 if (g_crouch && arceus && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
-                    if (w && !gc) vr_press(1u << 1), ours = true, last_press = present, VLOG("crouch: you crouched - so does your character\n");
+                    bool upright = r.y > 0.9f * bind && r.y < 1.1f * bind;  // (on foot, standing - not riding, swimming...)
+                    if (w && !gc && upright) vr_press(1u << 1), ours = true, last_press = present, VLOG("crouch: you crouched - so does your character\n");
                     else if (!w && gc && ours) vr_press(1u << 1), ours = false, last_press = present, VLOG("crouch: you stood up - so does your character\n");
                     want = w;
                 } else if (w == want) {}
