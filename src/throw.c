@@ -407,7 +407,6 @@ void vr_throw_update(const VrThrowIn *in) {
                     g_pending.dir = (T3){recent_v.x / l, recent_v.y / l, recent_v.z / l};
                     g_pending.scale = fminf(fmaxf(recent / 4.0f, 0.5f), 1.5f);
                     g_pending.hand = p, g_pending.have_hand = true, g_pending.rel_t = mono_s(), g_pending.exact = false;
-                    if (real) g_pending.exact = true;  // (launch_hook: the let-go ball's place and velocity, as they are then)
                     s->released = true;
                     VLOG("belt: let go at %.1f m/s - thrown from your hand\n", recent);
                 }
@@ -489,7 +488,9 @@ static bool take_throw(uint64_t o, float *gv) {
 #define PLA_LAUNCH 0x7001a748b0ull
 static int launch_hook(struct Cpu *c, uint64_t addr) {
     (void)addr;
-    if (!gptr(XREG(c, 1)) || XREG(c, 30) != 0x7001a8ed50ull) return 0;  // (the throw's own launch only)
+    if (getenv("LEGENDSVR_BELT_DEBUG") && g_pending.armed) VLOG("belt: a launch from %llx\n", (unsigned long long)XREG(c, 30));
+    // (the throw's own launches only: an item ball's, and a party Pokemon's ball - the send-out, from 0x70019d1fc8)
+    if (!gptr(XREG(c, 1)) || (XREG(c, 30) != 0x7001a8ed50ull && XREG(c, 30) != 0x70019d1fccull)) return 0;
     float *p = (float *)(uintptr_t)XREG(c, 1);
     pthread_mutex_lock(&g_lock);
     bool use = g_pending.armed && g_pending.have_hand && vr_present_count <= g_pending.until;
