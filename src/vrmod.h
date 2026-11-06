@@ -131,6 +131,8 @@ typedef struct {
 void vr_throw_install(uint64_t title_id);
 bool vr_throw_head(float head[3], float fwd[3]);
 float vr_throw_feet_y(void);
+void vr_press(uint64_t buttons);  // (throw.c: one press of those button bits - 1 << 1: B - through its queue)
+bool vr_input_left_idle(void);    // (input.c: the left stick near its middle)
 float vr_user_size(void);  // (camera.c: your eye height over an average adult's, 1.63 m - the belt's size on you)
 float vr_body_eye_height(void);  // (body.c: the character's eyes over its feet standing, world units; 0 not known yet)  // (throw.c: the head in the game's world, its level forward)
 void vr_realball_install(uint64_t title_id);       // (realball.c: the game's own balls placed in the world - Arceus)

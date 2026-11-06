@@ -150,6 +150,11 @@ static void q_push(int kind, int arg, uint64_t b, int n, int gap) {  // (under g
     g_q[g_qt].kind = kind, g_q[g_qt].arg = arg, g_q[g_qt].b = b, g_q[g_qt].n = n, g_q[g_qt].gap = gap;
     g_qt = (g_qt + 1) % 16;
 }
+void vr_press(uint64_t buttons) {  // (a press of those button bits, through the belt's queue - camera.c's crouch)
+    pthread_mutex_lock(&g_lock);
+    q_push(Q_PRESS, 0, buttons, 6, 4);
+    pthread_mutex_unlock(&g_lock);
+}
 uint64_t vr_throw_buttons(void) {
     uint64_t now = vr_present_count, out = 0;
     pthread_mutex_lock(&g_lock);

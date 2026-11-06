@@ -40,6 +40,7 @@ static float g_scale = 1.0f;      // LEGENDSVR_WORLD_SCALE: game units per meter
 // cm - eyes at 93.5% of it) or, auto, measured over the floor (the runtime's STAGE space): the highest you've stood
 // (a second's average), from 3 s of standing on - seated it's taken as 1.35 m at least; again after a recenter.
 static bool g_match = true;
+static bool g_crouch = true;      // LEGENDSVR_CROUCH=0: your crouching doesn't crouch your character
 static float g_height_cm;         // (0: auto)
 static float g_user_eye;          // (meters; 0 not known yet: an average adult's 1.63 m)
 static float g_k = 1.0f;          // (your movement's scale, eased toward the target)
@@ -415,6 +416,14 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     static float test_lean = -1;
     if (test_lean < 0) test_lean = getenv("LEGENDSVR_TEST_LEAN") ? (float)atof(getenv("LEGENDSVR_TEST_LEAN")) : 0;
     float tlo[3] = {0, 0, 0};
+    {   // (LEGENDSVR_TEST_CROUCH=<present>: your head 0.6 m lower for 400 presents from then - a crouch)
+        static long tc = -1;
+        if (tc < 0) tc = getenv("LEGENDSVR_TEST_CROUCH") ? atol(getenv("LEGENDSVR_TEST_CROUCH")) : 0;
+        if (tc && (long)present >= tc && (long)present < tc + 400) {
+            tlo[1] = -0.6f;
+            s.pose.p[1] += tlo[1], s.pose1.p[1] += tlo[1];
+        }
+    }
     if (test_lean > 0) {
         float t = (float)present * (6.2831853f / 480.0f);
         tlo[0] = test_lean * sinf(t), tlo[2] = -test_lean * sinf(2.0f * t) * 0.6f;
@@ -478,6 +487,28 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (vr_body_head(hp, hf, hu)) {
             joint = v3(hp[0], hp[1], hp[2]);
             V3 r = sub(v3(hp[0], hp[1], hp[2]), feet);
+            // Crouching (Legends: Arceus' crouch is B, a toggle): when you crouch - your head more than 28% of your eye
+            // height below where it stood (back up: less than 20%) - your character crouches too (B pressed, the left
+            // stick at rest), and stands when you do. Only your own crouching changes it: one you made with B stays.
+            // While it's yours the eyes keep the standing head's height, and your crouch lowers them: the game's crouch
+            // under it - not both (they'd drop twice)
+            {
+                static bool want, ours;
+                static float stand_y;
+                static uint64_t last_press;
+                float bind = vr_body_eye_height(), drop = g_origin_have ? head_origin().y - s.pose.p[1] : 0, ue = user_eye();
+                bool gc = bind > 0 && r.y < 0.75f * bind;  // (the character crouched)
+                if (r.y > 0.97f * bind) stand_y = r.y;  // (upright: not on the way down)
+                bool w = want ? drop > 0.20f * ue : drop > 0.28f * ue;
+                if (g_crouch && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
+                    if (w && !gc) vr_press(1u << 1), ours = true, last_press = present, VLOG("crouch: you crouched - so does your character\n");
+                    else if (!w && gc && ours) vr_press(1u << 1), ours = false, last_press = present, VLOG("crouch: you stood up - so does your character\n");
+                    want = w;
+                } else if (w == want) {}
+                else if (!g_crouch || in_event()) want = w;
+                if (!gc && !w) ours = false;
+                if (gc && ours && stand_y > 0) r.y = stand_y;
+            }
             if (!have_rel || dot(sub(r, rel), sub(r, rel)) > 1.0f * g_scale * g_scale) rel = r, have_rel = true;  // (a jump: taken at once)
             else {  // (followed with a time constant: the stride's bob - ±7 cm, 3.3 a second running - stays out of your eyes)
                 static struct timespec last;
@@ -766,6 +797,7 @@ bool vr_camera_install(uint64_t title_id) {
     const char *e;
     if ((e = getenv("LEGENDSVR_WORLD_SCALE"))) g_scale = (float)atof(e);
     if ((e = getenv("LEGENDSVR_MATCH_HEIGHT"))) g_match = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_CROUCH"))) g_crouch = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_HEIGHT")) && atof(e) > 0) g_height_cm = (float)atof(e) < 3.0f ? (float)atof(e) * 100.0f : (float)atof(e);  // (cm, or meters)
     if ((e = getenv("LEGENDSVR_KEEP_PITCH"))) g_keep_pitch = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_STEREO"))) g_stereo = atoi(e) != 0;

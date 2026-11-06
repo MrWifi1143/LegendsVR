@@ -14,6 +14,7 @@
 #include "vrinput.h"
 
 enum { B_A, B_B, B_X, B_Y, B_LSTICK, B_RSTICK, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, NBTN };
+static volatile bool g_left_idle = true;
 static const char *const k_btn_name[NBTN] = {"a", "b", "x", "y", "lstick", "rstick", "l", "r", "zl", "zr", "plus", "minus",
                                              "dpad_left", "dpad_up", "dpad_right", "dpad_down"};
 enum { ST_L = NBTN, ST_R, A_GRIP, A_TRIG, A_ITOUCH, A_TTOUCH, A_HAPTIC, NACT };  // (the sticks: vector2 actions; then the fingers'
@@ -414,5 +415,7 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFingers 
         XrHapticActionInfo hi = {XR_TYPE_HAPTIC_ACTION_INFO, NULL, g_act[A_HAPTIC], g_hand_path[h]};
         xrApplyHapticFeedback(s, &hi, (const XrHapticBaseHeader *)&hv);
     }
+    g_left_idle = abs(ax[0]) < 8000 && abs(ax[1]) < 8000;
     vr_api->set_pad(b, ax[0], ax[1], ax[2], ax[3]);
 }
+bool vr_input_left_idle(void) { return g_left_idle; }  // (the left stick near its middle: not walking)
