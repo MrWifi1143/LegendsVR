@@ -339,12 +339,41 @@ static bool player_at(uint64_t cam_obj, V3 *out) {
     return true;
 }
 
+// Culling (Legends: Arceus): what's drawn is chosen from the game camera's own pose - its offset from the target
+// (+0x340) and turn (+0x350, a quaternion: camera to world, +z back) - not from the view the mod writes, so whatever
+// the game camera didn't face vanished (the professor talking beside you, anyone you turned your head to). After the
+// update the pose is set to the view's; the game's own is put back before its next update (its camera logic sees no
+// change). LEGENDSVR_CULL_FIX=0: off.
+static int g_cull_fix = -1;
+static struct { uint64_t cam; float off[4], q[4]; bool saved; } g_cull;
+static void cull_restore(uint64_t self) {
+    if (!g_cull.saved || g_cull.cam != self) return;
+    float *f = (float *)(uintptr_t)self;
+    memcpy(f + 0x340 / 4, g_cull.off, 16), memcpy(f + 0x350 / 4, g_cull.q, 16);
+    g_cull.saved = false;
+}
+static void cull_set(uint64_t self, V3 eye, V3 X, V3 Y, V3 Z) {
+    float *f = (float *)(uintptr_t)self;
+    g_cull.cam = self, memcpy(g_cull.off, f + 0x340 / 4, 16), memcpy(g_cull.q, f + 0x350 / 4, 16), g_cull.saved = true;
+    const float *t = f + 0x320 / 4;
+    f[0x340 / 4] = eye.x - t[0], f[0x340 / 4 + 1] = eye.y - t[1], f[0x340 / 4 + 2] = eye.z - t[2];
+    // (the rotation's columns X, Y, Z -> its quaternion)
+    float m00 = X.x, m11 = Y.y, m22 = Z.z, tr = m00 + m11 + m22, qx, qy, qz, qw;
+    if (tr > 0) { float k = sqrtf(tr + 1) * 2; qw = 0.25f * k, qx = (Y.z - Z.y) / k, qy = (Z.x - X.z) / k, qz = (X.y - Y.x) / k; }
+    else if (m00 > m11 && m00 > m22) { float k = sqrtf(1 + m00 - m11 - m22) * 2; qw = (Y.z - Z.y) / k, qx = 0.25f * k, qy = (Y.x + X.y) / k, qz = (Z.x + X.z) / k; }
+    else if (m11 > m22) { float k = sqrtf(1 + m11 - m00 - m22) * 2; qw = (Z.x - X.z) / k, qx = (Y.x + X.y) / k, qy = 0.25f * k, qz = (Z.y + Y.z) / k; }
+    else { float k = sqrtf(1 + m22 - m00 - m11) * 2; qw = (X.y - Y.x) / k, qx = (Z.x + X.z) / k, qy = (Z.y + Y.z) / k, qz = 0.25f * k; }
+    f[0x350 / 4] = qx, f[0x350 / 4 + 1] = qy, f[0x350 / 4 + 2] = qz, f[0x350 / 4 + 3] = qw;
+}
+
 static int render_cam(struct Cpu *c, uint64_t addr) {
     vr_romfs_pump(c);  // (a Z-A file the belt asked for: read here, on a game thread - its Oodle)
     uint64_t self = XREG(c, 0);
     float *cam = (float *)(uintptr_t)(self + g_game->eye_off);
     uint64_t present = vr_present_count;
     bool main = self == g_main;
+    if (g_cull_fix < 0) g_cull_fix = g_game->target_off == 0x320 && !(getenv("LEGENDSVR_CULL_FIX") && atoi(getenv("LEGENDSVR_CULL_FIX")) == 0);
+    if (g_cull_fix) cull_restore(self);
     VrShot s = {0};
     if (main && vr_event_active()) {  // (an event: the game's camera as it is, only in the image's shape - not stretched)
         float a = vr_image_aspect > 0.1f ? vr_image_aspect : 16.0f / 9.0f;
@@ -359,6 +388,16 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         cam[-0x20 / 4] = s.rx / s.ry;         // aspect
     }
     vr_api->call_original(c, addr);
+    {   // (research, LEGENDSVR_CAMDUMP=<present>: the camera object's first 0x800 bytes as floats after the game's update)
+        static long at = -1;
+        if (at < 0) at = getenv("LEGENDSVR_CAMDUMP") ? atol(getenv("LEGENDSVR_CAMDUMP")) : 0;
+        if (at && main && (long)present >= at && (long)present < at + 3) {
+            const float *f = (const float *)(uintptr_t)self;
+            for (int o = 0; o < 0x800 / 4; o += 8)
+                VLOG("camdump %llu +%03x: %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f\n", (unsigned long long)present, o * 4,
+                     f[o], f[o + 1], f[o + 2], f[o + 3], f[o + 4], f[o + 5], f[o + 6], f[o + 7]);
+        }
+    }
     V3 eye = v3(cam[0], cam[1], cam[2]);
     V3 Z = v3(cam[6], cam[10], cam[14]), Y = v3(cam[5], cam[9], cam[13]);
     if (dot(Y, Y) < 0.5f || dot(Z, Z) < 0.5f) return 1;  // (not set up yet)
@@ -626,6 +665,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     cam[5] = Y.x, cam[9] = Y.y, cam[13] = Y.z;
     cam[6] = Z.x, cam[10] = Z.y, cam[14] = Z.z;
     cam[16] = -dot(X, eye), cam[17] = -dot(Y, eye), cam[18] = -dot(Z, eye);
+    if (g_cull_fix && first) cull_set(self, eye, X, Y, Z);
     {
         pthread_mutex_lock(&g_lock);
         unsigned slot = present % RING;
