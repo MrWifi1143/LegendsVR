@@ -72,6 +72,9 @@ typedef struct {
 // back. Shorter (2): a frame whose images aren't free yet isn't handed to the headset - both eyes skipped together, the
 // game not held up (the headset shows the last pair); the acquired image is kept for the next frame
 static int64_t g_swap_wait_ns = 100000000;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;  // swapchains + session use across the two threads
+// (called with g_lock held - let go while waiting: the image frees only once the headset thread submits the next frame,
+// and that thread takes g_lock to do it - held through the wait, both waited out the 100 ms timeout)
 static bool eye_get(Eye *e, uint32_t *idx) {
     if (!e->pending) {
         if (!XR_SUCCEEDED(xrAcquireSwapchainImage(e->sc, NULL, &e->pidx))) return false;
@@ -79,7 +82,11 @@ static bool eye_get(Eye *e, uint32_t *idx) {
     }
     if (!e->waited) {
         XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, g_swap_wait_ns};
-        XrResult r = xrWaitSwapchainImage(e->sc, &wi);
+        XrSwapchain sc = e->sc;
+        pthread_mutex_unlock(&g_lock);
+        XrResult r = xrWaitSwapchainImage(sc, &wi);
+        pthread_mutex_lock(&g_lock);
+        if (sc != e->sc) return false;  // (remade meanwhile: not ours any more)
         if (r != XR_SUCCESS) {  // (XR_TIMEOUT_EXPIRED: not free yet - tried again next frame)
             static unsigned skipped;
             if (++skipped % 300 == 1) VLOG("swapchain: an image not free in time - %u frames not handed over so far\n", skipped);
@@ -94,7 +101,6 @@ static Eye g_eye[2];
 static bool g_held[2];  // an eye's image acquired and copied this frame, released after the frame's submit
 static VrShot g_held_shot[2];
 bool vr_pairs;
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;  // swapchains + session use across the two threads
 
 static bool g_camera;            // camera.c drives this game's camera
 static unsigned g_latency = 3;   // presents from a camera update to its image (LEGENDSVR_LATENCY: assumed, not matched)
