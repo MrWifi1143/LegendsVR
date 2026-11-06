@@ -289,7 +289,8 @@ void vr_throw_update(const VrThrowIn *in) {
             VLOG("belt debug %llu: hand %d below %.2f across %.2f grip %.2f speed %.2f state %d party %d wheel %llx\n",
                  (unsigned long long)in->present, h, below, tlen(across) / m, in->grip[h], tlen(v) / m, s->state, party_count(),
                  (unsigned long long)g_wheel);
-        bool grip = in->grip[h] > 0.6f;
+        bool grip = in->grip[h] > (s->state == HOLDING ? 0.35f : 0.6f);  // (held: let go only well open - a grip hovering
+        // about one line would drop the ball)
         bool grabbed = grip && s->prev_grip <= 0.6f;  // (squeezed now - not a grip held while passing by)
         s->prev_grip = in->grip[h];
         float speed = tlen(v) / m;
@@ -323,7 +324,9 @@ void vr_throw_update(const VrThrowIn *in) {
             if (!grabbed) break;
             // a ball you let go of, lying (or rolling) within reach of your hand: picked up again - what it was
             float pp[3] = {p.x, p.y, p.z};
-            int tag = !g_za && vr_realball_on() ? vr_realball_pick(pp, 0.25f * m * us) : -1;
+            static float pick_r = -1;  // (LEGENDSVR_PICK_R: meters - your hand's reach for a dropped ball)
+            if (pick_r < 0) pick_r = getenv("LEGENDSVR_PICK_R") ? (float)atof(getenv("LEGENDSVR_PICK_R")) : 0.25f;
+            int tag = !g_za && vr_realball_on() ? vr_realball_pick(pp, pick_r * m * us) : -1;
             if (tag >= 0) {
                 s->state = HOLDING, s->kind = tag >> 8, s->slot = tag & 0xff, s->t_state = in->present, s->stick_armed = false;
                 pthread_mutex_lock(&g_lock);
@@ -368,7 +371,9 @@ void vr_throw_update(const VrThrowIn *in) {
             // a real ball in hand (belt_balls = real, Arceus): let go, it leaves your hand with its velocity and the game's
             // physics flies it - dropped, it falls; thrown, the game's own ball takes over from it (launch_hook)
             bool real = !g_za && vr_realball_on() && !g_throw_swing;
-            if (real && !grip) {
+            // (let go slowly where it came from - the belt, over the shoulder: put back, not dropped)
+            bool home = !release_throw && (at_belt || near_slot >= 0 || at_shoulder);
+            if (real && !grip && !home) {
                 T3 rv = recent > 0.3f ? recent_v : v;
                 float vg[3] = {rv.x * g_gain, rv.y * g_gain, rv.z * g_gain};
                 vr_realball_release(6, vg, s->kind << 8 | (s->kind == K_POKE ? s->slot : 0));
@@ -389,7 +394,7 @@ void vr_throw_update(const VrThrowIn *in) {
                 VLOG("belt: put back\n");
                 break;
             }
-            if (s->kind == K_POKE && in->trigger[h] > 0.6f) {
+            if (grip && s->kind == K_POKE && in->trigger[h] > 0.6f) {  // (grip held: let go, it was thrown above)
                 // the recall: a party ball pointed ahead, the trigger held, a flick of the wrist back - its tip turning up
                 // and toward you fast (as Half-Life: Alyx's gravity gloves pull) - ZR with that Pokemon out calls it back
                 if (in->avel_valid[h]) {

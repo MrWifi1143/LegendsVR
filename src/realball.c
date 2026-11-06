@@ -61,7 +61,10 @@ static float g_params[0x40];     // (launch params: guest-readable - the plugin'
 // hand-over to the game's thrown ball (vr_realball_take); hidden after FREE_S seconds (dropped: it lay there that long)
 #define RB_FREE 4
 #define FREE_S 8.0
-static struct { uint64_t ball; float v0[3], pos[3], vel[3], v[3]; int steps; double t, last; bool have, rest; int tag; } g_free[RB_FREE];
+static struct { uint64_t ball; float v0[3], pos[3], vel[3], v[3], rest_p[3]; int steps; double t, last; bool have, rest; int tag; } g_free[RB_FREE];
+static uint64_t g_hide_q[8];  // (let-go balls to hide at the next spare call)
+static int g_nhide;
+static void hide_later(uint64_t b) { if (b && g_nhide < 8) g_hide_q[g_nhide++] = b; }  // (under g_lk)
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec * 1e-9; }
 
 static bool gp(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
@@ -85,6 +88,7 @@ bool vr_realball_release(int slot, const float v[3], int tag) {
     int k = -1;
     for (int i = 0; b && i < RB_FREE; i++) if (!g_free[i].ball || k < 0 || g_free[i].t < g_free[k].t) k = i;
     if (b && k >= 0) {
+        if (g_free[k].ball && g_free[k].t > 0) hide_later(g_free[k].ball);  // (all four in use: the oldest hidden, not lost)
         g_free[k].ball = b, memcpy(g_free[k].v0, v, 12), g_free[k].steps = 0, g_free[k].t = now_s(), g_free[k].have = false, g_free[k].tag = tag;
         g_b[slot].ball = 0;  // (the slot takes a new ball)
     }
@@ -92,7 +96,6 @@ bool vr_realball_release(int slot, const float v[3], int tag) {
     if (b) VLOG("realball: let go - %.1f %.1f %.1f\n", v[0], v[1], v[2]);
     return b && k >= 0;
 }
-static uint64_t g_hide_free;  // (a let-go ball to hide at the next spare call)
 // a let-go ball lying (or rolling) within r of p picked up again: hidden, its tag back (-1: none there) - the hand holds it
 int vr_realball_pick(const float p[3], float r) {
     int tag = -1;
@@ -101,7 +104,7 @@ int vr_realball_pick(const float p[3], float r) {
         if (!g_free[i].ball || !g_free[i].have || g_free[i].t < 0) continue;
         float dx = g_free[i].pos[0] - p[0], dy = g_free[i].pos[1] - p[1], dz = g_free[i].pos[2] - p[2];
         float sp = fabsf(g_free[i].vel[0]) + fabsf(g_free[i].vel[1]) + fabsf(g_free[i].vel[2]);
-        if (dx * dx + dy * dy + dz * dz < r * r && sp < 3.0f) tag = g_free[i].tag, g_hide_free = g_free[i].ball, g_free[i].t = -1e9;
+        if (dx * dx + dy * dy + dz * dz < r * r && sp < 3.0f) tag = g_free[i].tag, hide_later(g_free[i].ball), g_free[i].t = -1e9;
     }
     pthread_mutex_unlock(&g_lk);
     return tag;
@@ -111,10 +114,11 @@ bool vr_realball_take(float pos[3], float vel[3]) {
     bool ok = false;
     pthread_mutex_lock(&g_lk);
     int k = -1;
-    for (int i = 0; i < RB_FREE; i++) if (g_free[i].ball && g_free[i].have && (k < 0 || g_free[i].t > g_free[k].t)) k = i;
+    for (int i = 0; i < RB_FREE; i++)  // (the newest flying one - not one lying where it was dropped)
+        if (g_free[i].ball && g_free[i].have && !g_free[i].rest && (k < 0 || g_free[i].t > g_free[k].t)) k = i;
     if (k >= 0 && now_s() - g_free[k].t < 1.0) {
         memcpy(pos, g_free[k].pos, 12), memcpy(vel, g_free[k].vel, 12), ok = true;
-        g_hide_free = g_free[k].ball, g_free[k].t = -1e9;  // (hidden at the next spare call, then let go for good)
+        hide_later(g_free[k].ball), g_free[k].t = -1e9;  // (hidden at the next spare call, then let go for good)
     }
     pthread_mutex_unlock(&g_lk);
     return ok;
@@ -169,10 +173,11 @@ static int spawn_hook(struct Cpu *c, uint64_t addr) {
             }
         }
     }
-    uint64_t act[2 * RB_MAX + RB_FREE];  // (show / hide calls to make: ball, 1 / 0)
+    uint64_t act[2 * RB_MAX + RB_FREE + 8];  // (show / hide calls to make: ball, 1 / 0)
     int nact = 0;
     pthread_mutex_lock(&g_lk);
-    if (g_hide_free) act[nact++] = g_hide_free << 1, g_hide_free = 0;
+    for (int i = 0; i < g_nhide && nact < 2 * RB_MAX + RB_FREE; i++) act[nact++] = g_hide_q[i] << 1;
+    g_nhide = 0;
     for (int i = 0; i < RB_FREE; i++) {  // (let-go balls: gone, or their time up - hidden, the game ends them)
         if (!g_free[i].ball) continue;
         if (!gp(g_free[i].ball) || rd64(g_free[i].ball) != RB_BALL_VT) { g_free[i].ball = 0; continue; }
@@ -316,12 +321,15 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
         if (isfinite(ground) && p[1] <= ground + r && v[1] < 0) {  // (on the ground: a bounce, or rolling to a stop)
             if (v[1] < -1.5f) v[1] = -v[1] * 0.35f, v[0] *= 0.7f, v[2] *= 0.7f;
             else v[1] = 0, v[0] *= 0.9f, v[2] *= 0.9f;
-            if (fabsf(v[0]) + fabsf(v[2]) < 0.05f && v[1] == 0) v[0] = v[2] = 0, g_free[f].rest = true, g_free[f].t = now;  // (hidden FREE_S after it came to rest)
+            if (fabsf(v[0]) + fabsf(v[2]) < 0.05f && v[1] == 0)  // (hidden FREE_S after it came to rest; held where it stopped)
+                v[0] = v[2] = 0, g_free[f].rest = true, g_free[f].t = now, memcpy(g_free[f].rest_p, p, 12);
         }
         if (g_free[f].rest) v[0] = v[1] = v[2] = 0;
         memcpy(g_free[f].v, v, 12);
         memcpy(q, v, 12);
-        q[1] += 9.8f / 60;  // (the game's step adds its own gravity after this: taken back - the fall is the mod's)
+        if (g_free[f].rest)  // (at rest: held at its place - the game's step and ours don't quite agree on its gravity: it crept up)
+            for (int i = 0; i < 3; i++) q[i] = (g_free[f].rest_p[i] - p[i]) / dt * 0.3f;
+        q[1] += 9.8f * dt;  // (the game's step adds its own gravity, over its step's time, after this: taken back - the fall is the mod's)
         memcpy(g_free[f].pos, p, 12), memcpy(g_free[f].vel, v, 12), g_free[f].have = true;
         pthread_mutex_unlock(&g_lk);
         // (no spin)

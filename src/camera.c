@@ -45,6 +45,7 @@ static float g_height_cm;         // (0: auto)
 static float g_user_eye;          // (meters; 0 not known yet: an average adult's 1.63 m)
 static float g_k = 1.0f;          // (your movement's scale, eased toward the target)
 static volatile bool g_user_reset;
+static volatile float g_floor_eye;  // (your eyes over the floor now - the runtime's STAGE - 0: not known)
 static bool g_keep_pitch;          // LEGENDSVR_KEEP_PITCH=1: the game camera's pitch stays (the head adds to it)
 static bool g_stereo = true;       // LEGENDSVR_STEREO=0: mono
 static bool g_no_head;             // LEGENDSVR_TEST_NOHEAD=1: the head pose is ignored (tests: the simulated headset wobbles)
@@ -198,6 +199,7 @@ static float track_scale(float dt) {
     pthread_mutex_unlock(&g_lock);
     static float avg, since, best;
     if (g_user_reset) g_user_reset = false, since = 0, best = 0;
+    g_floor_eye = v.valid && v.floor_valid ? v.eye_floor : 0;
     if (g_height_cm <= 0 && v.valid && v.floor_valid && v.eye_floor > 0.5f && v.eye_floor < 2.5f) {
         avg = since > 0 ? avg + (v.eye_floor - avg) * fminf(dt, 1.0f) : v.eye_floor;  // (a second's average: no jumps)
         since += dt;
@@ -299,7 +301,8 @@ static void body_choose(uint64_t cam) {  // (at a frame's first body step)
     (void)cam;
     uint64_t cur = g_body, cand = g_cand;
     g_cand = 0;
-    bool cur_ok = cur && *(const uint64_t *)(uintptr_t)cur == g_game->body_vtable && vr_present_count - g_body_step < 90;
+    // (not stepped for 90 presents: gone - except in an event, which may leave the field body still while its actors move)
+    bool cur_ok = cur && *(const uint64_t *)(uintptr_t)cur == g_game->body_vtable && (vr_present_count - g_body_step < 90 || in_event());
     if (cur_ok || !cand || cand == cur) return;
     VLOG("the player's body: %llx (present %llu) - kept from now on\n", (unsigned long long)cand, (unsigned long long)vr_present_count);
     g_body = cand, g_body_step = vr_present_count;
@@ -496,16 +499,20 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 static bool want, ours;
                 static float stand_y;
                 static uint64_t last_press;
-                float bind = vr_body_eye_height(), drop = g_origin_have ? head_origin().y - s.pose.p[1] : 0, ue = user_eye();
+                // (your drop: from your eye height over the floor when the runtime has a floor, else from where your head
+                // was at the start)
+                float bind = vr_body_eye_height(), ue = user_eye(), drop = g_origin_have ? head_origin().y - s.pose.p[1] : 0;
+                if (g_floor_eye > 0) drop = ue - g_floor_eye;
                 bool gc = bind > 0 && r.y < 0.75f * bind;  // (the character crouched)
                 if (r.y > 0.97f * bind) stand_y = r.y;  // (upright: not on the way down)
                 bool w = want ? drop > 0.20f * ue : drop > 0.28f * ue;
-                if (g_crouch && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
+                bool arceus = g_game->target_off == 0x320;  // (Arceus: B crouches - in Z-A B is something else)
+                if (g_crouch && arceus && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
                     if (w && !gc) vr_press(1u << 1), ours = true, last_press = present, VLOG("crouch: you crouched - so does your character\n");
                     else if (!w && gc && ours) vr_press(1u << 1), ours = false, last_press = present, VLOG("crouch: you stood up - so does your character\n");
                     want = w;
                 } else if (w == want) {}
-                else if (!g_crouch || in_event()) want = w;
+                else if (!g_crouch || !arceus || in_event()) want = w;
                 if (!gc && !w) ours = false;
                 if (gc && ours && stand_y > 0) r.y = stand_y;
             }
@@ -569,10 +576,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     else if (k < 70) memcpy(hv.hand[h].p, hip, 12);
                     else for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (out[i] - hip[i]) * fminf(u, 1.0f);
                     hv.fingers[h].grip = k >= 40 && k < 80 ? 1.0f : 0.0f;
-                    if (getenv("LEGENDSVR_TEST_DROP") && k >= 100) {  // (then down to the dropped ball on the ground, and a grip: picked up)
-                        float g[3] = {hip[0], hp[1] - 1.55f, hip[2]}, f = fminf((float)(k - 100) / 60.0f, 1.0f);
-                        for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (g[i] - hip[i]) * f;
-                        hv.fingers[h].grip = k >= 170 && k < 260 ? 1.0f : 0.0f;
+                    if (getenv("LEGENDSVR_TEST_DROP") && k >= 40) {  // (the ball carried slowly to before your chest, held still,
+                        // let go there - a drop; then down to it on the ground and a grip: picked up)
+                        float front[3] = {hp[0] + 0.15f, hp[1] - 0.35f, hp[2] - 0.40f};
+                        float g[3] = {front[0], hp[1] - 1.55f, front[2]};
+                        float f = fminf(fmaxf((float)(k - 50) / 40.0f, 0.0f), 1.0f), d = fminf(fmaxf((float)(k - 140) / 60.0f, 0.0f), 1.0f);
+                        for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (front[i] - hip[i]) * f + (g[i] - front[i]) * d;
+                        hv.fingers[h].grip = (k < 110 || (k >= 210 && k < 290)) ? 1.0f : 0.0f;
                     }
                     // its velocity as a runtime gives it (tracking space): per headset frame, over the time between them
                     static long last_k = -1;

@@ -77,7 +77,10 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;  // swapchains + sess
 // and that thread takes g_lock to do it - held through the wait, both waited out the 100 ms timeout)
 static bool eye_get(Eye *e, uint32_t *idx) {
     if (!e->pending) {
-        if (!XR_SUCCEEDED(xrAcquireSwapchainImage(e->sc, NULL, &e->pidx))) return false;
+        vr_api->queue_lock();  // (XR_KHR_vulkan_enable: acquire and release may use the queue - the game submits on it)
+        XrResult ar = xrAcquireSwapchainImage(e->sc, NULL, &e->pidx);
+        vr_api->queue_unlock();
+        if (!XR_SUCCEEDED(ar)) return false;
         e->pending = true, e->waited = false;
     }
     if (!e->waited) {
@@ -335,12 +338,15 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     }
     // the game's interface size in first person (plugin interface 9): its 16:9 box as wide as the eye's image spans
     // the whole field of view, the dialogue's line at the lenses' rim - LEGENDSVR_HUD_SCALE of it, about the middle
-    if (shot.valid && vr_api->abi >= 9 && vr_api->set_overlay_scale) {
-        static float want = -1;
-        if (want < 0) {
-            want = getenv("LEGENDSVR_HUD_SCALE") ? (float)atof(getenv("LEGENDSVR_HUD_SCALE")) : 0.6f;
-            vr_api->set_overlay_scale(want);
-            VLOG("interface: %.2f of the eye's width (hud_scale)\n", want);
+    if (vr_api->abi >= 9 && vr_api->set_overlay_scale) {  // (first person only: on the virtual screen - Z-A keeps the eye's
+        // shape there - the interface is the screen's whole width again)
+        static float want = -1, asked = -1;
+        if (want < 0) want = getenv("LEGENDSVR_HUD_SCALE") ? (float)atof(getenv("LEGENDSVR_HUD_SCALE")) : 0.6f;
+        float now = shot.valid ? want : 0;
+        if (now != asked) {
+            asked = now;
+            vr_api->set_overlay_scale(now);
+            if (now > 0) VLOG("interface: %.2f of the eye's width (hud_scale)\n", now);
         }
     }
     // the 2D overlay's depth (plugin interface 8): drawn alike in both eyes it would sit at infinity, behind everything -
@@ -410,7 +416,9 @@ static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t
     uint64_t present = ++vr_present_count;
     pthread_mutex_lock(&g_lock);
     if (g_running) {
-        VrShot shot = frame_shot(present, w, h);
+        // (with stereo pairs on, a single frame is the recomp's window - its menu or the name entry drawn on it: on the
+        // screen, never as an eye's view; the render shape and height left as they are)
+        VrShot shot = vr_pairs ? (VrShot){0} : frame_shot(present, w, h);
         copy_eye(cb, image, fmt, w, h, shot.valid && shot.eye == 1 ? 1 : 0, &shot);
     }
     pthread_mutex_unlock(&g_lock);
@@ -450,13 +458,37 @@ static int g_wait_gpu = -1;
 static void hook_frame_submitted(void) {
     vr_draw_shot_submitted();
     if (g_wait_gpu > 0 && (g_held[0] || g_held[1]) && g_queue) {
+        // (a barrier after everything on the queue so far - the frame just submitted - and a fence on it, waited for
+        // outside the queue lock: the headset thread and the game's other submits aren't held up meanwhile)
+        static VkCommandPool pool;
+        static VkCommandBuffer wcb;
+        static VkFence fence;
         static double total;
         static unsigned n;
         struct timespec a, b;
         clock_gettime(CLOCK_MONOTONIC, &a);
-        vr_api->queue_lock();
-        vkQueueWaitIdle(g_queue);
-        vr_api->queue_unlock();
+        if (!pool) {
+            VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g_qfam};
+            VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, VK_NULL_HANDLE, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            if (vkCreateCommandPool(g_dev, &pi, NULL, &pool) != VK_SUCCESS) pool = VK_NULL_HANDLE;
+            ai.commandPool = pool;
+            if (pool && (vkAllocateCommandBuffers(g_dev, &ai, &wcb) != VK_SUCCESS || vkCreateFence(g_dev, &fi, NULL, &fence) != VK_SUCCESS))
+                g_wait_gpu = 0, VLOG("wait_gpu: no command buffer / fence - off\n");
+        }
+        if (pool && wcb && fence) {
+            VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            vkResetCommandBuffer(wcb, 0);
+            vkBeginCommandBuffer(wcb, &bi);
+            VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+            vkCmdPipelineBarrier(wcb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            vkEndCommandBuffer(wcb);
+            VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &wcb};
+            vr_api->queue_lock();
+            VkResult r = vkQueueSubmit(g_queue, 1, &si, fence);
+            vr_api->queue_unlock();
+            if (r == VK_SUCCESS) vkWaitForFences(g_dev, 1, &fence, VK_TRUE, 250000000ull), vkResetFences(g_dev, 1, &fence);
+        }
         clock_gettime(CLOCK_MONOTONIC, &b);
         total += (double)(b.tv_sec - a.tv_sec) * 1e3 + (double)(b.tv_nsec - a.tv_nsec) * 1e-6;
         if (++n == 600) VLOG("wait_gpu: %.2f ms a frame waited for the GPU\n", total / n), total = 0, n = 0;
@@ -465,7 +497,9 @@ static void hook_frame_submitted(void) {
     for (int i = 0; i < 2; i++)
         if (g_held[i]) {
             Eye *e = &g_eye[i];
+            vr_api->queue_lock();
             XR_OK(xrReleaseSwapchainImage(e->sc, NULL));
+            vr_api->queue_unlock();
             e->pending = e->waited = false;
             e->ready = true;
             e->shown = g_held_shot[i];
@@ -582,8 +616,8 @@ static void *xr_thread(void *arg) {
         if (!XR_OK(xrWaitFrame(g_session, &fw, &fs))) { struct timespec ts = {0, 10000000}; nanosleep(&ts, NULL); continue; }
         if (g_camera) locate_views(fs.predictedDisplayTime + (XrTime)((g_predict_ms >= 0 ? g_predict_ms : g_auto_predict_ms) * 1e6));
         XrFrameBeginInfo fb = {XR_TYPE_FRAME_BEGIN_INFO};
+        pthread_mutex_lock(&g_lock);  // (g_lock, then the queue: the render thread takes them in this order too)
         vr_api->queue_lock();
-        pthread_mutex_lock(&g_lock);
         XrResult br = xrBeginFrame(g_session, &fb);
         XrCompositionLayerProjection proj = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
@@ -624,8 +658,8 @@ static void *xr_thread(void *arg) {
                  (unsigned long long)g_n_proj, (unsigned long long)g_n_quad, (unsigned long long)g_n_copied);
         XrFrameEndInfo fe = {XR_TYPE_FRAME_END_INFO, NULL, fs.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE, nl, layers};
         if (XR_SUCCEEDED(br)) XR_OK(xrEndFrame(g_session, &fe));
-        pthread_mutex_unlock(&g_lock);
         vr_api->queue_unlock();
+        pthread_mutex_unlock(&g_lock);
     }
     return NULL;
 }
