@@ -118,6 +118,12 @@ typedef struct {
     float hand_avel[2][3], hand_dir[2][3], trigger[2];  // (turning rad/s; where the hand points: the grip's -z; trigger)
     float feet[3];                // (the player's, from the game)
 } VrThrowIn;
+// The belt's party balls: slot k at BELT_A0 - BELT_STEP k degrees from straight ahead (toward the dominant side),
+// BELT_R m out, BELT_DROP m below the eyes (real balls are ~12 cm across: 34 degrees at 0.22 m keeps them apart)
+#define BELT_A0 85.0f
+#define BELT_STEP 34.0f
+#define BELT_R 0.22f
+#define BELT_DROP 0.62f
 void vr_throw_install(uint64_t title_id);
 bool vr_throw_head(float head[3], float fwd[3]);  // (throw.c: the head in the game's world, its level forward)
 void vr_realball_install(uint64_t title_id);       // (realball.c: the game's own balls placed in the world - Arceus)

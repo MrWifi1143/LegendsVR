@@ -194,7 +194,7 @@ bool vr_throw_stick(int h, float x) {
 }
 
 // The belt's party balls as the game's own (realball.c, belt_balls = real): each slot's place as vr_belt_balls draws
-// it (0.62 m below the eyes, 0.2 m out, 30 degrees apart from your dominant side) in the game's world, the ball it
+// it (BELT_* in vrmod.h: below the eyes, out, apart from your dominant side) in the game's world, the ball it
 // was caught in, hidden while that ball is in your hand
 static uint16_t caught_item(int ball);
 static uint32_t selected_item(void);
@@ -208,9 +208,9 @@ static void belt_real(const VrThrowIn *in, float m) {
     uint16_t item[7];
     bool vis[7];
     for (int k = 0; k < 6; k++) {  // (slots 0..5: the party's balls on the belt)
-        float th = (75.0f - 30.0f * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
-        for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * cf + rt[i] * cr) * 0.2f * m;
-        pos[k][1] -= 0.62f * m;
+        float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
+        for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * cf + rt[i] * cr) * BELT_R * m;
+        pos[k][1] -= BELT_DROP * m;
         int sp, fm, ball = 28;
         bool sh;
         item[k] = k < np ? (vr_party_mon(k, &sp, &fm, &sh, &ball) && caught_item(ball) ? caught_item(ball) : 1710) : 0;
@@ -270,8 +270,8 @@ void vr_throw_update(const VrThrowIn *in) {
         bool grabbed = grip && s->prev_grip <= 0.6f;  // (squeezed now - not a grip held while passing by)
         s->prev_grip = in->grip[h];
         float speed = tlen(v) / m;
-        // the party balls: around your waist 0.62 m below your eyes, 0.2 m out, from your dominant side (party 1) across the
-        // front to the other (party 6), 30 degrees apart - one for each Pokemon in the party
+        // the party balls: around your waist BELT_DROP below your eyes, BELT_R out, from your dominant side (party 1) across the
+        // front to the other (party 6), BELT_STEP degrees apart - one for each Pokemon in the party
         T3 up = t3(in->up), fw = t3(in->forward);
         T3 rt = {fw.y * up.z - fw.z * up.y, fw.z * up.x - fw.x * up.z, fw.x * up.y - fw.y * up.x};  // (right: forward x up)
         float sd = g_dom ? 1.0f : -1.0f;
@@ -284,10 +284,10 @@ void vr_throw_update(const VrThrowIn *in) {
             pthread_mutex_unlock(&g_lock);
         }
         for (int k = 0; k < nparty && ctl_ready(); k++) {
-            float th = (75.0f - 30.0f * (float)k) * 3.14159265f / 180.0f;
-            float cf = cosf(th) * 0.2f, cr = sinf(th) * 0.2f * sd;
-            T3 b = {in->head[0] + (-up.x * 0.62f + fw.x * cf + rt.x * cr) * m, in->head[1] + (-up.y * 0.62f + fw.y * cf + rt.y * cr) * m,
-                    in->head[2] + (-up.z * 0.62f + fw.z * cf + rt.z * cr) * m};
+            float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f;
+            float cf = cosf(th) * BELT_R, cr = sinf(th) * BELT_R * sd;
+            T3 b = {in->head[0] + (-up.x * BELT_DROP + fw.x * cf + rt.x * cr) * m, in->head[1] + (-up.y * BELT_DROP + fw.y * cf + rt.y * cr) * m,
+                    in->head[2] + (-up.z * BELT_DROP + fw.z * cf + rt.z * cr) * m};
             float d = tlen(tsub(p, b)) / m;
             if (d < best) best = d, near_slot = k;
         }
@@ -633,7 +633,7 @@ static void qrot3(const float q[4], const float v[3], float o[3]) {
 int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
     if (!g_on || !g_hooked) return 0;
     int n = 0;
-    // (the head's level forward, its right; the belt as in vr_throw_update - 0.62 m below the eyes, 0.2 m out)
+    // (the head's level forward, its right; the belt as in vr_throw_update - BELT_* in vrmod.h)
     float f0[3] = {0, 0, -1}, fw[3];
     qrot3(s->head.q, f0, fw);
     fw[1] = 0;
@@ -646,10 +646,10 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         bool taken = false;
         for (int h = 0; h < 2; h++) taken |= g_hand[h].state == HOLDING && g_hand[h].kind == K_POKE && g_hand[h].slot == k;
         if (taken) continue;  // (in your hand: drawn there)
-        float th = (75.0f - 30.0f * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
+        float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
         VrBall *b = &out[n++];
-        for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * 0.2f;
-        b->p[1] -= 0.62f;
+        for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * BELT_R;
+        b->p[1] -= BELT_DROP;
         b->up[0] = 0, b->up[1] = 1, b->up[2] = 0;
         {   // (turned so its back - the paint's side - faces your head: its button away from you)
             float dx = b->p[0] - s->head.p[0], dz = b->p[2] - s->head.p[2], dl = sqrtf(dx * dx + dz * dz);

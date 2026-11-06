@@ -405,8 +405,8 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     float hip[3] = {hp[0] + 0.25f, hp[1] - 0.75f, hp[2] + 0.05f}, out[3] = {hp[0] + 0.40f, hp[1] - 0.40f, hp[2] - 0.75f};
                     const char *tg = getenv("LEGENDSVR_TEST_GRAB");  // (slot<k>: party ball k (1..6); shoulder: over the right one)
                     if (tg && !strncmp(tg, "slot", 4)) {
-                        float th = (75.0f - 30.0f * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
-                        hip[0] = hp[0] + sinf(th) * 0.2f, hip[1] = hp[1] - 0.62f, hip[2] = hp[2] - cosf(th) * 0.2f;
+                        float th = (BELT_A0 - BELT_STEP * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
+                        hip[0] = hp[0] + sinf(th) * BELT_R, hip[1] = hp[1] - BELT_DROP, hip[2] = hp[2] - cosf(th) * BELT_R;
                     } else if (tg && !strcmp(tg, "shoulder")) hip[0] = hp[0] + 0.15f, hip[1] = hp[1] + 0.05f, hip[2] = hp[2] + 0.18f;
                     float u = k < 40 ? 1.0f : k < 70 ? 1.0f : k < 80 ? (float)(k - 70) / 10.0f : 1.0f;
                     const float *from = k < 70 ? hv.hand[h].p : hip;
@@ -436,8 +436,8 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     float hip[3] = {hp[0] + 0.25f, hp[1] - 0.75f, hp[2] + 0.05f}, fwd[3] = {hp[0] + 0.2f, hp[1] - 0.3f, hp[2] - 0.45f};
                     const char *tg = getenv("LEGENDSVR_TEST_GRAB");
                     if (tg && !strncmp(tg, "slot", 4)) {
-                        float th = (75.0f - 30.0f * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
-                        hip[0] = hp[0] + sinf(th) * 0.2f, hip[1] = hp[1] - 0.62f, hip[2] = hp[2] - cosf(th) * 0.2f;
+                        float th = (BELT_A0 - BELT_STEP * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
+                        hip[0] = hp[0] + sinf(th) * BELT_R, hip[1] = hp[1] - BELT_DROP, hip[2] = hp[2] - cosf(th) * BELT_R;
                     }
                     float u = k < 40 ? 0 : k < 60 ? (float)(k - 40) / 20.0f : 1.0f;
                     if (k < 40) for (int i = 0; i < 3; i++) hv.hand[h].p[i] += (hip[i] - hv.hand[h].p[i]) * (float)k / 40.0f;
