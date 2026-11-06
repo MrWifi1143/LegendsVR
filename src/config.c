@@ -53,6 +53,8 @@ static const char k_template[] =
     "# hide_head = 1\n"
     "# degrees the chest may turn toward your view (0: never)\n"
     "# body_turn = 70\n"
+    "# the game's interface in first person, x the eye's width (1: edge to edge - its corners at the lenses' rim)\n"
+    "# hud_scale = 0.6\n"
     "# body = arms: 0 keeps the body where the game has it when you lean or step (1: it leans and steps under your head)\n"
     "# body_follow = 1\n"
     "# your hands' distance from your head x this (1: where your hands really are; 0: scaled to the character's...\n"

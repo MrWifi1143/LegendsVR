@@ -1,5 +1,3 @@
-// LegendsVR's copy of the recomp's runtime/plugin.h (LZ&A Recomp, LARECOMP_PLUGIN_ABI 8), without the recomp's own side:
-// the interface a recomp implements to load this mod. Keep it in step with the recomp's; another recomp can implement it.
 // Runtime plugins: optional shared libraries loaded at startup, for mods that need code rather than files (the VR mod,
 // https://github.com/MrWifi1143/LegendsVR). Loaded from LARECOMP_PLUGINS (paths separated by ':') and from
 // <data root>/plugins/*.so (minus the ones switched off on the start screen's Mods page: larecomp.ini plugins_off);
@@ -11,9 +9,10 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define LARECOMP_PLUGIN_ABI 8  // (2: set_pad, set_render_height; 3: ldn_relay_*; 4: guest_call, data_root, present_count,
+#define LARECOMP_PLUGIN_ABI 9  // (2: set_pad, set_render_height; 3: ldn_relay_*; 4: guest_call, data_root, present_count,
                                 // hooks.game_frame; 5: watch, watch_reset, hooks.game_start; 6: set_stereo, hooks.frame_eye,
-                                // hooks.stereo_cbuf; 7: set_render_shape; 8: set_overlay_parallax - a plugin checks abi first)
+                                // hooks.stereo_cbuf; 7: set_render_shape; 8: set_overlay_parallax; 9: set_overlay_scale -
+                                // a plugin checks abi first)
 
 struct Cpu;  // runtime/cpu.h: the guest registers - x[0..30] at byte 0 (8 each), sp at 256, v[0..31] at 512 (16 each)
 
@@ -75,6 +74,11 @@ typedef struct {
     // pixels to the left: drawn the same in both eyes it sits at infinity, behind everything; a VR mod gives it the
     // disparity of a distance (its eyes' separation x the image's focal length / the distance). 0: none.
     void (*set_overlay_parallax)(float pixels);
+    // ---- ABI 9
+    // In another shape than 16:9 (set_render_shape) the game's interface goes in a centred 16:9 box as wide as the image:
+    // in a VR eye that box spans the whole field of view, its edges at the lenses' rim. This scales it about the image's
+    // centre (0.2 .. 1; 1 or 0: as wide as the image). Takes effect at the next frame.
+    void (*set_overlay_scale)(float scale);
 } LarecompPluginApi;
 
 typedef struct {
@@ -111,3 +115,29 @@ typedef struct {
 
 typedef int (*LarecompPluginInitFn)(const LarecompPluginApi *api, LarecompPluginHooks *hooks);
 
+// ---- runtime side (runtime/plugin.c)
+void plugins_load(void);
+int plugins_files(char (*names)[64], int max);       // plugins/'s files, on or off (the start screen's list)
+bool plugin_opt_in(const char *name);                 // off until switched on (ini plugins_on): the Steam relay
+bool plugin_enabled(const char *name);                // as the ini has it (plugins_on / plugins_off)
+void plugins_choose(char (*names)[64], const bool *on, int n);  // the start screen's choice -> the ini lists
+bool plugin_listed(const char *list, const char *name);  // name in a comma-separated list (ini plugins_off)
+int plugins_count(void);
+uint32_t plugins_vk_instance_extensions(const char **out, uint32_t max);
+VkPhysicalDevice plugins_vk_physical_device(VkInstance instance);
+uint32_t plugins_vk_device_extensions(VkPhysicalDevice pd, const char **out, uint32_t max);
+void plugins_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev, uint32_t qfam, VkQueue queue);
+void plugins_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h);
+void plugins_window_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h);  // (the menu / keyboard up)
+void plugins_frame_submitted(void);
+void plugins_frame_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h, int eye);
+int plugins_stereo_cbuf(int stage, uint64_t addr, uint32_t size, const void *in, void *out);
+extern volatile int g_plugin_stereo;  // api.set_stereo (the renderer: nvn/vulkan/exec.c vk_stereo_render)
+extern volatile float g_plugin_overlay_px;  // api.set_overlay_parallax (exec.c draw_)
+void plugins_game_frame(uint64_t frame);
+void plugins_game_start(void);
+void plugins_shutdown(void);
+extern volatile int g_plugins_cbuf;  // some plugin wants cbuf_bound
+void plugins_cbuf_bound(int stage, uint64_t addr, uint32_t size);
+void vk_queue_lock(void);
+void vk_queue_unlock(void);

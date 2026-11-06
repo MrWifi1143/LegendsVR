@@ -302,6 +302,16 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
             VLOG("render shape %.3f (%s)\n", want, cine ? "16:9 for the screen" : "the eye's");
         }
     }
+    // the game's interface size in first person (plugin interface 9): its 16:9 box as wide as the eye's image spans
+    // the whole field of view, the dialogue's line at the lenses' rim - LEGENDSVR_HUD_SCALE of it, about the middle
+    if (shot.valid && vr_api->abi >= 9 && vr_api->set_overlay_scale) {
+        static float want = -1;
+        if (want < 0) {
+            want = getenv("LEGENDSVR_HUD_SCALE") ? (float)atof(getenv("LEGENDSVR_HUD_SCALE")) : 0.6f;
+            vr_api->set_overlay_scale(want);
+            VLOG("interface: %.2f of the eye's width (hud_scale)\n", want);
+        }
+    }
     // the 2D overlay's depth (plugin interface 8): drawn alike in both eyes it would sit at infinity, behind everything -
     // eye 1's is moved by the disparity of LEGENDSVR_HUD_DEPTH meters (the eyes' separation x the image's focal length)
     if (shot.valid && shot.pair && shot.rx > 0 && vr_api->abi >= 8 && vr_api->set_overlay_parallax) {
