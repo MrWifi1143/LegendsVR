@@ -65,7 +65,31 @@ typedef struct {
     XrSwapchainImageVulkanKHR img[8];
     bool ready;    // an image released: something to show
     VrShot shown;  // what that image was drawn with (not valid: a cinema-mode image)
+    bool pending, waited;  // (an image acquired - and waited for - not released yet: kept for the next frame)
+    uint32_t pidx;
 } Eye;
+// LEGENDSVR_SWAP_WAIT_MS (100): how long the game's render thread may wait for the compositor to give an eye's image
+// back. Shorter (2): a frame whose images aren't free yet isn't handed to the headset - both eyes skipped together, the
+// game not held up (the headset shows the last pair); the acquired image is kept for the next frame
+static int64_t g_swap_wait_ns = 100000000;
+static bool eye_get(Eye *e, uint32_t *idx) {
+    if (!e->pending) {
+        if (!XR_SUCCEEDED(xrAcquireSwapchainImage(e->sc, NULL, &e->pidx))) return false;
+        e->pending = true, e->waited = false;
+    }
+    if (!e->waited) {
+        XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, g_swap_wait_ns};
+        XrResult r = xrWaitSwapchainImage(e->sc, &wi);
+        if (r != XR_SUCCESS) {  // (XR_TIMEOUT_EXPIRED: not free yet - tried again next frame)
+            static unsigned skipped;
+            if (++skipped % 300 == 1) VLOG("swapchain: an image not free in time - %u frames not handed over so far\n", skipped);
+            return false;
+        }
+        e->waited = true;
+    }
+    *idx = e->pidx;
+    return true;
+}
 static Eye g_eye[2];
 static bool g_held[2];  // an eye's image acquired and copied this frame, released after the frame's submit
 static VrShot g_held_shot[2];
@@ -218,6 +242,7 @@ static VkFormat srgb_of(VkFormat f) {
 
 static bool make_swapchain(Eye *e, VkFormat src_fmt, uint32_t w, uint32_t h) {
     if (e->sc) { xrDestroySwapchain(e->sc); e->sc = XR_NULL_HANDLE; e->ready = false; }
+    e->pending = e->waited = false;
     uint32_t nf = 0;
     int64_t fmts[64];
     if (!XR_OK(xrEnumerateSwapchainFormats(g_session, 64, &nf, fmts))) return false;
@@ -342,9 +367,7 @@ static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w
     uint32_t idx;
     struct timespec ta, tb;
     clock_gettime(CLOCK_MONOTONIC, &ta);
-    if (!XR_OK(xrAcquireSwapchainImage(e->sc, NULL, &idx))) return;
-    XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, 100000000};  // 100 ms
-    if (!XR_OK(xrWaitSwapchainImage(e->sc, &wi))) { xrReleaseSwapchainImage(e->sc, NULL); return; }
+    if (!eye_get(e, &idx)) return;
     {   // (how long the game's render thread waited for the compositor to give an image back: logged every 600 copies)
         clock_gettime(CLOCK_MONOTONIC, &tb);
         static double sum, worst;
@@ -390,12 +413,21 @@ static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t
 // Stereo pairs (api.set_stereo): each presented frame's eye 0 (as the game drew it), then eye 1 (the recomp's second
 // run of it with eye 1's view: camera.c vr_camera_stereo_cbuf) - both go to the compositor together
 static VrShot g_pair_shot;
+static bool g_pair_skip;  // (this frame's pair not handed over: eye 1's image wasn't free)
 static void hook_frame_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h, int eye) {
     pthread_mutex_lock(&g_lock);
     if (eye == 0) {
         uint64_t present = ++vr_present_count;
         g_pair_shot = g_running ? frame_shot(present, w, h) : (VrShot){0};
-        if (g_running) copy_eye(cb, image, fmt, w, h, 0, &g_pair_shot);
+        // (a pair: both eyes' images free, or neither eye handed over - never one eye a frame ahead of the other)
+        Eye *e1 = &g_eye[1];
+        uint32_t i1;
+        if (g_running && g_pair_shot.valid && g_pair_shot.pair && e1->sc && e1->w == w && e1->h == h && e1->src_fmt == fmt &&
+            !g_held[1] && !eye_get(e1, &i1))
+            g_pair_shot.pair = false, g_pair_skip = true;
+        else g_pair_skip = false;
+        if (g_running && !g_pair_skip) copy_eye(cb, image, fmt, w, h, 0, &g_pair_shot);
+        if (!g_held[0]) g_pair_shot.pair = false;  // (eye 0's image wasn't free: eye 1 isn't handed over alone either)
     } else if (g_running && g_pair_shot.valid && g_pair_shot.pair) {
         VrShot s1 = g_pair_shot;
         s1.eye = 1, s1.pose = s1.pose1, s1.fov = s1.fov1;
@@ -428,6 +460,7 @@ static void hook_frame_submitted(void) {
         if (g_held[i]) {
             Eye *e = &g_eye[i];
             XR_OK(xrReleaseSwapchainImage(e->sc, NULL));
+            e->pending = e->waited = false;
             e->ready = true;
             e->shown = g_held_shot[i];
             g_held[i] = false;
@@ -606,6 +639,7 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     if (e && !strcmp(e, "0")) return 1;
     if ((e = getenv("LEGENDSVR_SCREEN_M"))) g_screen_w = (float)atof(e);
     if ((e = getenv("LEGENDSVR_WAIT_GPU"))) g_wait_gpu = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_SWAP_WAIT_MS")) && atof(e) >= 0) g_swap_wait_ns = (int64_t)(atof(e) * 1e6);
     if ((e = getenv("LEGENDSVR_DISTANCE_M"))) g_distance = (float)atof(e);
     if ((e = getenv("LEGENDSVR_LATENCY"))) g_latency = (unsigned)atoi(e), g_fixed_latency = true;
     if ((e = getenv("LEGENDSVR_PREDICT_MS"))) g_predict_ms = (float)atof(e);
