@@ -699,7 +699,7 @@ static float arm_auto(float H, float ts, const float eo[3]) {
 // - Moving with the stick (or the character moving at all) blends back to the game's walk and run in 0.25 s (the planted
 //   feet carried along with the character); stopping blends in the same way, the feet planted where the game's are
 //   (the game's leg is the IK's target at the blend's start: no pop), then settling steps (in the first 2 s, a foot off
-//   its place by a third of the step threshold) put them a shoulder width apart.
+//   its place by a fifth of the step threshold) put them a shoulder width apart.
 static struct {
     float w;          // (the stance's share, linear: 0 the game's animation, 1 ours - eased where used)
     bool planted;
@@ -829,7 +829,10 @@ static float stance_begin(Pose *ps, const float *wm, const VrBody *vb, const Leg
     if (len(hf) > 1e-3f) hf = norm(hf);
     if (vb->hand_valid[0] && vb->hand_valid[1]) {
         V3 hm = level(sub(mul(add(at3(vb->hand[0]), at3(vb->hand[1])), 0.5f), at3(vb->head)));
-        if (len(hm) > 0.15f * vb->scale) hf = add(hf, mul(norm(hm), 2.0f));  // (the hands weigh more: looking over a shoulder, the chest stays with them)
+        // (the hands weigh more - looking over a shoulder, the chest stays with them - when they're held ahead of the
+        // hips: hands behind your back don't turn you round)
+        V3 hip_f = g_lg.planted ? v3(sinf(g_st.hy), 0, cosf(g_st.hy)) : level(Z);
+        if (len(hm) > 0.15f * vb->scale && len(hip_f) > 1e-4f && dot(norm(hm), norm(hip_f)) > 0.3f) hf = add(hf, mul(norm(hm), 2.0f));
     }
     float psi_b = len(hf) > 1e-3f ? atan2f(hf.x, hf.z) : psi_m;
     if (!g_lg.planted) g_st.hy = psi_m;
@@ -1001,8 +1004,8 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
         V3 C = mul(add(G[0], G[1]), 0.5f);
         float drift = len(sub(B, C)), turn = fabsf(remainderf(g_st.hy - atan2f(sinf(g_st.fy[0]) + sinf(g_st.fy[1]), cosf(g_st.fy[0]) + cosf(g_st.fy[1])), 6.2831853f));
         float e0 = len(sub(spot[0], G[0])), e1 = len(sub(spot[1], G[1]));
-        // (and settling: in the first 2 s, a foot 0.35 off its place - after stopping, the game's stride)
-        if (drift > thr || turn > 40 * DEG || fmaxf(e0, e1) > (g_st.since < 2.0f ? 0.35f : 0.9f) * thr) {
+        // (and settling: in the first 2 s, a foot 0.2 off its place - after stopping, the game's stride)
+        if (drift > thr || turn > 40 * DEG || fmaxf(e0, e1) > (g_st.since < 2.0f ? 0.2f : 0.9f) * thr) {
             // the one farther from its place (about as far: the one that didn't step last)
             int h = fabsf(e0 - e1) < 0.2f * fmaxf(e0, e1) ? 1 - g_st.last : e0 > e1 ? 0 : 1;
             g_lg.stepping = h, g_st.st = 0, g_st.sf = g_st.g[h], g_st.stt = TO_W(spot[h]), g_st.yf = g_st.fy[h], g_st.yt = g_st.hy;
