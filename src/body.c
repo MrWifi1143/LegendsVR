@@ -176,7 +176,7 @@ static void turn_bone(float *b, const M3 *r, V3 p) {
 
 // The posing of one call: the bones (a copy), their parents, which bone has each body slot
 #define MAXB 512
-#define MAXS 64  // (palette slots looked at: the body's)
+#define MAXS 128  // (palette slots looked at: the body's - 0..73 - and what follows)
 typedef struct {
     int n;
     float *b;                 // n x 16
@@ -256,22 +256,32 @@ static void follow_copies(Pose *ps, const float *orig) {
 // The joints (palette slots) the posing needs, per game
 enum { S_SPINE, S_NECK, S_HEAD, S_ARM_01, S_ARM_02 = S_ARM_01 + 2, S_HAND = S_ARM_02 + 2, S_HAND_ROLL = S_HAND + 2,
        S_ARM_02_ROLL = S_HAND_ROLL + 2, S_COUNT = S_ARM_02_ROLL + 2 };  // (the arms' as [left, right])
+// ... and the legs': the waist (the hips: the legs and the spine hang from it), the spine's first joint, then thigh, knee
+// (the shin), foot (the ankle), toe (the ball of the foot) - left, right
+enum { G_WAIST, G_SPINE1, G_THIGH, G_KNEE = G_THIGH + 2, G_FOOT = G_KNEE + 2, G_TOE = G_FOOT + 2, G_COUNT = G_TOE + 2 };
 typedef struct {
     uint64_t title, skel_update, maker;
     uint32_t parents_off, bones_off, world_off;  // (in the skeleton)
     int slot[S_COUNT];
     int attach[2];  // (the hands' attach joints' palette slots, left, right: what the character holds sits there)
     int uroll[2];   // (the upper arms' twist joints, arm_01_roll, left, right)
+    int leg[G_COUNT];
 } Game;
 static const Game k_games[] = {
     // Legends: Arceus: spine_02, neck, head; arm_01, arm_02, hand, hand_roll, arm_02_roll (left, right) - the trskl's
     {0x01001F5010DFA000ull, 0x7002a6ba60ull, 0x70029c983cull, 0x100, 0x2a8, 0x410,
-     {3, 5, 7, 10, 36, 11, 37, 12, 38, 30, 56, 32, 58}, {29, 55}, {33, 59}},  // (left/right_attach_on; _off 28 / 54 at the same place)
+     {3, 5, 7, 10, 36, 11, 37, 12, 38, 30, 56, 32, 58}, {29, 55}, {33, 59},  // (left/right_attach_on; _off 28 / 54 at the same place)
+     // (the legs: the waist 1 (the spine 2, 3 and the hips 62, 63 hang from it), thigh 64 / 69, knee 65 / 70, foot 66 / 71,
+     // toe 67 / 72 - by where each sits in the bind pose; 68 / 73 sit on the knees, children of them)
+     {1, 2, 64, 69, 65, 70, 66, 71, 67, 72}},
     // Legends Z-A: the right arm's are one further than the left's (35 is its collarbone, as 7 the left's): checked by
     // where each sits in the bind pose (the right arm had been posed a joint too high: collarbone, upper arm, forearm
     // as upper arm, forearm, hand)
     {0x0100F43008C44000ull, 0x700188e920ull, 0x7000e79680ull, 0xb0, 0x1b0, 0x280,
-     {2, 4, 6, 8, 36, 9, 37, 10, 38, 31, 59, 30, 58}, {28, 56}, {34, 61}},  // (left/right_attach)
+     {2, 4, 6, 8, 36, 9, 37, 10, 38, 31, 59, 30, 58}, {28, 56}, {34, 61},  // (left/right_attach)
+     // (the legs: the waist 0 (the spine 1, 2 and the hips 62 hang from it), thigh 63 / 69, knee 64 / 70, foot 65 / 71, toe
+     // 66 / 72; 67 / 73 on the knees, 68 / 74 on the thighs)
+     {0, 1, 63, 69, 64, 70, 65, 71, 66, 72}},
 };
 static const Game *g_game;
 
@@ -295,6 +305,7 @@ static V3 bind_pos(const Pose *ps, int bone) {
 }
 
 static int bone_at(const Pose *ps, int s) { return ps->slot_bone[g_game->slot[s]]; }  // (-1: none)
+static int leg_at(const Pose *ps, int s) { int k = g_game->leg[s]; return k >= 0 && k < MAXS ? ps->slot_bone[k] : -1; }
 
 // The angle r turns about the unit axis u (the twist of a swing-twist split: r's quaternion's part along u)
 static float twist_about(const M3 *r, V3 u) {
@@ -576,6 +587,8 @@ static bool g_still_upper = true;
 static void set_bone(float *b, const M3 *r, V3 p);
 static int finger_root(Pose *ps, int b);
 static void ik_check(Pose *ps, const float *orig, int pi, const char *name);
+static void leg_check(Pose *ps, const float *orig, int pi, const char *name);
+static void leg_track(Pose *ps, const float *wm, int pi);
 static void skel_cache(Pose *ps);
 static Chest chest_of(Pose *ps);
 static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const M3 *now, const VrFingers *fg, V3 *pos, M3 *rot);
@@ -745,8 +758,10 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
         const char *nm = "live";
         bool measure = false;
         int pi = vr_sweep_pose(vr_present_count, &nm, &measure);
-        if (pi >= 0 && measure && pi != done) done = pi, ik_check(ps, orig, pi, nm);
-        else if (pi < 0 && every > 0 && vr_present_count >= last + (uint64_t)every) last = vr_present_count, ik_check(ps, orig, -1, nm);
+        leg_track(ps, wm, pi >= 0 ? pi : (int)(last / (uint64_t)(every > 0 ? every : 1)));
+        if (pi >= 0 && measure && pi != done) done = pi, ik_check(ps, orig, pi, nm), leg_check(ps, orig, pi, nm);
+        else if (pi < 0 && every > 0 && vr_present_count >= last + (uint64_t)every)
+            last = vr_present_count, ik_check(ps, orig, -1, nm), leg_check(ps, orig, -1, nm);
     }
     // first person: the head and all on it (hair, hat, face: hanging from it, or copies of its bones and what hangs
     // from those) folded into the neck
@@ -1216,6 +1231,136 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
     if (wother > 0.01f) VLOG("ikcheck pose=%d name=%s other stretch=%.1f@%d\n", pi, name, wother * 100, wob);
 }
 
+// ---- The legs' check (with the IK check: the sweep's pose at its end, or every LEGENDSVR_IK_CHECK presents): the drawn
+// legs and hips against the bind pose, a human's limits and the ground (the model's origin: it stands on it), one
+// "legcheck" line per leg and one for the body. Angles in degrees, lengths in the character's cm:
+//   flex     the knee's bend (0 straight); kbend: its bend's axis off the anatomical hinge (the bind's thigh x ahead, carried
+//            by the thigh: 0 bends as a knee does, 180 backwards, 90 sideways)
+//   ktw      the shin's twist about itself relative to the thigh, from the bind's; kover: where the knee points (the
+//            thigh's ahead) off where the toes point, level
+//   dorsi    the ankle: the shin tipped toward the toes from the bind's (dorsiflexion; - plantar flexion); evert: sideways
+//   heel     the foot's pitch, toes down (the heel lifted) +; ftilt: its roll (the sole off level, sideways)
+//   fy       the foot's lowest of ankle and ball over where they are in the bind pose standing on the ground (0: on it,
+//            -: in it); fyg: the game's own pose's the same (its ground at the feet); slide: the most a planted foot
+//            moved in one frame (world, cm) since the pose began; stretch: the legs' bones' lengths off the bind's, %
+//   body: hipline: the hip joints' line off level (+ left up); hpitch: the pelvis tipped forward from the bind's; lean:
+//         the neck over the feet's middle off upright; spine: the neck over the pelvis off upright; headoff: the head
+//         joint off the pelvis, level; bal: the middle of pelvis and head off the feet's middle, level; w: the stance's
+//         share (0: the game's animation); steps: the feet's steps since the pose began
+static struct {
+    float w;          // (the stance's share, eased: 0 the game's animation, 1 ours)
+    bool planted;
+    int stepping;     // (the foot stepping: -1 none)
+    int steps;
+    float heel[2];    // (each heel's lift, radians)
+} g_lg = {0, false, -1, 0, {0, 0}};
+static struct { bool have; V3 prev[2]; float max[2]; int pose, steps0; } g_slide = {false, {{0, 0, 0}, {0, 0, 0}}, {0, 0}, -2, 0};
+static V3 to_world(const float *wm, V3 p) {
+    return add(at3(wm + 12), add(mul(at3(wm), p.x), add(mul(at3(wm + 4), p.y), mul(at3(wm + 8), p.z))));
+}
+// each frame: how far each planted foot's ankle moved since the last (world, the character's cm)
+static void leg_track(Pose *ps, const float *wm, int pi) {
+    int fl = leg_at(ps, G_FOOT), fr = leg_at(ps, G_FOOT + 1);
+    if (fl < 0 || fr < 0) return;
+    if (pi != g_slide.pose) g_slide.pose = pi, g_slide.max[0] = g_slide.max[1] = 0, g_slide.steps0 = g_lg.steps;
+    float sc = len(at3(wm));
+    for (int h = 0; h < 2; h++) {
+        V3 p = to_world(wm, bpos(ps, h ? fr : fl));
+        bool planted = g_lg.stepping != h && (g_lg.w <= 0 || g_lg.w >= 0.999f);
+        if (g_slide.have && planted && sc > 1e-4f) {
+            float d = len(sub(p, g_slide.prev[h])) / sc * 100;
+            if (d < 50 && d > g_slide.max[h]) g_slide.max[h] = d;  // (over half a metre: a teleport, not a slide)
+        }
+        g_slide.prev[h] = p;
+    }
+    g_slide.have = true;
+}
+static float contact_cm(const Pose *ps, const float *b, int foot, int toe) {  // (the foot's lowest point over its standing bind place)
+    float a = (b[foot * 16 + 13] - bind_pos(ps, foot).y) * 100;
+    if (toe >= 0) a = fminf(a, (b[toe * 16 + 13] - bind_pos(ps, toe).y) * 100);
+    return a;
+}
+static void leg_check(Pose *ps, const float *orig, int pi, const char *name) {
+    int wb = leg_at(ps, G_WAIST), neck = bone_at(ps, S_NECK), head = bone_at(ps, S_HEAD);
+    if (wb < 0 || neck < 0) return;
+    V3 up = v3(0, 1, 0), fb = g_sk.fb;
+    V3 mid = v3(0, 0, 0);
+    int nf = 0;
+    for (int h = 0; h < 2; h++) {
+        char sc = h == 0 ? 'L' : 'R';
+        int t = leg_at(ps, G_THIGH + h), k = leg_at(ps, G_KNEE + h), f = leg_at(ps, G_FOOT + h), toe = leg_at(ps, G_TOE + h);
+        if (t < 0 || k < 0 || f < 0) { VLOG("legcheck pose=%d name=%s side=%c off\n", pi, name, sc); continue; }
+        V3 H = bpos(ps, t), K = bpos(ps, k), A = bpos(ps, f);
+        mid = add(mid, A), nf++;
+        V3 tb = norm(sub(bind_pos(ps, k), bind_pos(ps, t))), sb = norm(sub(bind_pos(ps, f), bind_pos(ps, k)));
+        V3 th = sub(K, H), sh = sub(A, K);
+        float flex = angle_deg(th, sh), kbend = -1;
+        M3 rt = rel_now(ps, t), rf = rel_now(ps, f);
+        V3 hinge = m3v(&rt, norm(cross(fb, tb))), n = cross(th, sh);
+        if (flex > 8 && len(n) > 1e-6f) kbend = angle_deg(n, hinge);
+        float ktw = twist_rel(ps, k, t, sb);
+        // where the knee points (the thigh's ahead) and the toes (the foot's ball from the ankle, as in the bind), level
+        V3 kf = m3v(&rt, fb), ff = toe >= 0 ? m3v(&rf, norm(sub(bind_pos(ps, toe), bind_pos(ps, f)))) : m3v(&rf, fb);
+        V3 kfl = v3(kf.x, 0, kf.z), ffl = v3(ff.x, 0, ff.z);
+        float kover = len(kfl) > 0.2f && len(ffl) > 0.2f ? angle_deg(kfl, ffl) : -1;
+        // the ankle: the shin (ankle to knee) as the foot sees it, against the bind's
+        M3 rft = m3_t(&rf);
+        V3 s_now = m3v(&rft, norm(sub(K, A))), s_b = norm(sub(bind_pos(ps, k), bind_pos(ps, f)));
+        float dorsi = (asinf(fminf(fmaxf(dot(s_now, fb), -1), 1)) - asinf(fminf(fmaxf(dot(s_b, fb), -1), 1))) * 57.29578f;
+        V3 sx = v3(1, 0, 0);
+        float evert = (asinf(fminf(fmaxf(dot(s_now, sx), -1), 1)) - asinf(fminf(fmaxf(dot(s_b, sx), -1), 1))) * 57.29578f * (h ? -1.0f : 1.0f);
+        // the foot's pitch (toes down +) and roll, from the bind's: its ahead and its left as now
+        V3 fa = toe >= 0 ? norm(sub(bind_pos(ps, toe), bind_pos(ps, f))) : fb, fa_now = m3v(&rf, fa), fl_now = m3v(&rf, sx);
+        float heel = (asinf(fminf(fmaxf(-fa_now.y, -1), 1)) - asinf(fminf(fmaxf(-fa.y, -1), 1))) * 57.29578f;
+        float ftilt = asinf(fminf(fmaxf(fl_now.y, -1), 1)) * 57.29578f;
+        float fy = contact_cm(ps, ps->b, f, toe), fyg = contact_cm(ps, orig, f, toe);
+        float st = fmaxf(fabsf(len(th) / fmaxf(len(sub(bind_pos(ps, k), bind_pos(ps, t))), 1e-4f) - 1),
+                         fabsf(len(sh) / fmaxf(len(sub(bind_pos(ps, f), bind_pos(ps, k))), 1e-4f) - 1)) * 100;
+        if (toe >= 0) st = fmaxf(st, fabsf(len(sub(bpos(ps, toe), A)) / fmaxf(len(sub(bind_pos(ps, toe), bind_pos(ps, f))), 1e-4f) - 1) * 100);
+        bool stepping = g_lg.stepping == h;
+        char fl[160] = "";
+        size_t o = 0;
+#define FLAG(c, s) do { if (c) o += (size_t)snprintf(fl + o, sizeof fl - o, "%s%s", o ? "," : "", s); } while (0)
+        FLAG(st > 1, "STRETCH");
+        FLAG(kbend > 120, "KNEE_BACK");
+        FLAG(kbend > 35 && kbend <= 120, "KNEE_SIDE");
+        FLAG(flex > 150, "KNEE_FOLD");
+        FLAG(fabsf(ktw) > 20, "KNEE_TWIST");
+        FLAG(flex > 15 && kover > 30, "KNEE_OUT");
+        FLAG(dorsi > 40 || dorsi < -50 || fabsf(evert) > 20, "ANKLE");
+        FLAG(fy < -1.5f, "SINK");
+        FLAG(!stepping && fy > 2.0f, "FLOAT");
+        FLAG(!stepping && fabsf(ftilt) > 10, "FOOT_TILT");
+        FLAG(g_slide.max[h] > 0.5f, "SLIDE");
+#undef FLAG
+        VLOG("legcheck pose=%d name=%s side=%c flex=%.0f kbend=%.0f ktw=%+.0f kover=%.0f dorsi=%+.0f evert=%+.0f heel=%+.0f ftilt=%+.0f "
+             "fy=%+.1f fyg=%+.1f slide=%.2f stretch=%.1f%s flags=%s\n", pi, name, sc, flex, kbend, ktw, kover, dorsi, evert, heel, ftilt,
+             fy, fyg, g_slide.max[h], st, stepping ? " stepping" : "", o ? fl : "-");
+    }
+    if (nf < 2) return;
+    mid = mul(mid, 0.5f);
+    int tl = leg_at(ps, G_THIGH), tr = leg_at(ps, G_THIGH + 1);
+    V3 hl = sub(bpos(ps, tl), bpos(ps, tr));
+    float hipline = asinf(fminf(fmaxf(hl.y / fmaxf(len(hl), 1e-4f), -1), 1)) * 57.29578f;
+    M3 rw = rel_now(ps, wb);
+    V3 wf = m3v(&rw, fb);
+    float hpitch = -asinf(fminf(fmaxf(wf.y, -1), 1)) * 57.29578f;
+    V3 P = bpos(ps, wb), N = bpos(ps, neck), Hd = head >= 0 ? bpos(ps, head) : N;
+    float lean = angle_deg(sub(N, mid), up), spine = angle_deg(sub(N, P), up);
+    V3 ho = sub(Hd, P), bo = sub(mul(add(P, Hd), 0.5f), mid);
+    float headoff = len(v3(ho.x, 0, ho.z)) * 100, bal = len(v3(bo.x, 0, bo.z)) * 100;
+    char fl[80] = "";
+    size_t o = 0;
+#define FLAG(c, s) do { if (c) o += (size_t)snprintf(fl + o, sizeof fl - o, "%s%s", o ? "," : "", s); } while (0)
+    FLAG(fabsf(hipline) > 6, "HIPS_TILT");
+    FLAG(spine > 40, "SPINE_BENT");
+    FLAG(lean > 35, "LEANING");
+    FLAG(g_lg.stepping < 0 && bal > 30, "OFF_BALANCE");
+#undef FLAG
+    VLOG("legcheck pose=%d name=%s body hipline=%+.1f hpitch=%+.1f lean=%.1f spine=%.1f headoff=%.1f bal=%.1f w=%.2f steps=%d flags=%s\n", pi,
+         name, hipline, hpitch, lean, spine, headoff, bal, g_lg.w, g_lg.steps - g_slide.steps0, o ? fl : "-");
+}
+
 // Posing: the skeleton being posed on each thread (its update's x0)
 static __thread uint64_t t_skel;
 #define XREG(c, i) (((uint64_t *)(c))[i])
@@ -1299,6 +1444,19 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
         VLOG("skel: skeleton %llx, %d bones, %d body slots: spine %d neck %d head %d arm %d hand %d\n", (unsigned long long)sk, n, ns,
              ps.slot_bone[g_game->slot[S_SPINE]], ps.slot_bone[g_game->slot[S_NECK]], ps.slot_bone[g_game->slot[S_HEAD]],
              ps.slot_bone[g_game->slot[S_ARM_01]], ps.slot_bone[g_game->slot[S_HAND]]);
+    }
+    if (getenv("LEGENDSVR_SKEL_LOG") && vr_present_count % 900 == 2) {  // (research: the body's joints - slot, bone, parent's slot, bind and now)
+        const float *gb = (const float *)(uintptr_t)XREG(c, 2);
+        for (int s2 = 0; s2 < MAXS; s2++) {
+            int b = ps.slot_bone[s2];
+            if (b < 0) continue;
+            int p = ps.parent[b], psl = -1, nch = 0;
+            for (int s3 = 0; s3 < MAXS; s3++) if (p >= 0 && ps.slot_bone[s3] == p) psl = s3;
+            for (int i = 0; i < n; i++) nch += ps.parent[i] == b;
+            V3 bp2 = bind_pos(&ps, b);
+            VLOG("skelslot %d bone %d parent %d (slot %d) children %d bind %.3f %.3f %.3f now %.3f %.3f %.3f\n", s2, b, p, psl, nch, bp2.x, bp2.y,
+                 bp2.z, gb[b * 16 + 12], gb[b * 16 + 13], gb[b * 16 + 14]);
+        }
     }
     bool posed[2] = {false, false};  // (the hands put at the controllers: their sockets known)
     if (getenv("LEGENDSVR_TEST_BIND")) {  // (research: the whole skeleton in its bind pose - the mesh as modelled)

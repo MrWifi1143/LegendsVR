@@ -416,22 +416,22 @@ static void cull_set(uint64_t self, V3 eye, V3 X, V3 Y, V3 Z) {
 
 // The IK pose sweep (LEGENDSVR_TEST_POSES=<file>[@<present>]: tests without a headset - the upper body seen from
 // outside): from that present on (default 2400), made-up hands and head go through the file's poses, one line each -
-//     <name> <left> <right> <head pitch> <head yaw> <lean across> <lean ahead> <crouch>
+//     <name> <left> <right> <head pitch> <head yaw> <lean across> <lean ahead> <crouch> [<head roll>]
 // a hand "-" (no controller) or "x y z yaw pitch roll": the grip from your eyes (meters: +x right, +y up, -z ahead) and
 // its turn (degrees: yaw left, pitch up, roll about where it points - identity: pointing ahead, the palm facing in);
-// the head's turn in degrees, the lean and the crouch in meters. Each pose is held LEGENDSVR_TEST_POSE_SETTLE presents
+// the head's turn in degrees (the roll: + tips it to the left), the lean and the crouch in meters. Each pose is held LEGENDSVR_TEST_POSE_SETTLE presents
 // (default 24; body.c checks the posed skeleton at its end: LEGENDSVR_TEST_POSES's "ikcheck" lines), then shown from
 // each view of LEGENDSVR_TEST_POSE_VIEWS (default eye,front,left,right,back,above) LEGENDSVR_TEST_POSE_HOLD presents
 // each (default 16), the headset's eye 0 written in each to legendsvr_pose_<pose>_<view>.ppm (draw.c). The
 // views other than the eye look at the chest from 0.8 character eye heights away (in the frame of the game camera: front
-// = before the character).
-enum { SV_EYE, SV_FRONT, SV_LEFT, SV_RIGHT, SV_BACK, SV_ABOVE, SV_N };
-static const char *const k_view_name[SV_N] = {"eye", "front", "left", "right", "back", "above"};
+// = before the character); LEGENDSVR_TEST_POSE_FRAME=body: at the hips from 1.3 - the whole body, the feet too.
+enum { SV_EYE, SV_FRONT, SV_LEFT, SV_RIGHT, SV_BACK, SV_ABOVE, SV_DOWN, SV_N };  // (down: the eye looking 55 degrees lower)
+static const char *const k_view_name[SV_N] = {"eye", "front", "left", "right", "back", "above", "down"};
 typedef struct {
     char name[48];
     bool hand[2];
     float p[2][3], e[2][3];  // (the grips' places and turns: yaw, pitch, roll)
-    float pitch, yaw, lean[2], crouch;
+    float pitch, yaw, lean[2], crouch, roll;
 } SweepPose;
 static struct {
     int n, settle, hold, nview, view[SV_N];
@@ -470,6 +470,7 @@ static void sweep_load(const char *spec) {
         if (!ok || k + 5 > nt) { VLOG("pose sweep: line for %s not understood\n", t[0]); continue; }
         sp->pitch = (float)atof(t[k]), sp->yaw = (float)atof(t[k + 1]);
         sp->lean[0] = (float)atof(t[k + 2]), sp->lean[1] = (float)atof(t[k + 3]), sp->crouch = (float)atof(t[k + 4]);
+        sp->roll = k + 5 < nt ? (float)atof(t[k + 5]) : 0;
         g_sw.n++;
     }
     fclose(f);
@@ -514,7 +515,7 @@ int vr_sweep_pose(uint64_t present, const char **name, bool *measure) {
 bool vr_sweep_outside(uint64_t present) {
     int pi, vi, off;
     if (vr_menu_test_view() > 0) return true;
-    return sweep_at(present, &pi, &vi, &off) && g_sw.view[vi < 0 ? 0 : vi] != SV_EYE;
+    return sweep_at(present, &pi, &vi, &off) && g_sw.view[vi < 0 ? 0 : vi] != SV_EYE && g_sw.view[vi < 0 ? 0 : vi] != SV_DOWN;
 }
 // draw.c: a shot due at this present (the first from 6 presents into each view's hold on, while the image drawn - of a
 // setup 2-3 presents old - is still that view's: a slow headset frame can skip a few presents): its file name
@@ -621,7 +622,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (g_first && sweep_at(present, &pi, &vi, &off)) {
             sp = &g_sw.p[pi], sview = g_sw.view[vi < 0 ? 0 : vi], sw_head = view_origin();
             tlo[0] = sp->lean[0], tlo[1] = -sp->crouch, tlo[2] = -sp->lean[1];
-            float e[3] = {sp->yaw, sp->pitch, 0};
+            float e[3] = {sp->yaw, sp->pitch, sp->roll};
             euler_q(e, s.pose.q);
             s.pose.p[0] = sw_head.x + tlo[0], s.pose.p[1] = sw_head.y + tlo[1], s.pose.p[2] = sw_head.z + tlo[2];
         }
@@ -917,14 +918,20 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (have < 0) have = getenv("LEGENDSVR_TEST_CAM") && sscanf(getenv("LEGENDSVR_TEST_CAM"), "%f,%f,%f", &off[0], &off[1], &off[2]) == 3;
         if (have) { V3 o = mul(TO_WORLD(v3(off[0], off[1], off[2])), g_scale); eye = add(eye, o), g_test_cam = o; }
     }
-    if (sview != SV_EYE) {  // (the sweep's outside views - or the menu test's: looking at the chest from around the character)
+    if (sview == SV_DOWN) {  // (the sweep's eye looking down at the body - the picture only: the head's turn the body follows stays)
+        float c = cosf(55.0f * 3.14159265f / 180.0f), sn = sinf(55.0f * 3.14159265f / 180.0f);
+        V3 y2 = sub(mul(Y, c), mul(Z, sn)), z2 = add(mul(Y, sn), mul(Z, c));
+        Y = y2, Z = z2;
+    } else if (sview != SV_EYE) {  // (the sweep's outside views - or the menu test's: looking at the chest from around the character)
         static const float dir[SV_N][3] = {{0, 0, 0}, {0, 0.12f, -1}, {-1, 0.12f, 0}, {1, 0.12f, 0}, {0, 0.2f, 1}, {0.2f, 1, -0.45f}};
         float ch = vr_body_eye_height();  // (the character's eyes over its feet, world units)
         if (ch <= 0) ch = 1.3f * g_scale;
         V3 hj = dot(joint, joint) > 0 ? joint : head_world;
-        V3 tgt = sub(hj, mul(Yb, 0.28f * ch));
+        static int whole = -1;
+        if (whole < 0) whole = getenv("LEGENDSVR_TEST_POSE_FRAME") && !strcmp(getenv("LEGENDSVR_TEST_POSE_FRAME"), "body");
+        V3 tgt = sub(hj, mul(Yb, (whole ? 0.52f : 0.28f) * ch));
         V3 d = norm(TO_WORLD(v3(dir[sview][0], dir[sview][1], dir[sview][2])));
-        V3 pos = add(tgt, mul(d, 0.8f * ch));
+        V3 pos = add(tgt, mul(d, (whole ? 1.3f : 0.8f) * ch));
         V3 up = sview == SV_ABOVE ? mul(Zb, -1.0f) : Yb;  // (from above: the character's ahead up the picture)
         Z = norm(sub(pos, tgt)), X = norm(cross(up, Z)), Y = cross(Z, X), eye = pos;
     }
@@ -936,7 +943,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         memcpy(view1, m, sizeof m);
     }
 #undef TO_WORLD
-    if (first && sview == SV_EYE) g_test_eye_feet = (eye.y - feet.y) / g_scale;
+    if (first && (sview == SV_EYE || sview == SV_DOWN)) g_test_eye_feet = (eye.y - feet.y) / g_scale;
     cam[0] = eye.x, cam[1] = eye.y, cam[2] = eye.z;
     cam[4] = X.x, cam[8] = X.y, cam[12] = X.z;
     cam[5] = Y.x, cam[9] = Y.y, cam[13] = Y.z;
