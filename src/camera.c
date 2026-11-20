@@ -577,6 +577,9 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     else if (k < 70) memcpy(hv.hand[h].p, hip, 12);
                     else for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hip[i] + (out[i] - hip[i]) * fminf(u, 1.0f);
                     hv.fingers[h].grip = k >= 40 && k < 80 ? 1.0f : 0.0f;
+                    // (LEGENDSVR_TEST_HOLD=1: the grip kept - the ball held out where the swing ended, never thrown:
+                    // with LEGENDSVR_TEST_AHEAD a metre before your eyes, past where the character's arm reaches)
+                    if (getenv("LEGENDSVR_TEST_HOLD") && k >= 40) hv.fingers[h].grip = 1.0f;
                     if (getenv("LEGENDSVR_TEST_DROP") && k >= 40) {  // (the ball carried slowly to before your chest, held still,
                         // let go there - a drop; then down to it on the ground and a grip: picked up)
                         float front[3] = {hp[0] + 0.15f, hp[1] - 0.35f, hp[2] - 0.40f};
@@ -681,6 +684,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 ti.grip[h] = hv.fingers[h].grip, ti.trigger[h] = hv.fingers[h].trigger;
                 V3 dw = TO_WORLD(qrot(hv.hand[h].q, v3(0, 0, -1)));
                 ti.hand_dir[h][0] = dw.x, ti.hand_dir[h][1] = dw.y, ti.hand_dir[h][2] = dw.z;
+                memcpy(ti.hand_rot[h], b.hand_rot[h], sizeof ti.hand_rot[h]);
                 if (hv.avel_valid[h]) {
                     V3 aw = TO_WORLD(v3(hv.hand_avel[h][0], hv.hand_avel[h][1], hv.hand_avel[h][2]));
                     ti.avel_valid[h] = true, ti.hand_avel[h][0] = aw.x, ti.hand_avel[h][1] = aw.y, ti.hand_avel[h][2] = aw.z;

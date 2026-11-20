@@ -7,6 +7,7 @@
 // BC7 in Tegra block-linear layout: unswizzled here, uploaded as BC7 sRGB), read from the game's RomFS once (romfs.c vr_game_file).
 //
 // LEGENDSVR_SC_SHOT=<present>: that present's eye 0 as the headset gets it (with the balls) to <game>/legendsvr_eye.ppm
+// (several, <a>,<b>,...: each to legendsvr_eye_<a>.ppm ...; each the first present at or after it)
 // (a test: the desktop window and the recomp's shots show the game's image only).
 #include <math.h>
 #include <stdio.h>
@@ -504,23 +505,40 @@ static VkBuffer g_rb;
 static VkDeviceMemory g_rbm;
 static uint32_t g_rbw, g_rbh;
 static bool g_rb_pending;
+static long g_shot_at;  // (the present being written; several shots (LEGENDSVR_SC_SHOT=<a>,<b>,..): legendsvr_eye_<a>.ppm...)
+static int g_nshots;
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present) {
-    static long want = -1;
-    if (want < 0) want = getenv("LEGENDSVR_SC_SHOT") ? atol(getenv("LEGENDSVR_SC_SHOT")) : 0;
-    if (!want || (long)present != want || g_rb || !g_dev) return;
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    if (vkCreateBuffer(g_dev, &bi, NULL, &g_rb) != VK_SUCCESS) return;
-    VkMemoryRequirements mr;
-    vkGetBufferMemoryRequirements(g_dev, g_rb, &mr);
-    VkPhysicalDeviceMemoryProperties mp;
-    vkGetPhysicalDeviceMemoryProperties(g_pd, &mp);
-    uint32_t t = 0;
-    for (; t < mp.memoryTypeCount; t++)
-        if ((mr.memoryTypeBits >> t & 1) && (mp.memoryTypes[t].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
-                                                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) break;
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, t};
-    if (t == mp.memoryTypeCount || vkAllocateMemory(g_dev, &ai, NULL, &g_rbm) != VK_SUCCESS) return;
-    vkBindBufferMemory(g_dev, g_rb, g_rbm, 0);
+    static long want[16];
+    static int nwant = -1, next;
+    if (nwant < 0) {
+        nwant = 0;
+        for (const char *e = getenv("LEGENDSVR_SC_SHOT"); e && *e && nwant < 16;) {
+            char *end;
+            long v = strtol(e, &end, 10);
+            if (end == e) break;
+            if (v > 0) want[nwant++] = v;
+            e = *end == ',' ? end + 1 : end;
+        }
+        g_nshots = nwant;
+    }
+    if (next >= nwant || (long)present < want[next] || g_rb_pending || !g_dev) return;  // (the first present at or after it)
+    if (g_rb && (g_rbw != w || g_rbh != h)) return;
+    g_shot_at = want[next++];
+    if (!g_rb) {
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        if (vkCreateBuffer(g_dev, &bi, NULL, &g_rb) != VK_SUCCESS) return;
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(g_dev, g_rb, &mr);
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(g_pd, &mp);
+        uint32_t t = 0;
+        for (; t < mp.memoryTypeCount; t++)
+            if ((mr.memoryTypeBits >> t & 1) && (mp.memoryTypes[t].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                                                    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) break;
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, t};
+        if (t == mp.memoryTypeCount || vkAllocateMemory(g_dev, &ai, NULL, &g_rbm) != VK_SUCCESS) { vkDestroyBuffer(g_dev, g_rb, NULL), g_rb = VK_NULL_HANDLE; return; }
+        vkBindBufferMemory(g_dev, g_rb, g_rbm, 0);
+    }
     VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
                               VK_QUEUE_FAMILY_IGNORED, dst, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -542,7 +560,8 @@ void vr_draw_shot_submitted(void) {  // (the frame's commands submitted: wait fo
     if (vkMapMemory(g_dev, g_rbm, 0, VK_WHOLE_SIZE, 0, &m) != VK_SUCCESS) return;
     char path[1100];
     const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : NULL;
-    snprintf(path, sizeof path, "%s/legendsvr_eye.ppm", root && *root ? root : ".");
+    if (g_nshots > 1) snprintf(path, sizeof path, "%s/legendsvr_eye_%ld.ppm", root && *root ? root : ".", g_shot_at);
+    else snprintf(path, sizeof path, "%s/legendsvr_eye.ppm", root && *root ? root : ".");
     FILE *f = fopen(path, "wb");
     if (f) {
         fprintf(f, "P6\n%u %u\n255\n", g_rbw, g_rbh);

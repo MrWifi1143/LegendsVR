@@ -120,6 +120,7 @@ typedef struct {
     float hand[2][3], hand_vel[2][3], grip[2];
     bool avel_valid[2];
     float hand_avel[2][3], hand_dir[2][3], trigger[2];  // (turning rad/s; where the hand points: the grip's -z; trigger)
+    float hand_rot[2][9];         // (the grips' x, y, z axes, world: the ball's socket is given in them)
     float feet[3];                // (the player's, from the game)
 } VrThrowIn;
 // The belt's party balls: slot k at BELT_A0 - BELT_STEP k degrees from straight ahead (toward the dominant side),
@@ -141,6 +142,7 @@ bool vr_realball_release(int slot, const float v[3], int tag);  // (that slot's 
 int vr_realball_pick(const float p[3], float r);  // (a let-go ball within r of p taken back: its tag, -1 none)
 bool vr_realball_take(float pos[3], float vel[3]);     // (the let-go ball's place and velocity now, it hidden: the game's thrown one takes over)  // (n balls at pos[i]: item ids, shown - or NULL)
 bool vr_realball_on(void);
+void vr_realball_drawn_offset(float off[3]);  // (realball.c: an Arceus ball is drawn at its body's place + this)
 bool vr_realball_is(uint64_t ball);
 void vr_throw_update(const VrThrowIn *in);
 uint64_t vr_throw_buttons(void);  // (input.c: the game's buttons the belt holds)
@@ -177,5 +179,9 @@ uint64_t vr_player_body(void);
 void vr_body_set(const VrBody *b);
 // body.c -> camera.c: the player character's head joint as last drawn (world), its forward and up; false: not known
 bool vr_body_head(float p[3], float fwd[3], float up[3]);
+// body.c -> throw.c: where a ball held in hand h sits - the hand's attach joint as drawn - from that controller's grip pose
+// (meters, along its x, y, z axes), and k: your meters per unit of the character's model (its sizes as you see them);
+// false: not known (no posed hand lately: the ball goes by the controller)
+bool vr_body_socket(int h, float rel[3], float *k);
 bool vr_body_facing(float f[3]);
 bool vr_in_event(void);  // (camera.c: a cutscene, a talk or a battle runs - whatever is shown for it)  // (body.c: where the player's body faces, level, world)

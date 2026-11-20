@@ -206,6 +206,18 @@ bool vr_throw_stick(int h, float x) {
     return true;
 }
 
+// Where the ball in hand h sits (world): in the drawn hand's attach joint (body.c's socket - in the fingers even when the
+// arm can't reach your hand), else 3.5 cm ahead of the controller's grip
+static void hand_ball(const VrThrowIn *in, int h, float out[3]) {
+    float m = in->scale > 0 ? in->scale : 1, rel[3];
+    if (vr_body_socket(h, rel, NULL)) {
+        for (int i = 0; i < 3; i++)
+            out[i] = in->hand[h][i] + (in->hand_rot[h][i] * rel[0] + in->hand_rot[h][3 + i] * rel[1] + in->hand_rot[h][6 + i] * rel[2]) * m;
+        return;
+    }
+    for (int i = 0; i < 3; i++) out[i] = in->hand[h][i] + in->hand_dir[h][i] * 0.035f * m;
+}
+
 // The belt's party balls as the game's own (realball.c, belt_balls = real): each slot's place as vr_belt_balls draws
 // it (BELT_* in vrmod.h: below the eyes, out, apart from your dominant side) in the game's world, the ball it
 // was caught in, hidden while that ball is in your hand
@@ -246,7 +258,7 @@ static void belt_real(const VrThrowIn *in, float m) {
         pthread_mutex_unlock(&g_lock);
         if (waiting && hh < 0) item[6] = 0;
     }
-    for (int i = 0; i < 3; i++) pos[6][i] = in->hand[hp][i] + in->hand_dir[hp][i] * 0.035f * m;
+    hand_ball(in, hp, pos[6]);  // (in the drawn hand's fingers)
     if (!in->hand_valid[hp])  // (that hand not tracked: kept by you, hidden - not dragged to the world's origin)
         for (int i = 0; i < 3; i++) pos[6][i] = in->head[i] - in->up[i] * 0.5f * m;
     vis[6] = hh >= 0;
@@ -434,7 +446,9 @@ void vr_throw_update(const VrThrowIn *in) {
                     g_pending.armed = true, g_pending.until = in->present + 45;
                     g_pending.dir = (T3){recent_v.x / l, recent_v.y / l, recent_v.z / l};
                     g_pending.scale = fminf(fmaxf(recent / 4.0f, 0.5f), 1.5f);
-                    g_pending.hand = p, g_pending.have_hand = true, g_pending.rel_t = mono_s(), g_pending.exact = false;
+                    float bp[3];  // (the ball leaves from where it's drawn: the hand's socket)
+                    hand_ball(in, h, bp);
+                    g_pending.hand = t3(bp), g_pending.have_hand = true, g_pending.rel_t = mono_s(), g_pending.exact = false;
                     s->released = true;
                     VLOG("belt: let go at %.1f m/s - thrown from your hand\n", recent);
                 }
@@ -459,7 +473,9 @@ void vr_throw_update(const VrThrowIn *in) {
                 g_pending.armed = true, g_pending.until = in->present + 45;
                 g_pending.dir = (T3){s->best_v.x / l, s->best_v.y / l, s->best_v.z / l};
                 g_pending.scale = fminf(fmaxf(s->best_speed / 4.0f, 0.6f), 1.4f);
-                g_pending.hand = p, g_pending.have_hand = true;  // (where the hand is now: the ball starts there - Z-A)
+                float bp[3];  // (where the ball in the hand is now: it starts there - Z-A)
+                hand_ball(in, h, bp);
+                g_pending.hand = t3(bp), g_pending.have_hand = true;
             }
             pthread_mutex_unlock(&g_lock);
             if (in->present > s->t_state + 45) s->state = IDLE;
@@ -545,6 +561,9 @@ static int launch_hook(struct Cpu *c, uint64_t addr) {
         float gs = sqrtf(p[8] * p[8] + p[9] * p[9] + p[10] * p[10]) * scale, dt = fminf((float)(mono_s() - rel), 0.4f);
         hp.x += dir.x * gs * dt, hp.y += dir.y * gs * dt - 0.5f * 9.8f * dt * dt, hp.z += dir.z * gs * dt;
     }
+    float dof[3];  // (the launch takes the body's place: the ball is drawn this far from it - drawn at the hand's socket)
+    vr_realball_drawn_offset(dof);
+    hp.x -= dof[0], hp.y -= dof[1], hp.z -= dof[2];
     T3 off = {hp.x - p[0], hp.y - p[1], hp.z - p[2]};
     if (tlen(off) > 6.0f) { VLOG("belt: the ball starts where the game has it (the hand %.2f m away)\n", tlen(off)); return 0; }
     p[0] = hp.x, p[1] = hp.y, p[2] = hp.z;
@@ -777,7 +796,9 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
     for (int h = 0; h < 2 && n < max; h++) {  // (a ball in hand: in the palm, its button ahead)
         if (g_hand[h].state != HOLDING || !s->hand_ok[h] || (vr_realball_on() && !g_za)) continue;
         VrBall *b = &out[n++];
-        float off[3] = {0, 0, -0.035f}, o[3], fwd[3] = {0, 0, -1}, upv[3] = {0, 1, 0};
+        // (in the drawn hand's attach joint - body.c's socket, from the controller - else 3.5 cm ahead of the grip)
+        float off[3] = {0, 0, -0.035f}, o[3], fwd[3] = {0, 0, -1}, upv[3] = {0, 1, 0}, k = 0;
+        bool sock = vr_body_socket(h, off, &k);
         qrot3(s->hand[h].q, off, o);
         qrot3(s->hand[h].q, fwd, b->face);
         qrot3(s->hand[h].q, upv, b->up);
@@ -791,6 +812,9 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         if (g_hand[h].kind == K_POKE && vr_party_mon(g_hand[h].slot, &b->species, &b->form, &sh, &ball)) b->shiny = sh, b->model = caught_model(ball);
         if (b->model < 0 && g_hand[h].kind != K_BALL) b->model = g_za ? 14 : ball_model(1710);
         b->r = b->model >= 0 ? 0.05f : 0.037f;
+        // (in the hand's socket: the size the game's own ball is in that hand - a radius of 3.8 cm for Z-A's balls,
+        // 5.3 for Arceus', in the model's units - so the fingers closed around it show past it)
+        if (sock && k > 0.3f && k < 3.0f) b->r = (g_za ? 0.038f : 0.053f) * k;
         kind_color(item, b->top);
         b->highlight = 0;
     }

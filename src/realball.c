@@ -70,6 +70,19 @@ static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 static bool gp(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull; }
 static uint64_t rd64(uint64_t a) { return *(const uint64_t *)(uintptr_t)a; }
 
+// Where a ball is DRAWN: not at its body's place (the transform getter's) but (0.083, 0.083, 0.083) from it - the ball
+// object's +0x620 is always that, every kind, still or moving (found 2026-11-19: a ball steered to the hand's attach
+// joint was drawn 14 cm off it, up and aside, as the belt's balls had always been). The balls are placed by that.
+#define RB_DRAWN 0x620
+static float g_doff[3] = {0.0833f, 0.0833f, 0.0833f};
+static void drawn_off(uint64_t ball, const float p[3]) {  // (the offset read again from a ball: kept if it looks right)
+    const float *f = (const float *)(uintptr_t)(ball + RB_DRAWN);
+    float o[3] = {f[0] - p[0], f[1] - p[1], f[2] - p[2]};
+    if (isfinite(o[0]) && isfinite(o[1]) && isfinite(o[2]) && fabsf(o[0]) < 0.2f && fabsf(o[1]) < 0.2f && fabsf(o[2]) < 0.2f)
+        memcpy(g_doff, o, sizeof o);
+}
+void vr_realball_drawn_offset(float off[3]) { memcpy(off, g_doff, sizeof g_doff); }  // (Arceus: drawn = body + this)
+
 bool vr_realball_on(void) { return g_on && g_belt; }  // (the belt's balls are real)
 bool vr_realball_is(uint64_t ball) {  // (one of ours - the belt's throw takes no notice of them)
     if (!g_on || !ball) return false;  // (g_on: the test's balls count too)
@@ -102,7 +115,7 @@ int vr_realball_pick(const float p[3], float r) {
     pthread_mutex_lock(&g_lk);
     for (int i = 0; i < RB_FREE && tag < 0; i++) {
         if (!g_free[i].ball || !g_free[i].have || g_free[i].t < 0) continue;
-        float dx = g_free[i].pos[0] - p[0], dy = g_free[i].pos[1] - p[1], dz = g_free[i].pos[2] - p[2];
+        float dx = g_free[i].pos[0] + g_doff[0] - p[0], dy = g_free[i].pos[1] + g_doff[1] - p[1], dz = g_free[i].pos[2] + g_doff[2] - p[2];
         float sp = fabsf(g_free[i].vel[0]) + fabsf(g_free[i].vel[1]) + fabsf(g_free[i].vel[2]);
         if (dx * dx + dy * dy + dz * dz < r * r && sp < 3.0f) tag = g_free[i].tag, hide_later(g_free[i].ball), g_free[i].t = -1e9;
     }
@@ -310,7 +323,9 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
         memcpy(c, save, sizeof save);
         if (!isfinite(p[0])) return 0;
         double now = now_s();
-        float ground = vr_throw_feet_y(), r = 0.06f, v[3];
+        drawn_off(ball, p);
+        // (on the ground: the ball as drawn - its middle (body + the offset) a radius over the player's feet' height)
+        float ground = vr_throw_feet_y() - g_doff[1], r = 0.055f, v[3];
         pthread_mutex_lock(&g_lk);
         if (g_free[f].ball != ball) { pthread_mutex_unlock(&g_lk); return 0; }
         if (steps == 0) memcpy(g_free[f].v, v0, 12), g_free[f].last = now, g_free[f].rest = false;
@@ -354,7 +369,13 @@ static int vel_hook(struct Cpu *c, uint64_t addr) {
         *(uint8_t *)(uintptr_t)(body + 0x3f0) = 1;
     }
     const float dt = 1.0f / 60, k_gain = 0.3f;
+    drawn_off(ball, p);
+    for (int i = 0; i < 3; i++) p[i] += g_doff[i];  // (the place it's drawn at is steered to the target)
     for (int i = 0; i < 3; i++) q[i] = vff[i] + (tg[i] - p[i]) / dt * k_gain + (i == 1 ? 9.8f * dt : 0);
+    static uint64_t logged;  // (LEGENDSVR_SOCKET_LOG: the ball in hand (slot 6) - where it is from where it's wanted)
+    if (k == 6 && getenv("LEGENDSVR_SOCKET_LOG") && vr_present_count >= logged + 120)
+        logged = vr_present_count, VLOG("realball: the hand's ball at %.3f %.3f %.3f, %.3f m from its place\n", p[0], p[1], p[2],
+                                        sqrtf((tg[0] - p[0]) * (tg[0] - p[0]) + (tg[1] - p[1]) * (tg[1] - p[1]) + (tg[2] - p[2]) * (tg[2] - p[2])));
     return 0;  // (the setter runs with it)
 }
 

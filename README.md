@@ -132,6 +132,10 @@ script running (never in free roam) and the battle updater (only while a battle 
   (gone 8 s after it stops). A throw also throws the game's own ball, for the catch or the send-out: it takes over from
   yours where yours has got to, as fast, about 0.2 s later - one ball the whole way. `throw_on = swing`: the old trigger
   (a fast swing throws). A ball you dropped can be picked up again: squeeze the grip with your hand on it.
+- **In your character's fingers:** a ball you hold sits in the drawn hand's attach joint - the joint under each hand
+  where the game itself puts what the character holds (`attach_on` in Arceus, `attach` in Z-A; the balls' models are
+  centered on it) - its fingers closed around it. Where the arm can't reach your hand (`body = arms`), the ball stays
+  in the hand it's drawn in rather than out at the controller, and a throw or a drop starts it from there.
 - **Calling it back:** grab its ball again, point it ahead, hold the trigger and flick your wrist back.
 - **An empty ball over your shoulder:** reach over your dominant hand's shoulder and squeeze; while you hold it, flick that
   hand's stick sideways for the next / last kind of ball (the stick doesn't snap turn then; the ball in your hand takes
@@ -140,7 +144,9 @@ script running (never in free roam) and the battle updater (only while a battle 
 
 **Real balls (Arceus, the default):** the belt's party balls and the ball in your hand are the game's own Poké Balls -
 real objects in the world, lit and shadowed like everything else, each the kind its Pokémon was caught in (no items are
-used). `belt_balls = drawn`: drawn over the image instead (no throwing physics then).
+used). `belt_balls = drawn`: drawn over the image instead (no throwing physics then). (A real ball is drawn 8.3 cm off its
+physics body along x, y and z - the ball object's +0x620; the balls are placed by where they're drawn, since 2026-11-19:
+before, the belt's balls and the one in hand showed 14 cm up and aside of their places.)
 
 The ball starts at your hand (`LEGENDSVR_HAND_START=0`: from the
 game's hand). In Legends Z-A the same belt: your party's balls (their Pokémon picked on the party bar), the empty ball
@@ -239,7 +245,7 @@ XR_RUNTIME_JSON=<monado>/build/openxr_monado-dev.json XRT_COMPOSITOR_NULL=1 LARE
 Test switches: `LEGENDSVR_TEST_NOHEAD=1` (ignore the head pose: the simulated one wobbles),
 `LEGENDSVR_TEST_YAW=<deg>`, `LEGENDSVR_TEST_FOV=<deg>`, `LEGENDSVR_TEST_STEP=<present>` (turn 45° from then:
 latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame drew), `LEGENDSVR_LOG_EYES=<present>`,
-`LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_SNAP=<present>` (one snap turn right then), `LEGENDSVR_TEST_CURL=1` (the made-up hands close and open), `LEGENDSVR_TEST_JOINTS=1` (the hand-tracking bends checked on a made-up hand), `LEGENDSVR_TEST_TRACK=1` (a made-up tracked hand through the whole tracking path), `LEGENDSVR_TEST_CAM=x,y,z` (the picture drawn from there, meters in the character's frame, -z ahead: a mirror to see the body, with `LEGENDSVR_TEST_YAW=165`), `LEGENDSVR_TEST_ONEHAND=0|1`, `LEGENDSVR_TEST_REACH=1` (the made-up hands through reach poses: high, wide, low, crossed, far, close), `LEGENDSVR_TEST_IPD=<k>` (the eyes k times as far apart: eye 1's artifacts show), `LEGENDSVR_TEST_THROW=<present>` (a made-up belt throw: the right hand to the hip, a grip, a swing ahead and right), `LEGENDSVR_TEST_BIND=1` (the player in its bind pose), `LEGENDSVR_SKEL_LOG=1`, `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
+`LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_SNAP=<present>` (one snap turn right then), `LEGENDSVR_TEST_CURL=1` (the made-up hands close and open), `LEGENDSVR_TEST_JOINTS=1` (the hand-tracking bends checked on a made-up hand), `LEGENDSVR_TEST_TRACK=1` (a made-up tracked hand through the whole tracking path), `LEGENDSVR_TEST_CAM=x,y,z` (the picture drawn from there, meters in the character's frame, -z ahead: a mirror to see the body, with `LEGENDSVR_TEST_YAW=165`), `LEGENDSVR_TEST_ONEHAND=0|1`, `LEGENDSVR_TEST_REACH=1` (the made-up hands through reach poses: high, wide, low, crossed, far, close), `LEGENDSVR_TEST_IPD=<k>` (the eyes k times as far apart: eye 1's artifacts show), `LEGENDSVR_TEST_THROW=<present>` (a made-up belt throw: the right hand to the hip, a grip, a swing ahead and right; with `LEGENDSVR_TEST_HOLD=1` the grip kept - the ball held out where the swing ended; `LEGENDSVR_TEST_AHEAD=1` that is a metre ahead), `LEGENDSVR_TEST_BALL_AT_GRIP=1` (the held ball at the controller, 3.5 cm ahead of the grip, as before the hand's socket), `LEGENDSVR_SOCKET_LOG=1` (where each hand's attach joint is from its controller), `LEGENDSVR_SC_SHOT=<present>[,<present>...]` (the headset's eye 0, balls drawn, to legendsvr_eye[_<present>].ppm), `LEGENDSVR_TEST_BIND=1` (the player in its bind pose), `LEGENDSVR_SKEL_LOG=1`, `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
 slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to).
 
 ## Not yet

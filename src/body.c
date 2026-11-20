@@ -43,6 +43,14 @@ static float g_palm = 0.025f;     // LEGENDSVR_PALM_OFFSET: meters from the hand
 // the player's head as last posed (camera.c puts the eyes there)
 static struct { bool valid; float p[3], fwd[3], up[3], facing[3]; uint64_t present; } g_head;  // (facing: the body's, level - its model's -z)
 static volatile float g_char_eye;  // (the character's head joint over its feet in the bind pose - standing - world units)
+// The ball's socket in each hand: the hand's attach joint as drawn (posed to your controller), relative to the controller
+// (its grip pose's axes, meters) - throw.c puts a held ball there, so it sits in the drawn fingers even where the arm
+// can't reach your hand. Both games' player bodies have one under each hand, where the game itself puts what the
+// character holds (a ball while aiming: the balls' models have a loc_attach at their middle): Legends: Arceus'
+// left/right_attach_on (and _off, at the same place) 9.7 cm out along the hand and 7 cm off the palm, Legends Z-A's
+// left/right_attach 4.4 cm out and 5.6 cm off it (the trskl's, p2_base0001_00_default / p0_base).
+static struct { bool valid; uint64_t present; float rel[3], k; } g_sock[2];  // (k: your meters per model unit)
+static bool g_sock_on = true;  // (LEGENDSVR_TEST_BALL_AT_GRIP=1: the held ball at the controller as before - a test's A/B)
 float vr_body_eye_height(void) { return g_char_eye; }
 // LEGENDSVR_BODY_FOLLOW=0: the body stays where the game has it when you lean or step (body = arms; the default
 // follows: the chest leans toward your head, up to 25 degrees, and the body steps under it for the rest)
@@ -58,6 +66,16 @@ bool vr_body_facing(float f[3]) {  // (where the player's body faces, level, wor
     pthread_mutex_lock(&g_lock);
     bool ok = g_head.valid && vr_present_count - g_head.present < 30;
     if (ok) memcpy(f, g_head.facing, 12);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+bool vr_body_socket(int h, float rel[3], float *k) {
+    if (h < 0 || h > 1 || !g_sock_on) return false;
+    pthread_mutex_lock(&g_lock);
+    bool ok = g_sock[h].valid && vr_present_count - g_sock[h].present < 30;
+    if (ok) memcpy(rel, g_sock[h].rel, 12);
+    if (ok && k) *k = g_sock[h].k;
     pthread_mutex_unlock(&g_lock);
     return ok;
 }
@@ -228,16 +246,17 @@ typedef struct {
     uint64_t title, skel_update, maker;
     uint32_t parents_off, bones_off, world_off;  // (in the skeleton)
     int slot[S_COUNT];
+    int attach[2];  // (the hands' attach joints' palette slots, left, right: what the character holds sits there)
 } Game;
 static const Game k_games[] = {
     // Legends: Arceus: spine_02, neck, head; arm_01, arm_02, hand, hand_roll, arm_02_roll (left, right) - the trskl's
     {0x01001F5010DFA000ull, 0x7002a6ba60ull, 0x70029c983cull, 0x100, 0x2a8, 0x410,
-     {3, 5, 7, 10, 36, 11, 37, 12, 38, 30, 56, 32, 58}},
+     {3, 5, 7, 10, 36, 11, 37, 12, 38, 30, 56, 32, 58}, {29, 55}},  // (left/right_attach_on; _off 28 / 54 at the same place)
     // Legends Z-A: the right arm's are one further than the left's (35 is its collarbone, as 7 the left's): checked by
     // where each sits in the bind pose (the right arm had been posed a joint too high: collarbone, upper arm, forearm
     // as upper arm, forearm, hand)
     {0x0100F43008C44000ull, 0x700188e920ull, 0x7000e79680ull, 0xb0, 0x1b0, 0x280,
-     {2, 4, 6, 8, 36, 9, 37, 10, 38, 31, 59, 30, 58}},
+     {2, 4, 6, 8, 36, 9, 37, 10, 38, 31, 59, 30, 58}, {28, 56}},  // (left/right_attach)
 };
 static const Game *g_game;
 
@@ -746,6 +765,60 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
 #undef POS_MODEL
 }
 
+// The hand's attach joint (the socket): the game's slot if it hangs from the hand the fingers hang from, else found by
+// shape - a child of that hand with nothing under it (the fingers' bones all have some), the farthest from it
+static int attach_bone(Pose *ps, int h, int hand) {
+    int b = g_game->attach[h] < MAXS ? ps->slot_bone[g_game->attach[h]] : -1;
+    if (b >= 0 && ps->parent[b] == hand) return b;
+    static int nch[MAXB];
+    memset(nch, 0, sizeof nch);
+    for (int i = 0; i < ps->n; i++) if (ps->parent[i] >= 0 && ps->parent[i] < ps->n) nch[ps->parent[i]]++;
+    int best = -1;
+    float bd = 0;
+    for (int i = 0; i < ps->n; i++) {
+        if (ps->parent[i] != hand || nch[i]) continue;
+        float d = len(sub(bind_pos(ps, i), bind_pos(ps, hand)));
+        if (d > bd) bd = d, best = i;
+    }
+    return best;
+}
+
+// After the posing: each hand posed to its controller - where its attach joint is drawn, from the controller (meters,
+// in the grip's axes); the others' sockets cleared
+static void socket_update(Pose *ps, const float *wm, const VrBody *vb, const bool posed[2]) {
+    V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8), T = at3(wm + 12);
+    for (int h = 0; h < 2; h++) {
+        bool ok = false;
+        float rel[3] = {0};
+        int bh = bone_at(ps, S_HAND + h);
+        if (posed[h] && vb->hand_valid[h] && bh >= 0 && vb->scale > 0) {
+            int hand = finger_root(ps, bh), a = attach_bone(ps, h, hand);
+            if (a >= 0) {
+                // (the joint's bind-pose place on the hand, carried by the hand as drawn - where the posed joint is too
+                // (0.000 apart in both games' tests), but whatever an animation might do to the joint itself)
+                M3 hr = bone_rot(ps, hand), hb = bind_rot(ps, hand), hbt = m3_t(&hb);
+                V3 loc = m3v(&hbt, sub(bind_pos(ps, a), bind_pos(ps, hand)));
+                V3 ap = add(bpos(ps, hand), m3v(&hr, loc)), w = add(T, add(mul(X, ap.x), add(mul(Y, ap.y), mul(Z, ap.z))));
+                V3 d = sub(w, at3(vb->hand[h]));
+                for (int k = 0; k < 3; k++) rel[k] = dot(d, at3(vb->hand_rot[h] + k * 3)) / vb->scale;
+                ok = len(v3(rel[0], rel[1], rel[2])) < 3.0f;  // (meters: farther, something's off)
+                static uint64_t logged[2];
+                if (getenv("LEGENDSVR_SOCKET_LOG") && vr_present_count >= logged[h] + 120) {
+                    logged[h] = vr_present_count;
+                    V3 an = bpos(ps, a);
+                    VLOG("socket: %s hand's attach joint (bone %d under %d) %.3f m from the controller (%.3f %.3f %.3f in its axes); "
+                         "the game's animated joint %.3f model units from it\n", h ? "right" : "left", a, hand,
+                         len(v3(rel[0], rel[1], rel[2])), rel[0], rel[1], rel[2], len(sub(an, ap)));
+                }
+            }
+        }
+        pthread_mutex_lock(&g_lock);
+        g_sock[h].valid = ok;
+        if (ok) g_sock[h].present = vr_present_count, memcpy(g_sock[h].rel, rel, sizeof rel), g_sock[h].k = len(X) / vb->scale;
+        pthread_mutex_unlock(&g_lock);
+    }
+}
+
 // Posing: the skeleton being posed on each thread (its update's x0)
 static __thread uint64_t t_skel;
 #define XREG(c, i) (((uint64_t *)(c))[i])
@@ -830,13 +903,19 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
              ps.slot_bone[g_game->slot[S_SPINE]], ps.slot_bone[g_game->slot[S_NECK]], ps.slot_bone[g_game->slot[S_HEAD]],
              ps.slot_bone[g_game->slot[S_ARM_01]], ps.slot_bone[g_game->slot[S_HAND]]);
     }
+    bool posed[2] = {false, false};  // (the hands put at the controllers: their sockets known)
     if (getenv("LEGENDSVR_TEST_BIND")) {  // (research: the whole skeleton in its bind pose - the mesh as modelled)
         for (int i = 0; i < n; i++) { M3 r = bind_rot(&ps, i); set_bone(bones + i * 16, &r, bind_pos(&ps, i)); }
     } else if (g_mode == BODY_HANDS && vb.first) {
         pose_head(&ps, wm);  // (the eyes still follow the head as the game animates it: crouching, riding)
         hands_pose(&ps, wm, &vb);
+        posed[0] = posed[1] = true;
     } else if (g_mode == BODY_GAME) pose_head(&ps, wm);
-    else pose(&ps, wm, &vb);
+    else {
+        pose(&ps, wm, &vb);
+        posed[0] = posed[1] = g_ik && vb.valid && bone_at(&ps, S_HEAD) >= 0;
+    }
+    socket_update(&ps, wm, &vb, posed);
     uint64_t game = XREG(c, 2);
     XREG(c, 2) = (uint64_t)(uintptr_t)bones;  // (the palette made from the posed copy)
     vr_api->call_original(c, addr);
@@ -856,6 +935,7 @@ void vr_body_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_PALM_OFFSET"))) g_palm = (float)atof(e);
     if ((e = getenv("LEGENDSVR_STILL_UPPER"))) g_still_upper = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_BODY_FOLLOW"))) g_follow = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_TEST_BALL_AT_GRIP"))) g_sock_on = atoi(e) == 0;
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
         if (k_games[i].title == title_id) g_game = &k_games[i];
     if (!g_game) return;
