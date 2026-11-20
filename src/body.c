@@ -720,7 +720,7 @@ typedef struct {
 static struct {
     V3 g[2];              // (each ankle's spot on the ground, world - its height: the model's ground)
     float fy[2], hy;      // (each foot's yaw, the hips' - world: atan2 of the direction's x, z)
-    float st, yf, yt, dt, since;  // (since: seconds since planted - the settling steps)
+    float st, yf, yt, dt, since, quiet;  // (since: seconds since planted - the settling steps; quiet: since the last step)
     V3 sf, stt;
     int last;
     V3 prev_t;
@@ -821,7 +821,7 @@ static float stance_begin(Pose *ps, const float *wm, const VrBody *vb, const Leg
         for (int h = 0; h < 2; h++) g_st.g[h] = add(g_st.g[h], dT);
         g_st.sf = add(g_st.sf, dT), g_st.stt = add(g_st.stt, dT);
     }
-    g_st.since += dt;
+    g_st.since += dt, g_st.quiet += dt;
     g_st.game_y = g_st.game_y > 0 ? g_st.game_y + (wy - g_st.game_y) * fminf(dt / 0.12f, 1) : wy;
     float ws = smooth01(g_lg.w);
     // the hips' turn (world): the model's while not planted; then your body's facing, past 20 degrees off it
@@ -925,7 +925,7 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
 #define POS_MODEL(w) mul(v3(dot(sub((w), T), X), dot(sub((w), T), Y), dot(sub((w), T), Z)), isc)
     int head = bone_at(ps, S_HEAD), wb = g->waist;
     if (head < 0) return;
-    float hips = g_lg.planted ? remainderf(g_st.hy - psi_m, 6.2831853f) * ws : 0;
+    float hips_full = remainderf(g_st.hy - psi_m, 6.2831853f), hips = g_lg.planted ? hips_full * ws : 0;
     M3 Rh = yaw_m(hips);
     V3 hfw = m3v(&Rh, v3(0, 0, 1)), hlf = m3v(&Rh, v3(1, 0, 0));
     // where your head is (model units): across always (the body steps under it), up and down with the stance's share
@@ -970,7 +970,10 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
     // (the balance: mostly the hips - leaning the head goes out over the feet, the hips stay; walking in your room both go)
     V3 Pw = bpos(ps, wb), B = level(add(mul(Pw, 0.7f), mul(bpos(ps, head), 0.3f)));
     V3 spot[2];
-    for (int h = 0; h < 2; h++) spot[h] = add(B, m3v(&Rh, v3((h ? -1.0f : 1.0f) * g->hw, 0, g->zo)));
+    {   // (each foot's place: across, mirrored about the hips' middle; ahead, under the balance)
+        V3 Pl = level(Pw), c = add(Pl, mul(hfw, dot(sub(B, Pl), hfw)));
+        for (int h = 0; h < 2; h++) spot[h] = add(c, m3v(&Rh, v3((h ? -1.0f : 1.0f) * g->hw, 0, g->zo)));
+    }
 #define TO_W(p) add(T, add(mul(X, (p).x), add(mul(Y, (p).y), mul(Z, (p).z))))
     if (!g_lg.planted) {  // (where the game's feet are as it stops: nothing slides; settling steps put them in place)
         for (int h = 0; h < 2; h++) {
@@ -1008,8 +1011,28 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
         if (drift > thr || turn > 40 * DEG || fmaxf(e0, e1) > (g_st.since < 2.0f ? 0.2f : 0.9f) * thr) {
             // the one farther from its place (about as far: the one that didn't step last)
             int h = fabsf(e0 - e1) < 0.2f * fmaxf(e0, e1) ? 1 - g_st.last : e0 > e1 ? 0 : 1;
-            g_lg.stepping = h, g_st.st = 0, g_st.sf = g_st.g[h], g_st.stt = TO_W(spot[h]), g_st.yf = g_st.fy[h], g_st.yt = g_st.hy;
+            g_lg.stepping = h, g_st.st = 0, g_st.sf = g_st.g[h], g_st.stt = TO_W(spot[h]), g_st.yf = g_st.fy[h], g_st.yt = g_st.hy, g_st.quiet = 0;
             if (getenv("LEGENDSVR_LEG_LOG")) VLOG("step: %s foot, drift %.2f turn %.0f off %.2f %.2f (leg lengths)\n", h ? "right" : "left", drift / g->leg, turn / DEG, e0 / g->leg, e1 / g->leg);
+        } else {
+            // the feet mirrored across the hips' middle: the same width (a shoulder's), the same distance ahead (theirs
+            // now, on average), toes the hips' way - one foot further out or ahead than the other bends one knee more and
+            // the body looks tilted (the game's idle stance planted as it stopped did so; a squat showed it most). After
+            // stopping (2.5 s), crouching, or once quiet (0.4 s without a step): a foot 3 cm (the character's) or 10
+            // degrees off its mirrored place steps there.
+            V3 Pl = level(Pw), hf0 = v3(sinf(hips_full), 0, cosf(hips_full)), hl0 = v3(cosf(hips_full), 0, -sinf(hips_full));
+            float zm = 0.5f * (dot(sub(G[0], Pl), hf0) + dot(sub(G[1], Pl), hf0));
+            V3 sym[2];
+            float off[2];
+            for (int k = 0; k < 2; k++) {
+                sym[k] = add(Pl, add(mul(hl0, (k ? -1.0f : 1.0f) * g->hw), mul(hf0, zm)));
+                off[k] = fmaxf(len(sub(sym[k], G[k])) / 0.03f, fabsf(remainderf(g_st.fy[k] - g_st.hy, 6.2831853f)) / (10 * DEG));
+            }
+            bool settle = g_st.since < 2.5f || D.y < -0.06f * g->leg || g_st.quiet > 0.4f;
+            if (settle && fmaxf(off[0], off[1]) > 1) {
+                int h = off[0] >= off[1] ? 0 : 1;
+                g_lg.stepping = h, g_st.st = 0, g_st.sf = g_st.g[h], g_st.stt = TO_W(sym[h]), g_st.yf = g_st.fy[h], g_st.yt = g_st.hy, g_st.quiet = 0;
+                if (getenv("LEGENDSVR_LEG_LOG")) VLOG("step: %s foot to its mirrored place (%.1f, %.1f of 3 cm / 10 deg)\n", h ? "right" : "left", off[0], off[1]);
+            }
         }
     }
     // the hips' height: within the legs' reach of the feet (straight: lower; folded with the heel up: higher)
@@ -1672,10 +1695,13 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
 //   fy       the foot's lowest of ankle and ball over where they are in the bind pose standing on the ground (0: on it,
 //            -: in it); fyg: the game's own pose's the same (its ground at the feet); slide: the most a planted foot
 //            moved in one frame (world, cm; the ankle or the ball, the less: a heel may lift) since the pose began; stretch: the legs' bones' lengths off the bind's, %
-//   body: hipline: the hip joints' line off level (+ left up); hpitch: the pelvis tipped forward from the bind's; lean:
-//         the neck over the feet's middle off upright; spine: the neck over the pelvis off upright; headoff: the head
-//         joint off the pelvis, level; bal: the middle of pelvis and head off the feet's middle, level; w: the stance's
-//         share (0: the game's animation); steps: the feet's steps since the pose began
+//   body: hipline: the hip joints' line off level (+ left up: the pelvis' roll); hpitch: the pelvis tipped forward from
+//         the bind's; lean: the neck over the feet's middle off upright (off the bind's); side: that line sideways, as
+//         the front view sees it (+ to the left); spine: the neck over the pelvis off upright; headoff: the head joint off
+//         the pelvis, level; bal: the middle of pelvis and head off the feet's middle, level; hipsx: the pelvis across
+//         from the feet's middle; kdiff: the knees' bends apart; fasym: the feet not mirrored about the pelvis (one
+//         further out, ahead, or the pair off to a side), cm; w: the stance's share (0: the game's animation); steps:
+//         the feet's steps since the pose began
 static struct { bool have; V3 prev[2], prevb[2]; float max[2]; int pose, steps0; } g_slide = {.pose = -2};
 static V3 to_world(const float *wm, V3 p) {
     return add(at3(wm + 12), add(mul(at3(wm), p.x), add(mul(at3(wm + 4), p.y), mul(at3(wm + 8), p.z))));
@@ -1710,6 +1736,7 @@ static void leg_check(Pose *ps, const float *orig, int pi, const char *name) {
     V3 up = v3(0, 1, 0), fb = g_sk.fb;
     V3 mid = v3(0, 0, 0);
     int nf = 0;
+    float flexs[2] = {0, 0};
     for (int h = 0; h < 2; h++) {
         char sc = h == 0 ? 'L' : 'R';
         int t = leg_at(ps, G_THIGH + h), k = leg_at(ps, G_KNEE + h), f = leg_at(ps, G_FOOT + h), toe = leg_at(ps, G_TOE + h);
@@ -1719,6 +1746,7 @@ static void leg_check(Pose *ps, const float *orig, int pi, const char *name) {
         V3 tb = norm(sub(bind_pos(ps, k), bind_pos(ps, t))), sb = norm(sub(bind_pos(ps, f), bind_pos(ps, k)));
         V3 th = sub(K, H), sh = sub(A, K);
         float flex = angle_deg(th, sh), kbend = -1;
+        flexs[h] = flex;
         M3 rt = rel_now(ps, t), rf = rel_now(ps, f);
         V3 hinge = m3v(&rt, norm(cross(fb, tb))), n = cross(th, sh);
         if (flex > 8 && len(n) > 1e-6f) kbend = angle_deg(n, hinge);
@@ -1778,16 +1806,32 @@ static void leg_check(Pose *ps, const float *orig, int pi, const char *name) {
     float lean = angle_deg(sub(N, mid), m3v(&ry, sub(bind_pos(ps, neck), bmid))), spine = angle_deg(sub(N, P), m3v(&ry, sub(bind_pos(ps, neck), bind_pos(ps, wb))));
     V3 ho = sub(Hd, P), bo = sub(mul(add(P, Hd), 0.5f), mid);
     float headoff = len(v3(ho.x, 0, ho.z)) * 100, bal = len(v3(bo.x, 0, bo.z)) * 100;
-    char fl[80] = "";
+    // (as the front view sees it - the hips' frame: across, up; ahead): the body's line from the ankles' middle to the
+    // neck, sideways, off the bind's; the hips across from the feet's middle; each foot from the pelvis - the two
+    // mirrored? (across: one further out, or the pair off to one side; ahead: one further ahead); the knees' bends apart
+    V3 hfl = norm(v3(wf.x, 0, wf.z)), hll = cross(up, hfl);
+    if (len(v3(wf.x, 0, wf.z)) < 1e-3f) hfl = v3(0, 0, 1), hll = v3(1, 0, 0);
+    V3 nm = sub(N, mid), nb = sub(bind_pos(ps, neck), bmid);
+    float side = (atan2f(dot(nm, hll), dot(nm, up)) - atan2f(nb.x, nb.y)) * 57.29578f;
+    float hipsx = dot(sub(P, mid), hll) * 100;
+    V3 fl0 = sub(bpos(ps, leg_at(ps, G_FOOT)), P), fr0 = sub(bpos(ps, leg_at(ps, G_FOOT + 1)), P);
+    float xl = dot(fl0, hll), xr = dot(fr0, hll), zl = dot(fl0, hfl), zr = dot(fr0, hfl);
+    float fasym = fmaxf(fmaxf(fabsf(xl + xr), fabsf(zl - zr)), fabsf(fabsf(xl) - fabsf(xr))) * 100, kdiff = fabsf(flexs[0] - flexs[1]);
+    char fl[160] = "";
     size_t o = 0;
 #define FLAG(c, s) do { if (c) o += (size_t)snprintf(fl + o, sizeof fl - o, "%s%s", o ? "," : "", s); } while (0)
-    FLAG(fabsf(hipline) > 6, "HIPS_TILT");
+    FLAG(fabsf(hipline) > 2, "HIPS_TILT");
+    FLAG(fabsf(side) > 2, "SIDE_LEAN");
+    FLAG(g_lg.stepping < 0 && kdiff > 6, "KNEE_DIFF");  // (a step's lifted leg bends: not these)
+    FLAG(g_lg.stepping < 0 && fasym > 3, "FEET_ASYM");
+    FLAG(fabsf(hipsx) > 3, "HIPS_OFF_FEET");
     FLAG(spine > 40, "SPINE_BENT");
     FLAG(lean > 35, "LEANING");
     FLAG(g_lg.stepping < 0 && bal > 30, "OFF_BALANCE");
 #undef FLAG
-    VLOG("legcheck pose=%d name=%s body hipline=%+.1f hpitch=%+.1f lean=%.1f spine=%.1f headoff=%.1f bal=%.1f w=%.2f steps=%d flags=%s\n", pi,
-         name, hipline, hpitch, lean, spine, headoff, bal, g_lg.w, g_lg.steps - g_slide.steps0, o ? fl : "-");
+    VLOG("legcheck pose=%d name=%s body hipline=%+.1f hpitch=%+.1f lean=%.1f side=%+.1f spine=%.1f headoff=%.1f bal=%.1f hipsx=%+.1f kdiff=%.0f "
+         "fasym=%.1f w=%.2f steps=%d flags=%s\n", pi, name, hipline, hpitch, lean, side, spine, headoff, bal, hipsx, kdiff, fasym, g_lg.w,
+         g_lg.steps - g_slide.steps0, o ? fl : "-");
 }
 
 // Posing: the skeleton being posed on each thread (its update's x0)
