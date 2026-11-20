@@ -696,8 +696,10 @@ static float arm_auto(float H, float ts, const float eo[3]) {
 // - Stepping: when the hips' and head's middle drifts from between the feet (0.28 leg lengths - about 20 cm - you walked
 //   in your room, leaned far) or the hips turn 40 degrees from the feet, a foot lifts and steps (0.25 s, a short arc) to
 //   its place under you, the other after it if still needed (alternating). Drawn only: the game's character stays put.
-// - Moving with the stick (or the character moving at all) blends back to the game's walk and run in 0.25 s; stopping
-//   blends in the same way (the game's leg is the IK's target at the blend's start: no pop).
+// - Moving with the stick (or the character moving at all) blends back to the game's walk and run in 0.25 s (the planted
+//   feet carried along with the character); stopping blends in the same way, the feet planted where the game's are
+//   (the game's leg is the IK's target at the blend's start: no pop), then settling steps (in the first 2 s, a foot off
+//   its place by a third of the step threshold) put them a shoulder width apart.
 static struct {
     float w;          // (the stance's share, linear: 0 the game's animation, 1 ours - eased where used)
     bool planted;
@@ -718,7 +720,7 @@ typedef struct {
 static struct {
     V3 g[2];              // (each ankle's spot on the ground, world - its height: the model's ground)
     float fy[2], hy;      // (each foot's yaw, the hips' - world: atan2 of the direction's x, z)
-    float st, yf, yt, dt;
+    float st, yf, yt, dt, since;  // (since: seconds since planted - the settling steps)
     V3 sf, stt;
     int last;
     V3 prev_t;
@@ -798,6 +800,7 @@ static float stance_begin(Pose *ps, const float *wm, const VrBody *vb, const Leg
     float sc = len(X), psi_m = atan2f(Z.x, Z.z);
     // still: the model hasn't moved (under 0.3 model units a second) for 0.12 s, the left stick at rest
     float spd = g_st.have_prev && dt > 1e-4f ? len(sub(T, g_st.prev_t)) / sc / dt : 0;
+    V3 dT = g_st.have_prev ? sub(T, g_st.prev_t) : v3(0, 0, 0);
     if (dt > 1e-4f || !g_st.have_prev) g_st.prev_t = T, g_st.have_prev = true;
     g_st.still = spd < 0.3f && vr_input_left_idle() ? g_st.still + dt : 0;
     // on foot: the game's own pose has its waist at a standing (or crouching) height over its feet, a foot on the ground
@@ -814,6 +817,11 @@ static float stance_begin(Pose *ps, const float *wm, const VrBody *vb, const Leg
     if (getenv("LEGENDSVR_TEST_NO_STANCE")) want = false;  // (research: the game's legs, as before)
     g_lg.w = fminf(fmaxf(g_lg.w + fminf(dt / 0.25f, 0.12f) * (want ? 1 : -1), 0), 1);  // (a hitch doesn't jump it)
     if (g_lg.w <= 0) g_lg.planted = false, g_lg.stepping = -1;
+    if (!want && g_lg.planted) {  // (blending back to the game's walk: the planted feet go along with the character)
+        for (int h = 0; h < 2; h++) g_st.g[h] = add(g_st.g[h], dT);
+        g_st.sf = add(g_st.sf, dT), g_st.stt = add(g_st.stt, dT);
+    }
+    g_st.since += dt;
     g_st.game_y = g_st.game_y > 0 ? g_st.game_y + (wy - g_st.game_y) * fminf(dt / 0.12f, 1) : wy;
     float ws = smooth01(g_lg.w);
     // the hips' turn (world): the model's while not planted; then your body's facing, past 20 degrees off it
@@ -961,9 +969,14 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
     V3 spot[2];
     for (int h = 0; h < 2; h++) spot[h] = add(B, m3v(&Rh, v3((h ? -1.0f : 1.0f) * g->hw, 0, g->zo)));
 #define TO_W(p) add(T, add(mul(X, (p).x), add(mul(Y, (p).y), mul(Z, (p).z))))
-    if (!g_lg.planted) {
-        for (int h = 0; h < 2; h++) g_st.g[h] = TO_W(spot[h]), g_st.fy[h] = g_st.hy;
-        g_lg.planted = true, g_lg.stepping = -1;
+    if (!g_lg.planted) {  // (where the game's feet are as it stops: nothing slides; settling steps put them in place)
+        for (int h = 0; h < 2; h++) {
+            int f = g->foot[h], o = g->toe[h];
+            V3 tn = level(sub(bpos(ps, o), bpos(ps, f))), tb = level(sub(bind_pos(ps, o), bind_pos(ps, f)));
+            float y = len(tn) > 1e-4f && len(tb) > 1e-4f ? atan2f(tn.x, tn.z) - atan2f(tb.x, tb.z) : 0;
+            g_st.g[h] = TO_W(level(bpos(ps, f))), g_st.fy[h] = psi_m + remainderf(y, 6.2831853f);
+        }
+        g_lg.planted = true, g_lg.stepping = -1, g_st.since = 0;
     }
     V3 G[2];
     float fyaw[2], lift[2] = {0, 0};
@@ -988,7 +1001,8 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
         V3 C = mul(add(G[0], G[1]), 0.5f);
         float drift = len(sub(B, C)), turn = fabsf(remainderf(g_st.hy - atan2f(sinf(g_st.fy[0]) + sinf(g_st.fy[1]), cosf(g_st.fy[0]) + cosf(g_st.fy[1])), 6.2831853f));
         float e0 = len(sub(spot[0], G[0])), e1 = len(sub(spot[1], G[1]));
-        if (drift > thr || turn > 40 * DEG || fmaxf(e0, e1) > 0.9f * thr) {
+        // (and settling: in the first 2 s, a foot 0.35 off its place - after stopping, the game's stride)
+        if (drift > thr || turn > 40 * DEG || fmaxf(e0, e1) > (g_st.since < 2.0f ? 0.35f : 0.9f) * thr) {
             // the one farther from its place (about as far: the one that didn't step last)
             int h = fabsf(e0 - e1) < 0.2f * fmaxf(e0, e1) ? 1 - g_st.last : e0 > e1 ? 0 : 1;
             g_lg.stepping = h, g_st.st = 0, g_st.sf = g_st.g[h], g_st.stt = TO_W(spot[h]), g_st.yf = g_st.fy[h], g_st.yt = g_st.hy;
