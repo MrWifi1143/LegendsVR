@@ -66,7 +66,7 @@ static const char k_template[] =
     "# body_turn = 70\n"
     "# the game's interface in first person, x the eye's width (1: edge to edge - its corners at the lenses' rim)\n"
     "# hud_scale = 0.6\n"
-    "# 0: your crouching doesn't crouch your character (1: crouch for real - Arceus' B pressed for you - to sneak up)\n"
+    "# 0: your crouching doesn't crouch your character (1: crouch for real - Arceus' B, Z-A's left stick click pressed for you)\n"
     "# crouch = 1\n"
     "# 1: an eye's image goes to SteamVR only once drawn (default with SteamVR: 2.19.1 reads it unfinished - a blurry,\n"
     "# old gaze region on a Steam Frame); 0: at once\n"

@@ -59,8 +59,9 @@ one - the torso tipping forward as the hips go back); look down at your feet and
 lean far or turn your body past 45 degrees and the feet step - one at a time, a short arc - to stay under you (drawn
 only: the character the game moves stays put). Seated: no crouch.
 
-**Crouch for real.** Crouch and your character crouches too (Legends: Arceus' sneak - B pressed for you, the left stick
-at rest); stand up and it stands. A crouch you made with B stays. `crouch = 0`: off; seated: off.
+**Crouch for real.** Crouch and your character crouches too (Legends: Arceus' sneak - B pressed for you; Legends Z-A's
+crouch - its "Crouch/rise", the left stick click, pressed for you; the left stick at rest); stand up and it stands. A
+crouch you made with the button stays. `crouch = 0`: off; seated: off.
 
 **The height menu.** Hold the menu button (+) for a second - a short press still goes to the game; the Valve Index has
 no menu button: hold both stick buttons - and a panel opens in front of you (both games; on the cinema screen when

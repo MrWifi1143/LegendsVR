@@ -713,16 +713,17 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 bool gc = bind > 0 && gy < 0.75f * bind;  // (the character crouched)
                 if (r.y > 0.97f * bind) stand_y = r.y;  // (upright: not on the way down)
                 bool w = want ? drop > 0.20f * ue : drop > 0.28f * ue;
-                bool arceus = g_game->target_off == 0x320;  // (Arceus: B crouches - in Z-A B is something else)
-                uint32_t btn = 1u << 1;
+                // (the crouch's button: Arceus' B (its sneak), Z-A's left stick click (its "Crouch/rise": B dashes
+                // there) - both toggles)
+                uint32_t btn = g_game->target_off == 0x320 ? 1u << 1 : 1u << 4;
                 bool on = g_crouch && !g_seated && !vr_menu_is_open();  // (seated, or reaching for the floor in the menu: never)
-                if (on && arceus && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
+                if (on && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
                     bool upright = gy > 0.9f * bind && gy < 1.1f * bind;  // (on foot, standing - not riding, swimming...)
                     if (w && !gc && upright) vr_press(btn), ours = true, last_press = present, VLOG("crouch: you crouched - so does your character\n");
                     else if (!w && gc && ours) vr_press(btn), ours = false, last_press = present, VLOG("crouch: you stood up - so does your character\n");
                     want = w;
                 } else if (w == want) {}
-                else if (!on || !arceus || in_event()) want = w;
+                else if (!on || in_event()) want = w;
                 if (!gc && !w) ours = false;
                 if (gc && ours && stand_y > 0) r.y = stand_y;
                 g_stand_eye = gc && ours && stand_y > 0;
