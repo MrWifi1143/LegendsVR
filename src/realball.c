@@ -16,8 +16,14 @@
 // 1749 Leaden, 1750 Gigaton, 1771 Origin, 1785 Strange).
 // The params are the kind's description, not just its id: the throw component's builder 0x7001a8d454 takes it from
 // 0x7001818414(item table, item id) (returning at 0x7001a8d5d8 / 0x7001a8d954) - that call is given our id too.
-// A Jet Ball plays its own wind swirl for about a second when it's launched (placed) - as when thrown; not found
-// how to leave it out (not the flight effects 0x7001a78f9c, not the parts 0x7001a74640 switches).
+// Its throw effects (the Jet / Wing / Feather Ball's wind swirl, each kind's own) are one effect object the ball holds
+// a reference to at +0x3a0 ([[ball+0x3a0]+0x18] - 0x50): the launch plays it - 0x7001a748b0 calls 0x7002b90b50(effect,
+// 1) (from 0x7001a749f0), which creates the kind's emitter set (NintendoWare eft2: 0x70001655dc, e.g. resource 79 for a
+// Poke Ball, 85 for a Jet or Feather Ball) and kills the one before. For our balls that call is skipped: they sit on
+// the belt, in the hand and in the test row with no effects, and a dropped one falls without. A throw's effects are the
+// game's own ball's: it is launched ~0.13 s after the let-go one (ZR), from where that has got to (throw.c), and plays
+// them then. (Found with Legends Lua: the eft2 set creation hooked with its caller chain; the flight sound 0x7001a78f9c
+// and the model parts 0x7001a74640 aren't it.)
 // LEGENDSVR_REALBALL_TEST=<n>[:<item>,<item>...]: n balls side by side 1.2 m before your eyes (a test).
 #include <math.h>
 #include <pthread.h>
@@ -42,6 +48,8 @@
 #define RB_VEL_SET_LR 0x7001a71bfcull
 #define RB_BODY_XFORM 0x7002adbdc4ull
 #define RB_BALL_VT 0x7004137538ull
+#define RB_FX_PLAY 0x7002b90b50ull     // (an effect object's play: (effect, 1))
+#define RB_FX_PLAY_LR 0x7001a749f4ull  // (... from the launch: the ball's throw effects)
 #define RB_MAX 8
 
 static bool g_on, g_belt;  // (on; the belt asks for its balls - not in the test)
@@ -55,6 +63,7 @@ static uint16_t g_want_item[RB_MAX];  // (0: no ball in this slot)
 static bool g_want_vis[RB_MAX];
 static uint16_t g_test_item[RB_MAX];
 static int g_test;
+static __thread uint64_t t_launching;  // (the ball our launch call is launching, on this thread)
 static float g_params[0x40];     // (launch params: guest-readable - the plugin's memory is the guest's)
 // Let go (vr_realball_release): a slot's ball handed to the game's flight physics - its first step takes the hand's
 // velocity, every later one is the game's own (gravity, drag); where it is and how fast, each step, for a throw's
@@ -240,7 +249,9 @@ static int spawn_hook(struct Cpu *c, uint64_t addr) {
     memset(g_params, 0, sizeof g_params);
     g_params[0] = tg[0], g_params[1] = tg[1], g_params[2] = tg[2], g_params[7] = 1;  // (+0 position, +0x10 rotation 0 0 0 1)
     g_params[12] = 1, g_params[13] = 1, g_params[16] = 0.04f, g_params[17] = 0.01f, g_params[18] = 0.444f;
+    t_launching = ball;  // (its throw effects left out: fx_hook)
     call(c, RB_LAUNCH, ball, (uint64_t)(uintptr_t)g_params, 4, 1);
+    t_launching = 0;
     call(c, RB_RELEASE, sp, 0, 0, 0);
     if (vis_new) call(c, RB_SHOW, ball, 1, 0, 0);
     memcpy(c, save, sizeof save);
@@ -250,6 +261,18 @@ static int spawn_hook(struct Cpu *c, uint64_t addr) {
     pthread_mutex_unlock(&g_lk);
     VLOG("realball: slot %d: ball %llx (item %u) at %.2f %.2f %.2f%s\n", need, (unsigned long long)ball, want_item, tg[0], tg[1], tg[2], vis_new ? "" : " (hidden)");
     return 1;
+}
+
+// a ball's launch playing its throw effects (0x7002b90b50(effect, 1) for the effect object behind [ball+0x3a0], from
+// 0x7001a749f0; x19 = the ball): not for ours - placed on the belt, in the hand or in the test row they'd trail, sparkle
+// and swirl where they sit. A throw's effects are the game's own ball's: it takes over from the let-go one (throw.c)
+static int fx_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    if (XREG(c, 30) != RB_FX_PLAY_LR) return 0;
+    uint64_t ball = XREG(c, 19);
+    if (!ball || (ball != t_launching && !vr_realball_is(ball))) return 0;
+    XREG(c, 0) = 0;
+    return 1;  // (not played)
 }
 
 // the throw component's params builder asking for the selected item's ball description: ours while we want a kind
@@ -392,6 +415,7 @@ void vr_realball_install(uint64_t title_id) {
     vr_api->register_fnhook(RB_VEL_SET, vel_hook);
     vr_api->register_fnhook(RB_ITEM_DESC, desc_hook);
     vr_api->register_fnhook(RB_HIT, hit_hook);
+    vr_api->register_fnhook(RB_FX_PLAY, fx_hook);
     if (g_test) VLOG("realball: on (test: %d balls)\n", g_test);
     else VLOG("realball: on - the belt's party balls are the game's own\n");
 }
