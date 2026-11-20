@@ -246,7 +246,16 @@ Test switches: `LEGENDSVR_TEST_NOHEAD=1` (ignore the head pose: the simulated on
 `LEGENDSVR_TEST_YAW=<deg>`, `LEGENDSVR_TEST_FOV=<deg>`, `LEGENDSVR_TEST_STEP=<present>` (turn 45° from then:
 latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame drew), `LEGENDSVR_LOG_EYES=<present>`,
 `LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_SNAP=<present>` (one snap turn right then), `LEGENDSVR_TEST_CURL=1` (the made-up hands close and open), `LEGENDSVR_TEST_JOINTS=1` (the hand-tracking bends checked on a made-up hand), `LEGENDSVR_TEST_TRACK=1` (a made-up tracked hand through the whole tracking path), `LEGENDSVR_TEST_CAM=x,y,z` (the picture drawn from there, meters in the character's frame, -z ahead: a mirror to see the body, with `LEGENDSVR_TEST_YAW=165`), `LEGENDSVR_TEST_ONEHAND=0|1`, `LEGENDSVR_TEST_REACH=1` (the made-up hands through reach poses: high, wide, low, crossed, far, close), `LEGENDSVR_TEST_IPD=<k>` (the eyes k times as far apart: eye 1's artifacts show), `LEGENDSVR_TEST_THROW=<present>` (a made-up belt throw: the right hand to the hip, a grip, a swing ahead and right; with `LEGENDSVR_TEST_HOLD=1` the grip kept - the ball held out where the swing ended; `LEGENDSVR_TEST_AHEAD=1` that is a metre ahead), `LEGENDSVR_TEST_BALL_AT_GRIP=1` (the held ball at the controller, 3.5 cm ahead of the grip, as before the hand's socket), `LEGENDSVR_SOCKET_LOG=1` (where each hand's attach joint is from its controller), `LEGENDSVR_SC_SHOT=<present>[,<present>...]` (the headset's eye 0, balls drawn, to legendsvr_eye[_<present>].ppm), `LEGENDSVR_TEST_BIND=1` (the player in its bind pose), `LEGENDSVR_SKEL_LOG=1`, `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
-slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to).
+slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to),
+`LEGENDSVR_TEST_POSES=<file>[@<present>]` (the IK pose sweep: the body seen from outside - made-up hands and head go
+through the file's poses (`test/ikposes.txt`, made by `test/ikposes.py`; camera.c says the format) once the body has
+been posed for 5 s after that present; each pose is checked (`ikcheck` lines in the log: stretch, the elbow's bend and
+its side, the twists, the wrist, the shoulder, the hand in the chest - body.c's `ik_check` says what each number is)
+and shot from each view to `legendsvr_pose_<n>_<name>_<view>.ppm`; with `LEGENDSVR_BODY=arms`),
+`LEGENDSVR_TEST_POSE_VIEWS=eye,front,left,right,back,above`, `LEGENDSVR_TEST_POSE_SETTLE=<presents>` (24),
+`LEGENDSVR_TEST_POSE_HOLD=<presents>` (16 per view), `LEGENDSVR_IK_CHECK=<presents>` (the same check every that many
+presents, outside a sweep). `test/ik_sheet.py` makes contact sheets of a sweep's shots (a row per pose, a column per
+view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: before and after).
 
 ## Not yet
 

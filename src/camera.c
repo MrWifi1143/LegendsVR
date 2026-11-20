@@ -370,6 +370,133 @@ static void cull_set(uint64_t self, V3 eye, V3 X, V3 Y, V3 Z) {
     f[0x350 / 4] = qx, f[0x350 / 4 + 1] = qy, f[0x350 / 4 + 2] = qz, f[0x350 / 4 + 3] = qw;
 }
 
+// The IK pose sweep (LEGENDSVR_TEST_POSES=<file>[@<present>]: tests without a headset - the upper body seen from
+// outside): from that present on (default 2400), made-up hands and head go through the file's poses, one line each -
+//     <name> <left> <right> <head pitch> <head yaw> <lean across> <lean ahead> <crouch>
+// a hand "-" (no controller) or "x y z yaw pitch roll": the grip from your eyes (meters: +x right, +y up, -z ahead) and
+// its turn (degrees: yaw left, pitch up, roll about where it points - identity: pointing ahead, the palm facing in);
+// the head's turn in degrees, the lean and the crouch in meters. Each pose is held LEGENDSVR_TEST_POSE_SETTLE presents
+// (default 24; body.c checks the posed skeleton at its end: LEGENDSVR_TEST_POSES's "ikcheck" lines), then shown from
+// each view of LEGENDSVR_TEST_POSE_VIEWS (default eye,front,left,right,back,above) LEGENDSVR_TEST_POSE_HOLD presents
+// each (default 16), the headset's eye 0 written in each to legendsvr_pose_<pose>_<view>.ppm (draw.c). The
+// views other than the eye look at the chest from 0.8 character eye heights away (in the frame of the game camera: front
+// = before the character).
+enum { SV_EYE, SV_FRONT, SV_LEFT, SV_RIGHT, SV_BACK, SV_ABOVE, SV_N };
+static const char *const k_view_name[SV_N] = {"eye", "front", "left", "right", "back", "above"};
+typedef struct {
+    char name[48];
+    bool hand[2];
+    float p[2][3], e[2][3];  // (the grips' places and turns: yaw, pitch, roll)
+    float pitch, yaw, lean[2], crouch;
+} SweepPose;
+static struct {
+    int n, settle, hold, nview, view[SV_N];
+    SweepPose *p;
+    long start;
+    volatile long t0;  // (the present it started: the start's present passed and the body posed for 5 s)
+} g_sw;
+
+static void sweep_load(const char *spec) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s", spec);
+    char *at = strrchr(path, '@');
+    g_sw.start = 2400;
+    if (at) *at = 0, g_sw.start = atol(at + 1);
+    FILE *f = fopen(path, "r");
+    if (!f) { VLOG("pose sweep: can't read %s\n", path); return; }
+    g_sw.p = calloc(256, sizeof *g_sw.p);
+    char line[512];
+    while (g_sw.p && g_sw.n < 256 && fgets(line, sizeof line, f)) {
+        char *t[32];
+        int nt = 0;
+        for (char *s = strtok(line, " \t\r\n"); s && nt < 32; s = strtok(NULL, " \t\r\n")) t[nt++] = s;
+        if (!nt || t[0][0] == '#') continue;
+        SweepPose *sp = &g_sw.p[g_sw.n];
+        memset(sp, 0, sizeof *sp);
+        snprintf(sp->name, sizeof sp->name, "%s", t[0]);
+        int k = 1;
+        bool ok = true;
+        for (int h = 0; h < 2 && ok; h++) {
+            if (k < nt && !strcmp(t[k], "-")) { k++; continue; }
+            if (k + 6 > nt) { ok = false; break; }
+            sp->hand[h] = true;
+            for (int i = 0; i < 3; i++) sp->p[h][i] = (float)atof(t[k + i]), sp->e[h][i] = (float)atof(t[k + 3 + i]);
+            k += 6;
+        }
+        if (!ok || k + 5 > nt) { VLOG("pose sweep: line for %s not understood\n", t[0]); continue; }
+        sp->pitch = (float)atof(t[k]), sp->yaw = (float)atof(t[k + 1]);
+        sp->lean[0] = (float)atof(t[k + 2]), sp->lean[1] = (float)atof(t[k + 3]), sp->crouch = (float)atof(t[k + 4]);
+        g_sw.n++;
+    }
+    fclose(f);
+    const char *e = getenv("LEGENDSVR_TEST_POSE_VIEWS");
+    char vs[256];
+    snprintf(vs, sizeof vs, "%s", e ? e : "eye,front,left,right,back,above");
+    for (char *s = strtok(vs, ","); s && g_sw.nview < SV_N; s = strtok(NULL, ","))
+        for (int v = 0; v < SV_N; v++) if (!strcmp(s, k_view_name[v])) g_sw.view[g_sw.nview++] = v;
+    if (!g_sw.nview) g_sw.view[g_sw.nview++] = SV_EYE;
+    g_sw.settle = getenv("LEGENDSVR_TEST_POSE_SETTLE") ? atoi(getenv("LEGENDSVR_TEST_POSE_SETTLE")) : 24;
+    g_sw.hold = getenv("LEGENDSVR_TEST_POSE_HOLD") ? atoi(getenv("LEGENDSVR_TEST_POSE_HOLD")) : 16;
+    if (g_sw.settle < 8) g_sw.settle = 8;
+    if (g_sw.hold < 10) g_sw.hold = 10;
+    g_test_hands = true;
+    VLOG("pose sweep: %d poses from %s, from present %ld, %d views, %d presents each\n", g_sw.n, path, g_sw.start, g_sw.nview,
+         g_sw.settle + g_sw.nview * g_sw.hold);
+}
+
+// the sweep at a present: the pose, the view shown (vi -1: settling - the first view), the presents into the pose
+static bool sweep_at(uint64_t present, int *pi, int *vi, int *off) {
+    long t0 = g_sw.t0;
+    if (!g_sw.n || !t0 || (long)present < t0) return false;
+    long dur = g_sw.settle + (long)g_sw.nview * g_sw.hold, k = (long)present - t0;
+    if (k / dur >= g_sw.n) {
+        static bool said;
+        if (!said) said = true, VLOG("pose sweep: done (present %llu)\n", (unsigned long long)present);
+        return false;
+    }
+    *pi = (int)(k / dur), *off = (int)(k % dur);
+    *vi = *off < g_sw.settle ? -1 : (*off - g_sw.settle) / g_sw.hold;
+    return true;
+}
+// body.c: the pose being swept at a present (-1 none), its name; measure: the end of its settling (check it then)
+int vr_sweep_pose(uint64_t present, const char **name, bool *measure) {
+    int pi, vi, off;
+    if (!sweep_at(present, &pi, &vi, &off)) return -1;
+    if (name) *name = g_sw.p[pi].name;
+    if (measure) *measure = vi < 0 && off >= g_sw.settle - 6;
+    return pi;
+}
+// body.c: the sweep shows the body from outside now (its head drawn)
+bool vr_sweep_outside(uint64_t present) {
+    int pi, vi, off;
+    return sweep_at(present, &pi, &vi, &off) && g_sw.view[vi < 0 ? 0 : vi] != SV_EYE;
+}
+// draw.c: a shot due at this present (the first from the middle of each view's hold on, while the image drawn - of a
+// setup 2-3 presents old - is still that view's): its file name
+bool vr_sweep_shot(uint64_t present, char *name, size_t n) {
+    static long next;  // (the next shot: pose * views + view)
+    long t0 = g_sw.t0;
+    if (!g_sw.n || !t0 || (long)present < t0) return false;
+    long dur = g_sw.settle + (long)g_sw.nview * g_sw.hold;
+    while (next < (long)g_sw.n * g_sw.nview) {
+        long pi = next / g_sw.nview, vi = next % g_sw.nview, due = t0 + pi * dur + g_sw.settle + vi * g_sw.hold + g_sw.hold / 2;
+        if ((long)present < due) return false;
+        next++;
+        if ((long)present > due + g_sw.hold / 2 - 3) continue;  // (missed: that view's time is over)
+        snprintf(name, n, "legendsvr_pose_%03ld_%s_%s.ppm", pi, g_sw.p[pi].name, k_view_name[g_sw.view[vi]]);
+        return true;
+    }
+    return false;
+}
+// q (x, y, z, w) of a grip turned yaw (about +y), pitch (about +x), roll (about +z), degrees, in that order
+static void euler_q(const float e[3], float q[4]) {
+    float d = 3.14159265f / 360.0f;
+    float qy[4] = {0, sinf(e[0] * d), 0, cosf(e[0] * d)}, qp[4] = {sinf(e[1] * d), 0, 0, cosf(e[1] * d)}, qr[4] = {0, 0, sinf(e[2] * d), cosf(e[2] * d)};
+    float t[4];
+    qmul(qy, qp, t);
+    qmul(t, qr, q);
+}
+
 static int render_cam(struct Cpu *c, uint64_t addr) {
     vr_romfs_pump(c);  // (a Z-A file the belt asked for: read here, on a game thread - its Oodle)
     uint64_t self = XREG(c, 0);
@@ -432,6 +559,27 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         tlo[0] = test_lean * sinf(t), tlo[2] = -test_lean * sinf(2.0f * t) * 0.6f;
         for (int i = 0; i < 3; i++) s.pose.p[i] += tlo[i], s.pose1.p[i] += tlo[i];
     }
+    // (LEGENDSVR_TEST_POSES: the sweep's head - where it was at the start, still, turned and moved as the pose says)
+    const SweepPose *sp = NULL;
+    int sview = SV_EYE;
+    V3 sw_head = v3(0, 0, 0);
+    if (g_sw.n && !g_sw.t0 && (long)present >= g_sw.start) {  // (started once the body has been posed for 5 s)
+        static uint64_t since;
+        float hp[3], hf[3], hu[3];
+        if (!vr_body_head(hp, hf, hu) || in_event()) since = 0;
+        else if (!since) since = present;
+        else if (present > since + 300) g_sw.t0 = (long)present + 1, VLOG("pose sweep: started at present %llu\n", (unsigned long long)present + 1);
+    }
+    {
+        int pi, vi, off;
+        if (g_first && sweep_at(present, &pi, &vi, &off)) {
+            sp = &g_sw.p[pi], sview = g_sw.view[vi < 0 ? 0 : vi], sw_head = head_origin();
+            tlo[0] = sp->lean[0], tlo[1] = -sp->crouch, tlo[2] = -sp->lean[1];
+            float e[3] = {sp->yaw, sp->pitch, 0};
+            euler_q(e, s.pose.q);
+            s.pose.p[0] = sw_head.x + tlo[0], s.pose.p[1] = sw_head.y + tlo[1], s.pose.p[2] = sw_head.z + tlo[2];
+        }
+    }
     // the base: the game camera, levelled unless asked not to
     V3 Zb = norm(Z), Yb = norm(Y);
     if (!g_keep_pitch) {
@@ -462,6 +610,12 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             Zb = v3(sinf(shown), 0, cosf(shown));
             if (getenv("LEGENDSVR_YAW_LOG") && present % 3 == 0) VLOG("yawlog %llu game %.1f shown %.1f\n", (unsigned long long)present, game * 57.29578f, shown * 57.29578f);
         }
+    }
+    if (sp) {  // (the sweep: the base kept as it was at its start - the outside views turn the game camera with them)
+        static V3 bz, by;
+        static long t0;
+        if (t0 != g_sw.t0) t0 = g_sw.t0, bz = Zb, by = Yb;
+        Zb = bz, Yb = by;
     }
     V3 Xb = norm(cross(Yb, Zb));
     Yb = cross(Zb, Xb);
@@ -542,6 +696,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         pthread_mutex_lock(&g_lock);
         hv = g_views;
         pthread_mutex_unlock(&g_lock);
+        if (sp) hv.head.p[0] = sw_head.x, hv.head.p[1] = sw_head.y, hv.head.p[2] = sw_head.z;  // (the sweep's: still)
         for (int i = 0; i < 3; i++) hv.head.p[i] += tlo[i];  // (LEGENDSVR_TEST_LEAN)
         if (g_test_hands && hv.valid) {  // (made up: in front of the head, the left lower, both waving slowly)
             float t = (float)present * 0.01f;
@@ -556,6 +711,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                                                      {{-0.15f, -0.2f, -0.7f}, {0.15f, -0.2f, -0.7f}}, {{-0.1f, -0.35f, -0.15f}, {0.1f, -0.35f, -0.15f}}};
                     const float *q = P[(present / 60) % 6][h], *hp2 = hv.head.p;
                     for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hp2[i] + q[i];
+                }
+                if (sp) {  // (LEGENDSVR_TEST_POSES: the pose's grip, from the eyes, turned as it says - or none)
+                    hv.hand_valid[h] = sp->hand[h];
+                    for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hp[i] + sp->p[h][i];
+                    euler_q(sp->e[h], hv.hand[h].q);
                 }
                 if (hv.fingers[h].wrist_valid) memcpy(hv.fingers[h].wrist.p, hv.hand[h].p, 12);  // (LEGENDSVR_TEST_TRACK: put there)
                 if (getenv("LEGENDSVR_TEST_ONEHAND") && atoi(getenv("LEGENDSVR_TEST_ONEHAND")) != h) hv.hand_valid[h] = false;  // (only that one)
@@ -705,6 +865,17 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (have < 0) have = getenv("LEGENDSVR_TEST_CAM") && sscanf(getenv("LEGENDSVR_TEST_CAM"), "%f,%f,%f", &off[0], &off[1], &off[2]) == 3;
         if (have) { V3 o = mul(TO_WORLD(v3(off[0], off[1], off[2])), g_scale); eye = add(eye, o), g_test_cam = o; }
     }
+    if (sp && sview != SV_EYE) {  // (the sweep's outside views: looking at the chest from around the character)
+        static const float dir[SV_N][3] = {{0, 0, 0}, {0, 0.12f, -1}, {-1, 0.12f, 0}, {1, 0.12f, 0}, {0, 0.2f, 1}, {0.2f, 1, -0.45f}};
+        float ch = vr_body_eye_height();  // (the character's eyes over its feet, world units)
+        if (ch <= 0) ch = 1.3f * g_scale;
+        V3 hj = dot(joint, joint) > 0 ? joint : head_world;
+        V3 tgt = sub(hj, mul(Yb, 0.28f * ch));
+        V3 d = norm(TO_WORLD(v3(dir[sview][0], dir[sview][1], dir[sview][2])));
+        V3 pos = add(tgt, mul(d, 0.8f * ch));
+        V3 up = sview == SV_ABOVE ? mul(Zb, -1.0f) : Yb;  // (from above: the character's ahead up the picture)
+        Z = norm(sub(pos, tgt)), X = norm(cross(up, Z)), Y = cross(Z, X), eye = pos;
+    }
     float view1[16] = {0};
     if (s.pair) {  // eye 1's view: its own turn and place in the same base, from the same head anchor
         V3 X1 = TO_WORLD(qrot(s.pose1.q, v3(1, 0, 0))), Y1 = TO_WORLD(qrot(s.pose1.q, v3(0, 1, 0))), Z1 = TO_WORLD(qrot(s.pose1.q, v3(0, 0, 1)));
@@ -840,6 +1011,7 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_BATTLE"))) g_battle_screen = !strcmp(e, "screen");
     if ((e = getenv("LEGENDSVR_TURN")) && !strcmp(e, "smooth")) g_snap_on = false;
     if ((e = getenv("LEGENDSVR_TEST_SNAP"))) g_test_snap = strtoull(e, NULL, 10);
+    if ((e = getenv("LEGENDSVR_TEST_POSES")) && *e) sweep_load(e);
     if ((e = getenv("LEGENDSVR_CAMERA")) && !strcmp(e, "0")) return false;  // cinema mode only
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
         if (k_games[i].title == title_id) {

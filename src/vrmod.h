@@ -185,3 +185,8 @@ bool vr_body_head(float p[3], float fwd[3], float up[3]);
 bool vr_body_socket(int h, float rel[3], float *k);
 bool vr_body_facing(float f[3]);
 bool vr_in_event(void);  // (camera.c: a cutscene, a talk or a battle runs - whatever is shown for it)  // (body.c: where the player's body faces, level, world)
+// camera.c's IK pose sweep (LEGENDSVR_TEST_POSES): the pose at a present (-1 none; measure: check it now - body.c), whether
+// the body is seen from outside then (its head drawn), and a shot due (draw.c: its file name)
+int vr_sweep_pose(uint64_t present, const char **name, bool *measure);
+bool vr_sweep_outside(uint64_t present);
+bool vr_sweep_shot(uint64_t present, char *name, size_t n);

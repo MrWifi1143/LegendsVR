@@ -507,6 +507,7 @@ static uint32_t g_rbw, g_rbh;
 static bool g_rb_pending;
 static long g_shot_at;  // (the present being written; several shots (LEGENDSVR_SC_SHOT=<a>,<b>,..): legendsvr_eye_<a>.ppm...)
 static int g_nshots;
+static char g_shot_name[160];  // (a pose sweep's shot: its file name)
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present) {
     static long want[16];
     static int nwant = -1, next;
@@ -521,9 +522,10 @@ void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint6
         }
         g_nshots = nwant;
     }
-    if (next >= nwant || (long)present < want[next] || g_rb_pending || !g_dev) return;  // (the first present at or after it)
-    if (g_rb && (g_rbw != w || g_rbh != h)) return;
-    g_shot_at = want[next++];
+    if (g_rb_pending || !g_dev || (g_rb && (g_rbw != w || g_rbh != h))) return;
+    g_shot_name[0] = 0;
+    if (next < nwant && (long)present >= want[next]) g_shot_at = want[next++];  // (the first present at or after it)
+    else if (!vr_sweep_shot(present, g_shot_name, sizeof g_shot_name)) return;  // (LEGENDSVR_TEST_POSES' shots)
     if (!g_rb) {
         VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         if (vkCreateBuffer(g_dev, &bi, NULL, &g_rb) != VK_SUCCESS) return;
@@ -560,13 +562,19 @@ void vr_draw_shot_submitted(void) {  // (the frame's commands submitted: wait fo
     if (vkMapMemory(g_dev, g_rbm, 0, VK_WHOLE_SIZE, 0, &m) != VK_SUCCESS) return;
     char path[1100];
     const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : NULL;
-    if (g_nshots > 1) snprintf(path, sizeof path, "%s/legendsvr_eye_%ld.ppm", root && *root ? root : ".", g_shot_at);
+    if (g_shot_name[0]) snprintf(path, sizeof path, "%s/%s", root && *root ? root : ".", g_shot_name);
+    else if (g_nshots > 1) snprintf(path, sizeof path, "%s/legendsvr_eye_%ld.ppm", root && *root ? root : ".", g_shot_at);
     else snprintf(path, sizeof path, "%s/legendsvr_eye.ppm", root && *root ? root : ".");
     FILE *f = fopen(path, "wb");
     if (f) {
         fprintf(f, "P6\n%u %u\n255\n", g_rbw, g_rbh);
         const uint8_t *px = m;
-        for (size_t i = 0; i < (size_t)g_rbw * g_rbh; i++) fwrite(px + i * 4, 1, 3, f);  // (RGBA; a BGRA image's red and blue swap)
+        uint8_t *row = malloc((size_t)g_rbw * 3);  // (RGBA; a BGRA image's red and blue swap)
+        for (uint32_t y = 0; row && y < g_rbh; y++) {
+            for (uint32_t x = 0; x < g_rbw; x++) memcpy(row + x * 3, px + ((size_t)y * g_rbw + x) * 4, 3);
+            fwrite(row, 1, (size_t)g_rbw * 3, f);
+        }
+        free(row);
         fclose(f);
         VLOG("draw: the headset's eye 0 written to %s\n", path);
     }
