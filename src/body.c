@@ -314,8 +314,9 @@ static float twist_about(const M3 *r, V3 u) {
 // - Where the elbow goes (its swivel about the shoulder-wrist line) is chosen each frame: the one where the hand's twist
 //   on the forearm (pronation / supination), the wrist's bend and the upper arm's roll stay in a human's range, the
 //   elbow down, out and a little back, the elbow and forearm (their thickness too) out of the chest, the upper arm no
-//   more than 50 degrees behind the chest or across it, and near where it was (palm up: the elbow in; palm down or
-//   overhead: out).
+//   more than 50 degrees behind the chest or across it, with both hands held the elbow on its own side of the chest's
+//   middle (9/10 of a shoulder's half width out: the elbows - sleeves - don't go into each other; one hand reaching
+//   across the body may cross it), and near where it was (palm up: the elbow in; palm down or overhead: out).
 // - What the arm still can't do is taken off the hand: its bend on the forearm is limited (70 degrees toward the palm,
 //   60 back, 20 toward the thumb, 30 away), its twist to 90 degrees either way; the twist joints share it (the
 //   wrist's all of it, the forearm's half) so no stretch of skin twists more than 45 degrees.
@@ -329,6 +330,7 @@ static struct { const float *inv; int n; V3 fb; float thumb[2]; } g_sk;
 typedef struct { bool ok; V3 sp, up, fwd, left; float L, rx, rz; } Chest;
 static Chest g_chest;
 static V3 g_prev_v[2];  // (each elbow's last swivel direction, in the chest's frame: left, up, forward)
+static bool g_both;     // (both hands posed: the elbows kept apart)
 static bool g_prev_ok[2];
 
 static float torso_depth(const Chest *c, V3 p, float margin) {  // (how far p is inside the chest grown by margin; 0 outside)
@@ -437,9 +439,11 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
             float x = dot(fdh, bf), wf = atan2f(-dot(fdh, bp), x) / DEG, wd = atan2f(-dot(fdh, tl), x) / DEG;
             V3 ud = mul(sub(E2, S), 1.0f / a);  // (the upper arm: behind the chest's plane, across it - a shoulder's limits)
             float ext = asinf(fminf(fmaxf(-dot(ud, fw), -1.0f), 1.0f)) / DEG, acr = asinf(fminf(fmaxf(-dot(ud, out), -1.0f), 1.0f)) / DEG;
+            // (the elbow on its own side of the chest's middle: the two elbows don't go into each other - hands at the face)
+            float xs = g_chest.ok ? dot(sub(E2, g_chest.sp), out) : 1.0f, hs = g_chest.rx / 0.85f;
             float pen = (torso_depth(&g_chest, E2, 0.15f * b) + torso_depth(&g_chest, mul(add(E2, W), 0.5f), 0.12f * b)) * 100;
             float cost = sq(over(fabsf(pro), 60) / 25) + sq(over(wf, 55) / 20) + sq(over(-wf, 45) / 20) + sq(over(wd, 15) / 12) +
-                         sq(over(-wd, 25) / 12) + 0.5f * sq(over(fabsf(hum), 100) / 30) + pref_w * (1 - dot(v, pref)) + sq(pen / 1.0f) + sq(over(ext, 50) / 10) + sq(over(acr, 50) / 10) +
+                         sq(over(-wd, 25) / 12) + 0.5f * sq(over(fabsf(hum), 100) / 30) + pref_w * (1 - dot(v, pref)) + sq(pen / 1.0f) + sq(over(ext, 50) / 10) + sq(over(acr, 50) / 10) + (g_both ? sq(over(0.9f * hs - xs, 0) / (0.12f * hs)) : 0) +
                          0.4f * (1 - dot(v, prev));
             if (cost < best) best = cost, bphi = phi;
         }
@@ -639,7 +643,7 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     }
     // the arms: your hands' place from the head the eyes were put on, at the character's head; the hands turned as the controllers are
     g_ikt[0].on = g_ikt[1].on = false;
-    g_chest = chest_of(ps);
+    g_chest = chest_of(ps), g_both = vb->hand_valid[0] && vb->hand_valid[1];
     if (g_ik && head >= 0 && vb->valid) {
         float as = g_arm_scale;
         int a0 = bone_at(ps, S_ARM_01), a1 = bone_at(ps, S_ARM_02), a2 = bone_at(ps, S_HAND);
@@ -972,6 +976,8 @@ static void socket_update(Pose *ps, const float *wm, const VrBody *vb, const boo
 //   wf/wd    the wrist's bend toward the palm (flexion; - extension) and toward the thumb (radial; - ulnar deviation)
 //   ext/acr/elev  the upper arm behind the chest's plane, across toward the other side, above level
 //   torso    how deep the elbow, forearm, wrist or hand is inside the chest (an elliptic cylinder from the shoulders' width)
+//   elat     the elbow's distance out from the chest's middle line, cm (its own side +): under a quarter of the
+//            shoulders' half width the two elbows go into each other (hands at the face, together)
 static float twist_rel(const Pose *ps, int c, int ref, V3 ax) {  // (c's twist about ax (model space, bind) relative to ref)
     M3 rn = bone_rot(ps, ref), rb = bind_rot(ps, ref), cn = bone_rot(ps, c), cb = bind_rot(ps, c);
     M3 rnt = m3_t(&rn), cbt = m3_t(&cb), rbt = m3_t(&rb);
@@ -1111,6 +1117,7 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
         float ext = asinf(fminf(fmaxf(-dot(u, cf), -1.0f), 1.0f)) * 57.29578f, acr = asinf(fminf(fmaxf(-dot(u, out), -1.0f), 1.0f)) * 57.29578f;
         float elev = asinf(fminf(fmaxf(dot(u, up), -1.0f), 1.0f)) * 57.29578f;
         V3 el = mul(norm(sub(E, S)), 1.0f);
+        float elat = dot(sub(E, sp), out) * 100;  // (cm the elbow is out from the chest's middle, on its own side)
         V3 pt = m3v(&ru, mul(fb, -1.0f)), nat = add(add(mul(up, -1.0f), mul(cf, -0.5f)), mul(out, 0.3f));
         pt = sub(pt, mul(u, dot(pt, u))), nat = sub(nat, mul(u, dot(nat, u)));
         float epoint = len(pt) > 0.2f && len(nat) > 0.2f ? angle_deg(pt, nat) : -1;
@@ -1144,12 +1151,13 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
         FLAG(ext > 60, "SHOULDER_BACK");
         FLAG(acr > 55, "SHOULDER_ACROSS");
         FLAG(deep > 1.5f, "IN_TORSO");
+        FLAG(elat < 0.25f * hs * 100, "ELBOWS_MEET");
         FLAG(reach < 0.98f && flex < 144 && miss > 1.0f, "MISS");
 #undef FLAG
         VLOG("ikcheck pose=%d name=%s side=%c reach=%.2f miss=%.1f out=%.1f rot=%.0f up=%+.1f fore=%+.1f stretch=%.1f@%d flex=%.0f "
              "bend=%.0f hum=%+.0f epoint=%.0f uroll=%+.0f pro=%+.0f r2=%+.0f rh=%+.0f seg=%.0f wf=%+.0f wd=%+.0f ext=%.0f acr=%.0f elev=%.0f "
-             "elbow=%+.2f,%+.2f,%+.2f torso=%.1f@%s flags=%s\n", pi, name, sc, reach, miss, outcm, rot, ua * 100, fo * 100, worst[h] * 100,
-             wb[h], flex, bside, hum, epoint, uroll, pro, t2, th, seg, wf, wd, ext, acr, elev, dot(el, out), dot(el, up), dot(el, cf), deep,
+             "elbow=%+.2f,%+.2f,%+.2f elat=%.1f torso=%.1f@%s flags=%s\n", pi, name, sc, reach, miss, outcm, rot, ua * 100, fo * 100, worst[h] * 100,
+             wb[h], flex, bside, hum, epoint, uroll, pro, t2, th, seg, wf, wd, ext, acr, elev, dot(el, out), dot(el, up), dot(el, cf), elat, deep,
              dk >= 0 ? pn[dk] : "-", o ? fl : "-");
     }
     if (wother > 0.01f) VLOG("ikcheck pose=%d name=%s other stretch=%.1f@%d\n", pi, name, wother * 100, wob);
