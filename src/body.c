@@ -682,8 +682,8 @@ static float arm_auto(float H, float ts, const float eo[3]) {
 // ---- Standing (body = arms, first person): while the game's character stands still - no stick, not moving, on foot (not
 // riding, swimming, gliding), no event - the lower body is the mod's, not the game's idle (its weight on one leg, the
 // hips pushed out sideways, a knee bent, slowly shifting: under the straightened upper body the character looked tilted).
-// - The hips level, under your head, turned the way your body faces (your head's ahead and your hands' middle; they
-//   follow it past 20 degrees); the spine straight on them (the bind's), the chest turned toward where you face.
+// - The hips level, under your head, turned the way your body faces (your head's ahead and - twice that - your hands'
+//   middle, when it's ahead of you; they follow it past 20 degrees); the spine straight on them (the bind's), the chest turned toward where you face.
 // - The feet planted (in the world) a shoulder width apart, toes ahead; each leg a two-bone IK hip -> knee -> ankle with
 //   the knee's hinge from the model's real forward (+z: the bind's thigh x ahead - the arms' elbow had been built from -z
 //   and bent backwards), the knee over the toes, its bend 145 degrees at most; the foot flat on the ground (the ankle
@@ -821,7 +821,7 @@ static float stance_begin(Pose *ps, const float *wm, const VrBody *vb, const Leg
     if (len(hf) > 1e-3f) hf = norm(hf);
     if (vb->hand_valid[0] && vb->hand_valid[1]) {
         V3 hm = level(sub(mul(add(at3(vb->hand[0]), at3(vb->hand[1])), 0.5f), at3(vb->head)));
-        if (len(hm) > 0.15f * vb->scale) hf = add(hf, norm(hm));
+        if (len(hm) > 0.15f * vb->scale) hf = add(hf, mul(norm(hm), 2.0f));  // (the hands weigh more: looking over a shoulder, the chest stays with them)
     }
     float psi_b = len(hf) > 1e-3f ? atan2f(hf.x, hf.z) : psi_m;
     if (!g_lg.planted) g_st.hy = psi_m;
