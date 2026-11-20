@@ -248,10 +248,17 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   turns to its new direction and its hinge's new axis (the bind's thigh x the bind's forward, +z - the knee only bends
   ahead), the shin folds on the same axis (145° at most), the foot and toe flat as in the bind pose, turned the feet's
   way. A heel lifts (about the ball of the foot, up to 50°) where the ankle would bend past 30° or the knee past its
-  limit. The feet are planted in the world: when the middle of hips and head drifts 0.28 leg lengths from between them
-  or the hips turn 40° from them, the foot farther from its place steps there (0.25 s, an arc 0.12 leg lengths high),
-  then the other if it's still needed. Moving (the model's place, or the left stick) hands the legs back to the game's
-  animation over 0.25 s: the game's ankle, foot and knee side are the IK's targets, blended with the stance's.
+  limit. The feet are planted in the world where the game's feet were as it stopped (nothing slides); settling steps
+  (after stopping, while crouching, and whenever 0.4 s pass without a step) put any foot 3 cm or 10° off its place
+  mirrored about the hips (a shoulder width, both as far ahead, toes the hips' way) there - one foot further out or
+  ahead bends one knee more and the body looks tilted; when the balance (the hips, and some of the head: 0.7 / 0.3) drifts
+  0.28 leg lengths from between them or the hips turn 40° from them, the foot farther from its place steps there
+  (0.25 s, an arc 0.12 leg lengths high), then the other if it's still needed. The hips face your body's way: your
+  head's ahead and, twice that, your hands' middle when it's ahead of the hips; they follow it past 20°. A lean is your
+  head moved and tipped the same way: the torso leans up to as far as the head tips (35° at most), a third of it in the
+  pelvis; tipped without moving (looking down) a little; crouching tips it forward up to 25°. Moving (the model's place,
+  or the left stick) hands the legs back to the game's animation over 0.25 s, the planted feet carried along: the
+  game's ankle, foot and knee side are the IK's targets, blended with the stance's.
 - **The arms.** The elbow is a hinge that bends the way an elbow does: the upper arm turns to both its new direction
   and its hinge's new axis (the bind pose's upper arm x the bind's forward - found from the thumbs, the model faces
   +z - carried by the bone), so the forearm only folds ahead of it, at most 145°. Where the elbow goes about the
@@ -325,7 +332,8 @@ view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: be
 - Real hardware: first tried in a Steam Frame (SteamVR 2.19.1, streaming) on 2026-11-05 - cutscenes, the name entry,
   the controllers, culling and the cinema screen were fixed from it; throwing by letting go, crouching, hud_scale and
   the swapchain lock fix were checked with Monado's simulated headset and made-up controllers only so far, and so was
-  the height menu (its feel - the panel's size and distance, the laser, the hold - is untried in a headset).
+  the height menu (its feel - the panel's size and distance, the laser, the hold - is untried in a headset), and so
+  were the standing legs (leaning, crouching, stepping: made-up head poses and a scripted stick).
 - The belt: the balls are drawn over the game's image (no depth from the game: your game hands don't hide them) and only
   in the headset (not the desktop window); recall only knows what the belt sent out.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
