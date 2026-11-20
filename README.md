@@ -36,9 +36,13 @@ game's third-person camera instead.
 **Your hands.** In first person you see just the player's two hands, where your controllers are and turned as you
 hold them; the rest of the body is folded away and the drawn hands stay still (the game's walk and idle animation would
 bob them). Only what's drawn changes: the game's own pose, its animation, movement and physics are untouched.
-`LEGENDSVR_BODY=arms`: the whole body - the legs and hips as the game animates them (walking, running), the upper body
-still and upright on them, its chest turned toward where you look, its arms reaching for the controllers (two-bone IK)
-with the fingers as above; an arm without a controller keeps the game's swing. `LEGENDSVR_BODY=game`: as the game
+`LEGENDSVR_BODY=arms`: the whole body - the legs and hips as the game animates them while you walk and run with the
+stick, the upper body still and upright on them, its chest turned toward where you look, its arms reaching for the
+controllers (two-bone IK) with the fingers as above; an arm without a controller keeps the game's swing. Standing still
+(on foot, no stick, no event) the legs are yours, not the game's idle (its weight on one leg and hips pushed out
+sideways had the straightened upper body looking tilted): the hips level under your head, the feet planted a shoulder
+width apart, toes ahead, knees soft, each leg a two-bone IK with the knee over the toes and the foot flat (the ankle
+takes the rest). It blends to and from the game's walk in a quarter of a second. `LEGENDSVR_BODY=game`: as the game
 animates it.
 
 **Your height, matched.** The character is shorter (or taller) than you: your head's and hands' movement is scaled
@@ -48,8 +52,12 @@ look exactly where they are. Your height comes from the floor (or `height = 180`
 Poké Ball belt sits at your hips by it. Standing straight, your eyes are at the character's: your head's height over the
 floor against your eye height (seated: where your head was at the start). Your arms' reach is matched too: the
 character's arm is straight where yours is straight, from your arm span (the height menu measures it; until then from
-your height), so its hand meets your controller instead of stopping short of it. With `body = arms` the body also follows your head: lean and the chest leans with you, step and it
-steps under you (drawn only - the character the game moves stays put).
+your height), so its hand meets your controller instead of stopping short of it. With `body = arms` the body also follows
+your head: lean (your head moved and tipped the same way) and the torso leans over the planted feet, the hips going the
+other way a little; crouch and the knees and hips bend to match (a slight dip to a full squat - the heels lift in a deep
+one - the torso tipping forward as the hips go back); look down at your feet and you see them. Walk around your room,
+lean far or turn your body past 45 degrees and the feet step - one at a time, a short arc - to stay under you (drawn
+only: the character the game moves stays put). Seated: no crouch.
 
 **Crouch for real.** Crouch and your character crouches too (Legends: Arceus' sneak - B pressed for you, the left stick
 at rest); stand up and it stands. A crouch you made with B stays. `crouch = 0`: off; seated: off.
@@ -114,7 +122,7 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_SEATED` | 0 | 1: you play seated - your height isn't measured, the view starts where your head is (not from the floor), no crouching |
 | `LEGENDSVR_ARM_SPAN` | 0 | your arm span, cm from controller to controller with your arms out to the sides (the height menu's Calibrate measures it; 0: 0.92 of your height) |
 | `LEGENDSVR_MATCH_HEIGHT` | 1 | 0: your movement 1:1 in meters whatever your height and the character's (1: scaled by the character's eye height over yours - its arms reach exactly as far as yours) |
-| `LEGENDSVR_BODY_FOLLOW` | 1 | `body = arms`: 0 keeps the body where the game has it when you lean or step (1: the chest leans toward your head, up to 25 degrees, and the body steps under it for the rest - drawn only) |
+| `LEGENDSVR_BODY_FOLLOW` | 1 | `body = arms`: 0 keeps the body where the game has it when you lean, crouch or step (1: it follows your head - the torso leans as your head tips, the hips go where your head is, the feet stay planted and step; drawn only) |
 | `LEGENDSVR_PREDICT_MS` | measured | how far ahead the head pose is predicted (default: the measured delay from a camera update to its image - frames between them x the frame time) |
 | `LEGENDSVR_SCREEN_M` / `LEGENDSVR_DISTANCE_M` | 3.2 / 2.2 | cinema screen width and distance, meters |
 | `LEGENDSVR_FIRST_PERSON` | 1 | 0: the game's third-person camera (head-tracked around it) |
@@ -139,7 +147,7 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_AIM_ASSIST` | 10 | belt, drawn balls / `throw_on = swing` only: a throw within this many degrees of the game's aim (its ZL lock on a Pokémon) takes the game's direction (0: never) |
 | `LEGENDSVR_THROW_GAIN` | 2.5 | a let-go ball's velocity x this (a firm throw, ~8 m/s, lands near the game's own speed) |
 | `LEGENDSVR_HUD_SCALE` | 0.6 | the game's interface in first person, x the eye's width (1: edge to edge) |
-| `LEGENDSVR_CROUCH` | 1 | 0: your crouching doesn't crouch your character |
+| `LEGENDSVR_CROUCH` | 1 | 0: your crouching doesn't crouch your character (the drawn legs still bend with you) |
 | `LEGENDSVR_WAIT_GPU` | on with SteamVR | 1: an eye's image goes to the compositor once drawn (SteamVR 2.19.1 reads it unfinished: a Steam Frame's sharp gaze region showed an old image) |
 | `LEGENDSVR_CULL_FIX` | 1 | 0: the game decides what to draw from its own camera (characters vanish when you look away from where it faces) |
 | `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
@@ -232,6 +240,17 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   body object's turns later than what's seen). The joints it needs (neck, head, the arm chains) are palette slots,
   the same for every human of a game. Z-A's clothes copy the body's bones rather than hang from them: bones that
   stood exactly where a moved one stood move with it. Found with the recomp's `LARECOMP_HWWATCH` on a palette entry.
+- **The legs.** Their joints are palette slots past the arms' (Legends: Arceus' waist 1, thighs 64 / 69, knees 65 / 70,
+  feet 66 / 71, toes 67 / 72; Z-A's waist 0, then 63 / 69, 64 / 70, 65 / 71, 66 / 72 - `LEGENDSVR_SKEL_LOG=1` lists
+  every body slot with its bind place). Standing still the waist is put level at the standing height (the knees
+  soft, 12°), the spine and hips' joints straight on it, the body moved so the head is where yours is; each leg's thigh
+  turns to its new direction and its hinge's new axis (the bind's thigh x the bind's forward, +z - the knee only bends
+  ahead), the shin folds on the same axis (145° at most), the foot and toe flat as in the bind pose, turned the feet's
+  way. A heel lifts (about the ball of the foot, up to 50°) where the ankle would bend past 30° or the knee past its
+  limit. The feet are planted in the world: when the middle of hips and head drifts 0.28 leg lengths from between them
+  or the hips turn 40° from them, the foot farther from its place steps there (0.25 s, an arc 0.12 leg lengths high),
+  then the other if it's still needed. Moving (the model's place, or the left stick) hands the legs back to the game's
+  animation over 0.25 s: the game's ankle, foot and knee side are the IK's targets, blended with the stance's.
 - **The arms.** The elbow is a hinge that bends the way an elbow does: the upper arm turns to both its new direction
   and its hinge's new axis (the bind pose's upper arm x the bind's forward - found from the thumbs, the model faces
   +z - carried by the bone), so the forearm only folds ahead of it, at most 145°. Where the elbow goes about the
@@ -285,8 +304,16 @@ been posed for 5 s after that present; each pose is checked (`ikcheck` lines in 
 its side, the twists, the wrist, the shoulder, the hand in the chest - body.c's `ik_check` says what each number is)
 and shot from each view to `legendsvr_pose_<n>_<name>_<view>.ppm`; with `LEGENDSVR_BODY=arms`),
 `LEGENDSVR_TEST_POSE_VIEWS=eye,front,left,right,back,above`, `LEGENDSVR_TEST_POSE_SETTLE=<presents>` (24),
-`LEGENDSVR_TEST_POSE_HOLD=<presents>` (16 per view), `LEGENDSVR_IK_CHECK=<presents>` (the same check every that many
-presents, outside a sweep), `LEGENDSVR_TEST_MENU=<script>[@<present>]` (the height menu through made-up controllers and
+`LEGENDSVR_TEST_POSE_HOLD=<presents>` (16 per view), `LEGENDSVR_TEST_POSE_FRAME=body` (the outside views at the hips
+from further away: the whole body, the feet too; the view `down` is the eye looking 65 degrees down; a pose line may end
+with a head roll, degrees, + to the left), `LEGENDSVR_IK_CHECK=<presents>` (the same check every that many
+presents, outside a sweep; with it the legs' check: "legcheck" lines - the knee's bend and its axis, its twist and where it
+points against the toes, the ankle, the heel, the foot over the ground and the game's own foot, the most a planted foot
+moved in a frame, the hips' line, the lean, the balance over the feet; body.c's `leg_check` says what each is; the leg
+sweep is `test/legposes.txt`, made by `test/legposes.py`, and `test/leg_report.py` puts two runs' side by side),
+`LEGENDSVR_LEG_LOG=1` (each frame how far the drawn hips, knees and ankles moved against the game's own - "legpop" - and
+each step), `LEGENDSVR_TEST_STICK=<present>` (the left stick from then: a walk ahead, still, a run, still, a walk right,
+still - the legs' blend), `LEGENDSVR_TEST_NO_STANCE=1` (the game's legs while standing, as before), `LEGENDSVR_TEST_MENU=<script>[@<present>]` (the height menu through made-up controllers and
 presses: open it, point at a row, pull a trigger, a T-pose, a hand on the floor, a game button, outside views and eye
 shots to `legendsvr_menu_<name>.ppm` - `src/menu.c` says the commands, `test/menu_test.txt` runs through all of it;
 `@<present>!` starts at that present whatever is shown, the title's cinema screen too). `test/ik_sheet.py` makes contact sheets of a sweep's shots (a row per pose, a column per
@@ -301,6 +328,8 @@ view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: be
 - The belt: the balls are drawn over the game's image (no depth from the game: your game hands don't hide them) and only
   in the headset (not the desktop window); recall only knows what the belt sent out.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
-- Legs from your real height; crouching only crouches (no kneeling). (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
+- The legs stand on the model's ground plane (its origin's height): on a slope a foot can float or sink - the game's own
+  ground under each foot isn't read yet; the drawn steps don't move the character the game moves (room-scale walking is
+  drawn only). Crouching only crouches (no kneeling, no sitting). (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
   your head is then becomes the character's head; the height menu has its own.)
 - Legends Z-A's near plane (the first-person arms close to the eyes may clip).

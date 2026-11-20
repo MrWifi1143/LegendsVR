@@ -52,6 +52,7 @@ static volatile bool g_user_reset;
 static volatile float g_floor_eye;  // (your eyes over the floor now - the runtime's STAGE, corrected - 0: not known)
 static volatile float g_floor_off;  // LEGENDSVR_FLOOR_OFFSET (meters here)
 static volatile bool g_seated;      // LEGENDSVR_SEATED=1
+static bool g_stand_eye;            // (your crouch crouched the character: the eyes at the standing head's height - body.c)
 static volatile float g_floor_y;    // (the real floor's height in the local space; g_floor_have: known)
 static volatile bool g_floor_have;
 static volatile float g_rc_yaw;     // (the height menu's recenter: the local space's heading that is ahead - radians)
@@ -425,7 +426,7 @@ static void cull_set(uint64_t self, V3 eye, V3 X, V3 Y, V3 Z) {
 // each (default 16), the headset's eye 0 written in each to legendsvr_pose_<pose>_<view>.ppm (draw.c). The
 // views other than the eye look at the chest from 0.8 character eye heights away (in the frame of the game camera: front
 // = before the character); LEGENDSVR_TEST_POSE_FRAME=body: at the hips from 1.3 - the whole body, the feet too.
-enum { SV_EYE, SV_FRONT, SV_LEFT, SV_RIGHT, SV_BACK, SV_ABOVE, SV_DOWN, SV_N };  // (down: the eye looking 55 degrees lower)
+enum { SV_EYE, SV_FRONT, SV_LEFT, SV_RIGHT, SV_BACK, SV_ABOVE, SV_DOWN, SV_N };  // (down: the eye looking 65 degrees down)
 static const char *const k_view_name[SV_N] = {"eye", "front", "left", "right", "back", "above", "down"};
 typedef struct {
     char name[48];
@@ -707,20 +708,24 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 // was at the start)
                 float bind = vr_body_eye_height(), ue = user_eye(), drop = g_origin_have ? head_origin().y - s.pose.p[1] : 0;
                 if (g_floor_eye > 0 && tlo[1] == 0) drop = ue - g_floor_eye;  // (LEGENDSVR_TEST_CROUCH's made-up crouch: from the start)
-                bool gc = bind > 0 && r.y < 0.75f * bind;  // (the character crouched)
+                // (the character's crouch: its head as the game animates it - standing still the drawn legs are the mod's)
+                float gy = vr_body_game_head() > 0 ? vr_body_game_head() : r.y;
+                bool gc = bind > 0 && gy < 0.75f * bind;  // (the character crouched)
                 if (r.y > 0.97f * bind) stand_y = r.y;  // (upright: not on the way down)
                 bool w = want ? drop > 0.20f * ue : drop > 0.28f * ue;
                 bool arceus = g_game->target_off == 0x320;  // (Arceus: B crouches - in Z-A B is something else)
+                uint32_t btn = 1u << 1;
                 bool on = g_crouch && !g_seated && !vr_menu_is_open();  // (seated, or reaching for the floor in the menu: never)
                 if (on && arceus && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
-                    bool upright = r.y > 0.9f * bind && r.y < 1.1f * bind;  // (on foot, standing - not riding, swimming...)
-                    if (w && !gc && upright) vr_press(1u << 1), ours = true, last_press = present, VLOG("crouch: you crouched - so does your character\n");
-                    else if (!w && gc && ours) vr_press(1u << 1), ours = false, last_press = present, VLOG("crouch: you stood up - so does your character\n");
+                    bool upright = gy > 0.9f * bind && gy < 1.1f * bind;  // (on foot, standing - not riding, swimming...)
+                    if (w && !gc && upright) vr_press(btn), ours = true, last_press = present, VLOG("crouch: you crouched - so does your character\n");
+                    else if (!w && gc && ours) vr_press(btn), ours = false, last_press = present, VLOG("crouch: you stood up - so does your character\n");
                     want = w;
                 } else if (w == want) {}
                 else if (!on || !arceus || in_event()) want = w;
                 if (!gc && !w) ours = false;
                 if (gc && ours && stand_y > 0) r.y = stand_y;
+                g_stand_eye = gc && ours && stand_y > 0;
             }
             if (!have_rel || dot(sub(r, rel), sub(r, rel)) > 1.0f * g_scale * g_scale) rel = r, have_rel = true;  // (a jump: taken at once)
             else {  // (followed with a time constant: the stride's bob - ±7 cm, 3.3 a second running - stays out of your eyes)
@@ -855,6 +860,12 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         VrBody b = {.valid = player_at(self, &pf), .first = first, .feet = {pf.x, pf.y, pf.z}, .yaw = atan2f(-Zb.x, -Zb.z),
                     .scale = ts, .head_joint = {joint.x, joint.y, joint.z}, .user_height = vr_user_height(),
                     .eye_off = {0, g_eye_up * g_scale, g_eye_fwd * g_scale}};
+        {   // (your head's turn: the headset's - the sweep's made-up one; not the tests' extra turn of the picture)
+            const float *hq = sp ? s.pose.q : hv.head.q;
+            V3 f = TO_WORLD(qrot(hq, v3(0, 0, -1))), u = TO_WORLD(qrot(hq, v3(0, 1, 0)));
+            b.head_fwd[0] = f.x, b.head_fwd[1] = f.y, b.head_fwd[2] = f.z, b.head_up[0] = u.x, b.head_up[1] = u.y, b.head_up[2] = u.z;
+            b.seated = g_seated, b.stand_eye = g_stand_eye;
+        }
         V3 hd = add(head_world, mul(TO_WORLD(sub(v3(hv.head.p[0], hv.head.p[1], hv.head.p[2]), origin)), ts));
         b.head[0] = hd.x, b.head[1] = hd.y, b.head[2] = hd.z;
         b.lean[0] = hd.x - head_world.x, b.lean[1] = hd.y - head_world.y, b.lean[2] = hd.z - head_world.z;
@@ -918,8 +929,9 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (have < 0) have = getenv("LEGENDSVR_TEST_CAM") && sscanf(getenv("LEGENDSVR_TEST_CAM"), "%f,%f,%f", &off[0], &off[1], &off[2]) == 3;
         if (have) { V3 o = mul(TO_WORLD(v3(off[0], off[1], off[2])), g_scale); eye = add(eye, o), g_test_cam = o; }
     }
-    if (sview == SV_DOWN) {  // (the sweep's eye looking down at the body - the picture only: the head's turn the body follows stays)
-        float c = cosf(55.0f * 3.14159265f / 180.0f), sn = sinf(55.0f * 3.14159265f / 180.0f);
+    if (sview == SV_DOWN) {  // (the sweep's eye looking down at the body, 65 degrees - the picture only: the head's turn the body follows stays)
+        float pa = 65.0f * 3.14159265f / 180.0f - asinf(fminf(fmaxf(-dot(mul(Z, -1.0f), Yb), -1.0f), 1.0f));
+        float c = cosf(pa), sn = sinf(pa);
         V3 y2 = sub(mul(Y, c), mul(Z, sn)), z2 = add(mul(Y, sn), mul(Z, c));
         Y = y2, Z = z2;
     } else if (sview != SV_EYE) {  // (the sweep's outside views - or the menu test's: looking at the chest from around the character)

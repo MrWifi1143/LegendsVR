@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ik_sheet.py <shots dir> <out prefix> [ikcheck.log] [--rows N] [--poses a,b,..] [--views v1,v2,..] [--tile W] [--crop F]
 # The IK pose sweep's shots (legendsvr_pose_<n>_<name>_<view>.png) as contact sheets: a row per pose (its name, and its
-# flags from the ikcheck log in red), a column per view (the middle F of each shot's width: the body - default 0.5). Several sheets of N rows: <out prefix>_1.png ...
+# flags from the ikcheck log in red: arms L / R, legs legL / legR, B the body's legcheck), a column per view (the middle F of each shot's width: the body - default 0.5). Several sheets of N rows: <out prefix>_1.png ...
 import glob, os, re, sys
 from PIL import Image, ImageDraw, ImageFont
 
@@ -18,11 +18,13 @@ if log:
     for line in open(log, errors='replace'):
         m = re.search(r'ikcheck pose=(\d+) name=\S+ side=([LR]) .*flags=(\S+)', line)
         if m and m.group(3) != '-': flags.setdefault(int(m.group(1)), []).append('%s:%s' % (m.group(2), m.group(3)))
+        m = re.search(r'legcheck pose=(\d+) name=\S+ (?:side=)?([LR]|body) .*flags=(\S+)', line)  # (the legs': leg L / R, body B)
+        if m and m.group(3) != '-': flags.setdefault(int(m.group(1)), []).append('%s:%s' % ({'L': 'legL', 'R': 'legR'}.get(m.group(2), 'B'), m.group(3)))
 shots = {}
 for f in glob.glob(os.path.join(d, 'legendsvr_pose_*.png')):
     m = re.match(r'legendsvr_pose_(\d+)_(.+)_([a-z]+)\.png$', os.path.basename(f))
     if m: shots.setdefault((int(m.group(1)), m.group(2)), {})[m.group(3)] = f
-order = ['eye', 'front', 'left', 'right', 'back', 'above']
+order = ['eye', 'down', 'front', 'left', 'right', 'back', 'above']
 vs = views.split(',') if views else [v for v in order if any(v in s for s in shots.values())]
 keys = sorted(shots)
 if want:

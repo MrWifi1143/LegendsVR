@@ -109,6 +109,9 @@ typedef struct {
     float wrist[2][3], wrist_rot[2][9];
     float user_height;    // (your height, meters - the arm reach's auto)
     float eye_off[3];     // (the eyes from the character's head joint, world units: left, up, forward)
+    float head_fwd[3], head_up[3];  // (where your head looks and its up, world: the body faces and leans with it)
+    bool seated;          // (seated: your crouch isn't the body's)
+    bool stand_eye;       // (the eyes kept at the standing head's height: the game crouched for your crouch - camera.c)
 } VrBody;
 void vr_body_install(uint64_t title_id);
 
@@ -248,6 +251,9 @@ uint64_t vr_player_body(void);
 void vr_body_set(const VrBody *b);
 // body.c -> camera.c: the player character's head joint as last drawn (world), its forward and up; false: not known
 bool vr_body_head(float p[3], float fwd[3], float up[3]);
+// body.c -> camera.c: the character's head joint over its feet as the game animates it (world units; 0 not known) - its
+// crouch, whatever the drawn legs do
+float vr_body_game_head(void);
 // body.c -> throw.c: where a ball held in hand h sits - the hand's attach joint as drawn - from that controller's grip pose
 // (meters, along its x, y, z axes), and k: your meters per unit of the character's model (its sizes as you see them);
 // false: not known (no posed hand lately: the ball goes by the controller)

@@ -663,11 +663,11 @@ static long g_shot_at;  // (the present being written; several shots (LEGENDSVR_
 static int g_nshots;
 static char g_shot_name[160];  // (a pose sweep's shot: its file name)
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present) {
-    static long want[16];
+    static long want[64];
     static int nwant = -1, next;
     if (nwant < 0) {
         nwant = 0;
-        for (const char *e = getenv("LEGENDSVR_SC_SHOT"); e && *e && nwant < 16;) {
+        for (const char *e = getenv("LEGENDSVR_SC_SHOT"); e && *e && nwant < 64;) {
             char *end;
             long v = strtol(e, &end, 10);
             if (end == e) break;

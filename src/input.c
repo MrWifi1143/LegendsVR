@@ -451,6 +451,17 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrViews *v
         XrHapticActionInfo hi = {XR_TYPE_HAPTIC_ACTION_INFO, NULL, g_act[A_HAPTIC], g_hand_path[h]};
         xrApplyHapticFeedback(s, &hi, (const XrHapticBaseHeader *)&hv);
     }
+    {   // (LEGENDSVR_TEST_STICK=<present>: the left stick from then - a walk ahead 1.5 s, still 2.5 s, a run ahead 1 s, still,
+        // a walk right 0.7 s, still: the legs' blend between the game's walk and the stance)
+        static long ts = -1;
+        if (ts < 0) ts = getenv("LEGENDSVR_TEST_STICK") ? atol(getenv("LEGENDSVR_TEST_STICK")) : 0;
+        long k = (long)vr_present_count - ts;
+        if (ts && k >= 0 && k < 640) {
+            if (k < 90) ax[1] = 14000;
+            else if (k >= 240 && k < 300) ax[1] = 32767;
+            else if (k >= 450 && k < 490) ax[0] = 14000;
+        }
+    }
     g_left_idle = abs(ax[0]) < 8000 && abs(ax[1]) < 8000;
     vr_api->set_pad(b, ax[0], ax[1], ax[2], ax[3]);
 }
