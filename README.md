@@ -44,12 +44,34 @@ animates it.
 **Your height, matched.** The character is shorter (or taller) than you: your head's and hands' movement is scaled
 by its eye height over yours, so your reach is its reach - its arms neither stretch for a tall player's hands nor bunch
 up for a short one's - and since the world, your hands and your eyes' distance apart all scale alike, your hands still
-look exactly where they are. Your height comes from the floor (or `height = 180` in cm), and the Poké Ball belt sits
-at your hips by it. With `body = arms` the body also follows your head: lean and the chest leans with you, step and it
+look exactly where they are. Your height comes from the floor (or `height = 180` in cm, or the height menu), and the
+Poké Ball belt sits at your hips by it. Standing straight, your eyes are at the character's: your head's height over the
+floor against your eye height (seated: where your head was at the start). Your arms' reach is matched too: the
+character's arm is straight where yours is straight, from your arm span (the height menu measures it; until then from
+your height), so its hand meets your controller instead of stopping short of it. With `body = arms` the body also follows your head: lean and the chest leans with you, step and it
 steps under you (drawn only - the character the game moves stays put).
 
 **Crouch for real.** Crouch and your character crouches too (Legends: Arceus' sneak - B pressed for you, the left stick
-at rest); stand up and it stands. A crouch you made with B stays. `crouch = 0`: off.
+at rest); stand up and it stands. A crouch you made with B stays. `crouch = 0`: off; seated: off.
+
+**The height menu.** Hold the menu button (+) for a second - a short press still goes to the game; the Valve Index has
+no menu button: hold both stick buttons - and a panel opens in front of you (both games; on the cinema screen when
+there's no first-person view). Point at it with a controller's laser and pull the trigger; the sticks work it too (up /
+down a row, left / right changes it). While it's open the controllers are the menu's: the game gets nothing.
+
+| Row | What it does |
+|---|---|
+| Calibrate | Stand straight, arms out to the sides, pull a trigger: your height (your eyes over the floor) and your arm span (controller to controller) in one go. The arm reach is then the one that has the character's arm straight where yours is |
+| Height | -/+ a centimetre (held: repeats), Auto: measured from the floor |
+| Floor | -/+ a centimetre when the headset's floor is off; Touch floor: put a controller on the floor and pull its trigger |
+| Arm reach | your hands' reach x this, -/+ 0.01; Auto: from your arm span (calibrated), else your height |
+| Posture | Standing, or Seated: your height isn't measured (set it, or Calibrate takes it from your arm span), the view starts where your head is, crouching is off |
+| View | Recenter: where you face becomes ahead, your head the character's (the mod's own - OpenXR has no recenter an application can ask for; SteamVR's Reset View is followed too). Reset all: the defaults, the calibration forgotten |
+| Done | closes it (so do the held menu button and B) |
+
+Changes apply at once - you see the body follow - and are written into `legendsvr.ini` (`height`, `floor_offset`,
+`seated`, `arm_span`, `arm_scale`: their lines changed in place, your other lines and comments kept). A setting an
+environment variable sets wins and shows as locked.
 
 **The interface where you can read it.** The game's interface (the dialogue, the ball counter, the hints) is pulled in
 from the lenses' rim toward the middle of your view: `hud_scale` (0.6) of the eye's width.
@@ -87,7 +109,10 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_STEREO` | 1 | 0: mono, one view for both eyes (smoother at 30 fps, no depth) |
 | `LEGENDSVR_KEEP_PITCH` | 0 | 1: keep the game camera's pitch (your head adds to it) |
 | `LEGENDSVR_WORLD_SCALE` | 1 | game units per meter of head movement |
-| `LEGENDSVR_HEIGHT` | auto | your height (cm), for matching it to the character's. Auto: your eye height measured over the floor (SteamVR's play area) - the highest you've stood, from 3 s of standing on, again after a Reset View; seated it's taken as at least 1.35 m, so set it if you play seated |
+| `LEGENDSVR_HEIGHT` | auto | your height (cm), for matching it to the character's (the height menu sets it). Auto: your eye height measured over the floor (SteamVR's play area) - the highest you've stood, from 3 s of standing on, again after a Reset View; seated: from your arm span |
+| `LEGENDSVR_FLOOR_OFFSET` | 0 | cm the headset's floor is off (+: the real floor is higher than it says) - the height menu's Floor row |
+| `LEGENDSVR_SEATED` | 0 | 1: you play seated - your height isn't measured, the view starts where your head is (not from the floor), no crouching |
+| `LEGENDSVR_ARM_SPAN` | 0 | your arm span, cm from controller to controller with your arms out to the sides (the height menu's Calibrate measures it; 0: 0.92 of your height) |
 | `LEGENDSVR_MATCH_HEIGHT` | 1 | 0: your movement 1:1 in meters whatever your height and the character's (1: scaled by the character's eye height over yours - its arms reach exactly as far as yours) |
 | `LEGENDSVR_BODY_FOLLOW` | 1 | `body = arms`: 0 keeps the body where the game has it when you lean or step (1: the chest leans toward your head, up to 25 degrees, and the body steps under it for the rest - drawn only) |
 | `LEGENDSVR_PREDICT_MS` | measured | how far ahead the head pose is predicted (default: the measured delay from a camera update to its image - frames between them x the frame time) |
@@ -103,7 +128,7 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_IK` | 1 | 0: the arms as the game animates them |
 | `LEGENDSVR_HIDE_HEAD` | 1 | 0: keep the character's head in first person |
 | `LEGENDSVR_BODY_TURN` | 70 | degrees the chest may turn toward your view (0: never) |
-| `LEGENDSVR_ARM_SCALE` | 1 | your hands' distance from your head x this (1: where your hands really are; 0: scaled to the character's arm over an adult's, 0.62 m) |
+| `LEGENDSVR_ARM_SCALE` | auto | your hands' distance from your head x this. Auto (0 too): the character's arm straight where yours is straight - your T-pose from your arm span, mapped as the IK maps your hands, the reach that puts the character's wrist an arm's length from its shoulder there; 1: your hands' real reach (the character's hand stops short of it: its arms are shorter for its size) |
 | `LEGENDSVR_RESOLUTION` | 1 | the render height x this of the headset's recommended eye height (0: the game's own setting) |
 | `LEGENDSVR_HUD_DEPTH` | 2 | meters away the game's interface (ball count, prompts) appears (0: at infinity, as drawn) |
 | `LEGENDSVR_EYE_SHAPED` | 1 | 0: the game's image 16:9 (the desktop window normal; about half of it drawn for nothing) |
@@ -167,10 +192,11 @@ chain (LZ&A Recomp after 2026-11-04): an older one runs its own mouse-look hook 
 | bumpers | grips | grips | L / R |
 | triggers | triggers | triggers | ZL / ZR |
 | sticks (click) | sticks (click) | sticks (click) | sticks (L / R stick buttons) |
-| menu / view | left menu / - | - | + / - |
+| menu / view | left menu / - | - | + / - (+ held a second: the height menu) |
 | left d-pad | - | - | d-pad |
 
-Other controllers get SteamVR's remapping of one of these. Your gamepad and keyboard still work alongside.
+Other controllers get SteamVR's remapping of one of these. Your gamepad and keyboard still work alongside. The height
+menu: + held a second (Valve Index: both stick buttons held a second); while it's open the controllers drive it only.
 
 **Sharp in the headset.** The game renders as many lines as the headset recommends for an eye (SteamVR's resolution
 slider changes that; `LEGENDSVR_RESOLUTION` scales it, 0: the game's Internal resolution setting instead), in the eye's
@@ -260,18 +286,21 @@ its side, the twists, the wrist, the shoulder, the hand in the chest - body.c's 
 and shot from each view to `legendsvr_pose_<n>_<name>_<view>.ppm`; with `LEGENDSVR_BODY=arms`),
 `LEGENDSVR_TEST_POSE_VIEWS=eye,front,left,right,back,above`, `LEGENDSVR_TEST_POSE_SETTLE=<presents>` (24),
 `LEGENDSVR_TEST_POSE_HOLD=<presents>` (16 per view), `LEGENDSVR_IK_CHECK=<presents>` (the same check every that many
-presents, outside a sweep). `test/ik_sheet.py` makes contact sheets of a sweep's shots (a row per pose, a column per
+presents, outside a sweep), `LEGENDSVR_TEST_MENU=<script>[@<present>]` (the height menu through made-up controllers and
+presses: open it, point at a row, pull a trigger, a T-pose, a hand on the floor, a game button, outside views and eye
+shots to `legendsvr_menu_<name>.ppm` - `src/menu.c` says the commands, `test/menu_test.txt` runs through all of it;
+`@<present>!` starts at that present whatever is shown, the title's cinema screen too). `test/ik_sheet.py` makes contact sheets of a sweep's shots (a row per pose, a column per
 view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: before and after).
 
 ## Not yet
 
 - Real hardware: first tried in a Steam Frame (SteamVR 2.19.1, streaming) on 2026-11-05 - cutscenes, the name entry,
   the controllers, culling and the cinema screen were fixed from it; throwing by letting go, crouching, hud_scale and
-  the swapchain lock fix were checked with Monado's simulated headset and made-up controllers only so far. Seated:
-  `crouch = 0` (sitting down reads as crouching).
+  the swapchain lock fix were checked with Monado's simulated headset and made-up controllers only so far, and so was
+  the height menu (its feel - the panel's size and distance, the laser, the hold - is untried in a headset).
 - The belt: the balls are drawn over the game's image (no depth from the game: your game hands don't hide them) and only
   in the headset (not the desktop window); recall only knows what the belt sent out.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
 - Legs from your real height; crouching only crouches (no kneeling). (Recentering: the runtime's own - SteamVR's Reset View - is followed: where
-  your head is then becomes the character's head.)
+  your head is then becomes the character's head; the height menu has its own.)
 - Legends Z-A's near plane (the first-person arms close to the eyes may clip).

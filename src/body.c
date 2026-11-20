@@ -36,10 +36,23 @@ enum { BODY_HANDS, BODY_ARMS, BODY_GAME };
 static int g_mode = BODY_HANDS;
 static bool g_hide_head = true;   // LEGENDSVR_HIDE_HEAD=0: the head stays (in first person it's in the way)
 static float g_turn = 70.0f;      // LEGENDSVR_BODY_TURN: degrees the chest may turn toward the view (0: never)
-static float g_arm_scale = 1.0f;  // LEGENDSVR_ARM_SCALE: your hands' reach from your head x this (1: the hands where
-                                  // yours are; 0: scaled to the character's arm over an adult's, 0.62 m)
+// LEGENDSVR_ARM_SCALE: your hands' reach from your head x this (1: the hands where yours are); auto (the default; 0 too):
+// the character's arm straight where yours is straight (arm_auto) - from your arm span (LEGENDSVR_ARM_SPAN, cm: the
+// height menu's calibration measures it), else from your height
+static volatile float g_arm_scale = 0;
+static volatile float g_span;     // (meters, controller to controller; 0: not measured)
+static volatile float g_arm_now = 1.0f;  // (the reach in use)
 static float g_wrist = 0.07f;     // LEGENDSVR_WRIST_OFFSET: meters from where the controller is held back to the wrist
 static float g_palm = 0.025f;     // LEGENDSVR_PALM_OFFSET: meters from the handle's middle (the grip pose) to the hand's, toward its back
+
+// The arms' measures (pose_head, from the bind pose: world units, in the model's frame - +y up, +z ahead): each shoulder
+// from the head joint, each arm's length from the shoulder to the wrist
+static struct { bool valid; struct { float x, y, z; } sh[2]; float len[2]; } g_ag;
+float vr_arm_scale_cfg(void) { return g_arm_scale; }
+void vr_set_arm_scale(float s) { g_arm_scale = s > 0 ? s : 0; }
+float vr_arm_scale_now(void) { return g_arm_now; }
+float vr_arm_span(void) { return g_span; }
+void vr_set_arm_span(float m) { g_span = m > 0 ? m : 0; }
 
 // the player's head as last posed (camera.c puts the eyes there)
 static struct { bool valid; float p[3], fwd[3], up[3], facing[3]; uint64_t present; } g_head;  // (facing: the body's, level - its model's -z)
@@ -504,6 +517,22 @@ static void pose_head(Pose *ps, const float *wm) {
     M3 hr = bone_rot(ps, head), hb = bind_rot(ps, head), hbt = m3_t(&hb);
     M3 rel = m3_mul(&hr, &hbt);  // (the bind pose's +z (forward) and +y (up), as the head is now)
     g_char_eye = bind_pos(ps, head).y * len(X);  // (the model stands on its origin)
+    if (!g_ag.valid) {
+        int ok = 0;
+        for (int h = 0; h < 2; h++) {
+            int a0 = bone_at(ps, S_ARM_01 + h), a1 = bone_at(ps, S_ARM_02 + h), a2 = bone_at(ps, S_HAND + h);
+            if (a0 < 0 || a1 < 0 || a2 < 0) continue;
+            V3 d = mul(sub(bind_pos(ps, a0), bind_pos(ps, head)), len(X));
+            g_ag.sh[h].x = d.x, g_ag.sh[h].y = d.y, g_ag.sh[h].z = d.z;
+            g_ag.len[h] = (len(sub(bind_pos(ps, a1), bind_pos(ps, a0))) + len(sub(bind_pos(ps, a2), bind_pos(ps, a1)))) * len(X);
+            ok++;
+        }
+        if (ok == 2) {
+            g_ag.valid = true;
+            VLOG("arms: shoulders %.3f %.3f %.3f / %.3f %.3f %.3f from the head joint, arms %.3f / %.3f (world units)\n", g_ag.sh[0].x,
+                 g_ag.sh[0].y, g_ag.sh[0].z, g_ag.sh[1].x, g_ag.sh[1].y, g_ag.sh[1].z, g_ag.len[0], g_ag.len[1]);
+        }
+    }
     V3 f = m3v(&rel, FWD), u = m3v(&rel, v3(0, 1, 0));
     V3 fw = norm(add(mul(X, f.x), add(mul(Y, f.y), mul(Z, f.z)))), uw = norm(add(mul(X, u.x), add(mul(Y, u.y), mul(Z, u.z))));
     pthread_mutex_lock(&g_lock);
@@ -580,6 +609,29 @@ static void still_upper(Pose *ps, int spine, float yaw, const bool game_arm[2]) 
     }
 }
 
+// The arm reach's auto: the one that has the character's arm straight where yours is - your arms out to the sides (a
+// T-pose: the grips half your arm span out from your eyes' middle, 0.12 of your height below them, 3 cm behind, pointing
+// ahead), each mapped as the IK maps a hand (from the head joint: (the eyes' offset + your hand from your eyes x the
+// movement's scale) x the reach, the wrist wrist_offset back along the controller), the reach the one that puts that
+// wrist the arm's length from its shoulder. Your span: as the height menu measured it, else 0.92 of your height (the
+// grips' span is your fingertips' less two hands; that's about your height). H meters, ts world units per meter, eo
+// the eyes from the head joint (world: left, up, ahead).
+static float arm_auto(float H, float ts, const float eo[3]) {
+    if (!g_ag.valid || H < 0.8f || ts <= 0) return 1.0f;
+    float span = g_span > 0.5f ? g_span : 0.92f * H, sum = 0;
+    int n = 0;
+    for (int h = 0; h < 2; h++) {
+        float side = g_ag.sh[h].x >= 0 ? 1.0f : -1.0f;  // (that arm's side of the model)
+        V3 V = add(at3(eo), mul(v3(side * span * 0.5f, -0.12f * H, -0.03f), ts));
+        V.z -= g_wrist * ts;  // (the wrist at reach 1, from the head joint: world units)
+        V3 S = v3(g_ag.sh[h].x, g_ag.sh[h].y, g_ag.sh[h].z);
+        float L = g_ag.len[h], a = dot(V, V), b = dot(V, S), c = dot(S, S) - L * L, d = b * b - a * c;
+        if (a < 1e-6f || d < 0) continue;
+        sum += (b + sqrtf(d)) / a, n++;  // (|reach V - S| = L)
+    }
+    return n ? fminf(fmaxf(sum / (float)n, 0.3f), 2.0f) : 1.0f;
+}
+
 static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     static float orig[MAXB * 16];
     memcpy(orig, ps->b, (size_t)ps->n * 64);
@@ -645,12 +697,13 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     g_ikt[0].on = g_ikt[1].on = false;
     g_chest = chest_of(ps), g_both = vb->hand_valid[0] && vb->hand_valid[1];
     if (g_ik && head >= 0 && vb->valid) {
-        float as = g_arm_scale;
-        int a0 = bone_at(ps, S_ARM_01), a1 = bone_at(ps, S_ARM_02), a2 = bone_at(ps, S_HAND);
-        if (as <= 0)
-            as = a0 >= 0 && a1 >= 0 && a2 >= 0
-                     ? (len(sub(bpos(ps, a1), bpos(ps, a0))) + len(sub(bpos(ps, a2), bpos(ps, a1)))) * sc / (0.62f * vb->scale)
-                     : 1.0f;
+        float as = g_arm_scale > 0 ? g_arm_scale : arm_auto(vb->user_height, vb->scale, vb->eye_off);
+        g_arm_now = as;
+        static float said;
+        if (fabsf(as - said) > 0.01f) {
+            said = as;
+            VLOG("arms: reach x%.2f (%s)\n", as, g_arm_scale > 0 ? "set" : g_span > 0.5f ? "auto: from your arm span" : "auto: from your height");
+        }
         V3 head_m = head_pre, you = at3(vb->head_joint);
         if (vb->head_joint[0] == 0 && vb->head_joint[1] == 0 && vb->head_joint[2] == 0) you = sub(at3(vb->head), at3(vb->lean));
         for (int h = 0; h < 2; h++) {
@@ -1274,7 +1327,8 @@ void vr_body_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_BODY"))) g_mode = !strcmp(e, "arms") ? BODY_ARMS : !strcmp(e, "game") ? BODY_GAME : BODY_HANDS;
     if ((e = getenv("LEGENDSVR_HIDE_HEAD"))) g_hide_head = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_BODY_TURN"))) g_turn = (float)atof(e);
-    if ((e = getenv("LEGENDSVR_ARM_SCALE"))) g_arm_scale = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_ARM_SCALE"))) g_arm_scale = (float)atof(e) > 0 ? (float)atof(e) : 0;  // ("auto": 0)
+    if ((e = getenv("LEGENDSVR_ARM_SPAN"))) g_span = (float)atof(e) > 3.0f ? (float)atof(e) / 100.0f : (float)atof(e);  // (cm, or meters)
     if ((e = getenv("LEGENDSVR_WRIST_OFFSET"))) g_wrist = (float)atof(e);
     if ((e = getenv("LEGENDSVR_PALM_OFFSET"))) g_palm = (float)atof(e);
     if ((e = getenv("LEGENDSVR_STILL_UPPER"))) g_still_upper = atoi(e) != 0;

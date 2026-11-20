@@ -46,6 +46,8 @@ typedef struct {
     VrFingers fingers[2];
     bool floor_valid;      // (the eyes' height over the floor - the runtime's STAGE space - for your height)
     float eye_floor;
+    bool aim_valid[2];     // (the controllers' aim poses: -z where they point - the height menu's laser)
+    VrPose aim[2];
 } VrViews;
 
 // What the game camera of one frame was set up with: which eye (-1: both, mono), from where, the eye's field of view
@@ -105,11 +107,78 @@ typedef struct {
     VrFingers fingers[2];
     bool wrist_valid[2];  // (hand tracking: the wrist's place and the palm's axes, world: the hand put there)
     float wrist[2][3], wrist_rot[2][9];
+    float user_height;    // (your height, meters - the arm reach's auto)
+    float eye_off[3];     // (the eyes from the character's head joint, world units: left, up, forward)
 } VrBody;
 void vr_body_install(uint64_t title_id);
 
 // config.c: legendsvr.ini in the game folder -> the settings' environment variables (not overriding set ones)
 void vr_config_load(const LarecompPluginApi *api);
+// config.c: those settings written back (the height menu): each key's line replaced - or its commented default taken
+// in - else added; every other line kept. Locked: the key was set by the environment (it wins: the menu can't change it)
+bool vr_config_save(int n, const char *const *keys, const char *const *values);
+bool vr_config_locked(const char *key);
+
+// The height menu (menu.c): an in-headset panel for your height, the floor, your arms' reach, seated or standing, and a
+// T-pose calibration. vrmod.c's headset thread, each frame (input.c, after the controllers are read): the menu's
+// controls; it returns VR_MENU_TAKES while it has the controllers (the game gets nothing), VR_MENU_PLUS when a short
+// press of + goes to the game
+typedef struct {
+    bool plus, sticks;   // (+ held; both stick buttons held - the Valve Index has no menu button)
+    bool b;              // (B: back - closes it)
+    float trigger[2];
+    float stick[2][2];   // (each hand's stick: x right, y up)
+} VrMenuIn;
+#define VR_MENU_TAKES 1
+#define VR_MENU_PLUS 2
+int vr_menu_input(const VrViews *v, const VrMenuIn *in);
+bool vr_menu_is_open(void);
+// The panel for draw.c: open, where it is (local space: its middle, right and up - unit - and size in meters; screen:
+// on the cinema screen, drawn flat into its image), its pixels' version, the pointer on it, the laser (local space)
+#define VR_MENU_TW 1024
+#define VR_MENU_TH 720
+typedef struct {
+    bool open, screen;
+    float c[3], r[3], u[3], w, h;
+    unsigned ver;
+    bool hit;
+    float hu, hv;
+    bool ray;
+    float ro[3], re[3];
+} VrMenuView;
+bool vr_menu_view(VrMenuView *out);
+unsigned vr_menu_pixels(uint8_t *dst, unsigned have);  // (its RGBA pixels into dst when newer than `have`: their version)
+// Tests (LEGENDSVR_TEST_MENU=<script>[@<present>]): made-up controllers and presses from the script (menu.c says the
+// format) - into v and in, and the game's buttons it presses (returned); its outside view (camera.c: SV_*, 0 the eye),
+// its shots (draw.c: a file name)
+uint64_t vr_menu_test(VrViews *v, VrMenuIn *in);
+int vr_menu_test_view(void);
+float vr_menu_test_pitch(void);  // (degrees: the views pitched - looking down at the body)
+float vr_test_eye_feet(void);    // (camera.c: the eye over the character's feet, meters, as last drawn)
+bool vr_menu_shot(uint64_t present, char *name, size_t n);
+// camera.c: the measures the menu changes - your height (cm, 0 auto), the floor's correction (m, + raises it), seated;
+// your eyes over the floor now (corrected; 0 not known), the height in use (m), recenter here (your facing is ahead)
+float vr_height_cm(void);
+void vr_set_height_cm(float cm);
+float vr_floor_offset(void);
+void vr_set_floor_offset(float m);
+bool vr_seated(void);
+void vr_set_seated(bool on);
+float vr_eye_over_floor(void);
+float vr_user_height(void);
+void vr_camera_recenter_here(void);
+// body.c: the arm reach - its setting (<= 0 auto), the one in use, your arm span (m, controller to controller; 0 not
+// measured: from your height)
+float vr_arm_scale_cfg(void);
+void vr_set_arm_scale(float s);
+float vr_arm_scale_now(void);
+float vr_arm_span(void);
+void vr_set_arm_span(float m);
+// vrmod.c: the cinema screen as an image of w x h shows it (meters: its width, height, distance); whether the headset
+// shows head-tracked images now (not the screen)
+void vr_screen_rect(uint32_t w, uint32_t h, float *sw, float *sh, float *dist);
+bool vr_head_tracked_now(void);
+void vr_draw_menu(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s);
 
 // The Poke Ball belt (throw.c): the hands each scene camera update, world units (camera.c)
 typedef struct {

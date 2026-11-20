@@ -1,0 +1,106 @@
+# LEGENDSVR_TEST_MENU (src/menu.c says the commands): the height menu through made-up controllers - opened with a held
+# menu button, the T-pose's gap before / after calibrating, height and floor changed, seated, recenter, the game's
+# buttons kept from it while it's open, closed by Done, by the hold and by B, a short press for the game.
+# Times: presents after the player's body has been posed for 5 s.
+0    log start (legendsvr.ini as read)
+0    rest
+10   shot closed
+20   button a 20
+60   menu 80
+150  shot open
+160  point r h+
+185  shot pointing
+200  tpose 1.50
+250  log T-pose - arm reach as set
+260  view front
+285  shot tpose_set_front
+295  view eye
+300  shot tpose_set_eye
+310  point r aauto
+330  trigger r
+350  tpose 1.50
+400  log T-pose - arm reach auto from your height
+410  view front
+435  shot tpose_auto_front
+445  view eye
+450  point r cal
+470  trigger r
+490  shot cal_armed
+500  tpose 1.50
+545  trigger r
+570  shot calibrated
+600  log T-pose - calibrated
+610  view front
+635  shot tpose_cal_front
+645  view eye
+660  point r h+
+680  trigger r 6
+700  trigger r 60
+790  log height up (one press, then held)
+800  shot height_up
+810  point r h-
+830  trigger r 60
+920  log height back down
+930  pitch -50
+950  shot floor_0_down
+955  log floor 0
+960  point r f+
+970  trigger r 4
+985  trigger r 4
+1000 trigger r 4
+1015 trigger r 4
+1030 trigger r 4
+1045 trigger r 4
+1060 trigger r 4
+1075 trigger r 4
+1090 trigger r 4
+1105 trigger r 4
+1130 log floor +10
+1150 shot floor_10_down
+1160 pitch 0
+1170 point r ftouch
+1190 trigger r
+1200 floor r 0.07
+1230 trigger r
+1250 log floor touched (grip 7 cm over the headset's floor)
+1255 point r ftouch
+1270 trigger r
+1280 floor r 0.04
+1300 trigger r
+1320 log floor touched again (grip 4 cm over it)
+1330 point r seat
+1350 trigger r
+1370 log seated
+1380 shot seated
+1390 point r stand
+1410 trigger r
+1430 log standing
+1440 point r recenter
+1460 trigger r
+1480 log recentered
+1490 point r cal
+1510 trigger r
+1520 tpose 1.50
+1560 trigger r
+1580 log calibrated again (what the ini keeps)
+1590 button a 20
+1630 point r done
+1650 trigger r
+1670 log closed by Done
+1680 rest
+1690 button a 10
+1730 menu 80
+1830 log opened by the hold
+1840 stick r 0 -1 6
+1860 stick r 0 -1 6
+1880 stick r 1 0 6
+1900 log stick: two rows down, right
+1910 stick r -1 0 6
+1930 menu 80
+2030 log closed by the hold
+2040 menu 80
+2130 button b 6
+2160 log closed by B
+2170 menu 5
+2230 log a short press of the menu button (the game's)
+2250 end

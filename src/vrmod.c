@@ -37,9 +37,9 @@ static XrSession g_session = XR_NULL_HANDLE;
 static XrSpace g_local = XR_NULL_HANDLE, g_view_space = XR_NULL_HANDLE, g_stage = XR_NULL_HANDLE;
 // The controllers: one pose action (the grip: where a hand holds it) for both hands, its space per hand
 static XrActionSet g_actions = XR_NULL_HANDLE;
-static XrAction g_grip = XR_NULL_HANDLE;
+static XrAction g_grip = XR_NULL_HANDLE, g_aim = XR_NULL_HANDLE;  // (aim: where each points - the height menu's laser)
 static XrPath g_hand_path[2];
-static XrSpace g_hand_space[2];
+static XrSpace g_hand_space[2], g_aim_space[2];
 static bool g_frame_ext;  // XR_VALVE_frame_controller_interaction enabled (the Steam Frame's controllers)
 static uint32_t g_rec_h, g_rec_w;  // the headset's recommended eye image height, width
 static float g_res = 1.0f; // LEGENDSVR_RESOLUTION: the game's render height x this of what the headset recommends (0: the game's setting)
@@ -225,12 +225,17 @@ static void hook_vk_ready(VkInstance instance, VkPhysicalDevice pd, VkDevice dev
             snprintf(ac.actionName, sizeof ac.actionName, "hand_grip");
             snprintf(ac.localizedActionName, sizeof ac.localizedActionName, "Hand");
             if (XR_OK(xrCreateAction(g_actions, &ac, &g_grip))) {
-                vr_input_setup(g_inst, g_actions, g_grip, g_frame_ext);  // (the buttons too, every profile's bindings)
+                snprintf(ac.actionName, sizeof ac.actionName, "hand_aim");
+                snprintf(ac.localizedActionName, sizeof ac.localizedActionName, "Pointer");
+                if (!XR_SUCCEEDED(xrCreateAction(g_actions, &ac, &g_aim))) g_aim = XR_NULL_HANDLE;
+                vr_input_setup(g_inst, g_actions, g_grip, g_aim, g_frame_ext);  // (the buttons too, every profile's bindings)
                 XrSessionActionSetsAttachInfo at = {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, NULL, 1, &g_actions};
                 if (XR_OK(xrAttachSessionActionSets(g_session, &at)))
                     for (int h = 0; h < 2; h++) {
                         XrActionSpaceCreateInfo sc = {XR_TYPE_ACTION_SPACE_CREATE_INFO, NULL, g_grip, g_hand_path[h], {{0, 0, 0, 1}, {0, 0, 0}}};
                         XR_OK(xrCreateActionSpace(g_session, &sc, &g_hand_space[h]));
+                        sc.action = g_aim;
+                        if (g_aim && !XR_SUCCEEDED(xrCreateActionSpace(g_session, &sc, &g_aim_space[h]))) g_aim_space[h] = XR_NULL_HANDLE;
                     }
             }
         }
@@ -404,6 +409,7 @@ static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w
     barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
     vr_draw_balls(cb, dst, srgb_of(fmt), w, h, shot);  // (the belt's balls, over the game's image)
+    vr_draw_menu(cb, dst, srgb_of(fmt), w, h, shot);   // (the height menu, over everything)
     if (eye == 0) vr_draw_shot(cb, dst, w, h, vr_present_count);
     barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT);
     g_held[eye] = true;
@@ -536,6 +542,14 @@ static void handle_events(void) {
     }
 }
 
+// The cinema screen as an image of w x h shows it: LEGENDSVR_SCREEN_M wide at 16:9; a narrower image (the eye's shape)
+// as tall, narrower - the quad layer below
+void vr_screen_rect(uint32_t w, uint32_t h, float *sw, float *sh, float *dist) {
+    float a = h ? (float)w / (float)h : 16.0f / 9.0f, hgt = a >= 16.0f / 9.0f ? g_screen_w / a : g_screen_w * 9.0f / 16.0f;
+    *sw = hgt * a, *sh = hgt, *dist = g_distance;
+}
+bool vr_head_tracked_now(void) { return g_eye[0].ready && g_eye[0].shown.valid; }
+
 static VrPose pose_of(XrPosef p) {
     return (VrPose){{p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w}, {p.position.x, p.position.y, p.position.z}};
 }
@@ -600,9 +614,13 @@ static void locate_views(XrTime t) {
                         v.avel_valid[h] = true, v.hand_avel[h][0] = hv.angularVelocity.x, v.hand_avel[h][1] = hv.angularVelocity.y,
                         v.hand_avel[h][2] = hv.angularVelocity.z;
                 }
+                XrSpaceLocation al = {XR_TYPE_SPACE_LOCATION};
+                if (g_aim_space[h] && XR_SUCCEEDED(xrLocateSpace(g_aim_space[h], g_local, t, &al)) &&
+                    (al.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && (al.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
+                    v.aim_valid[h] = true, v.aim[h] = pose_of(al.pose);
             }
-        vr_input_poll(g_session, true, g_local, t, v.fingers);
-    } else vr_input_poll(g_session, false, g_local, t, v.fingers);
+        vr_input_poll(g_session, true, g_local, t, &v);
+    } else vr_input_poll(g_session, false, g_local, t, &v);
     vr_camera_set_views(&v);
 }
 
@@ -646,8 +664,9 @@ static void *xr_thread(void *arg) {
                 quad.subImage.imageRect = (XrRect2Di){{0, 0}, {(int32_t)e0->w, (int32_t)e0->h}};
                 quad.pose = (XrPosef){{0, 0, 0, 1}, {0, 0, -g_distance}};
                 {   // (a 16:9 screen LEGENDSVR_SCREEN_M wide; a narrower image - the eye's shape - as tall, narrower: not a wall)
-                    float a = (float)e0->w / (float)e0->h, hgt = a >= 16.0f / 9.0f ? g_screen_w / a : g_screen_w * 9.0f / 16.0f;
-                    quad.size = (XrExtent2Df){hgt * a, hgt};
+                    float sw, sh, sd;
+                    vr_screen_rect(e0->w, e0->h, &sw, &sh, &sd);
+                    quad.size = (XrExtent2Df){sw, sh};
                 }
                 layers[nl++] = (const XrCompositionLayerBaseHeader *)&quad;
                 g_n_quad++;

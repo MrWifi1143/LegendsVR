@@ -1,10 +1,12 @@
 // legendsvr.ini in the game folder: the mod's settings without environment variables. "key = value" lines (the
 // LEGENDSVR_ prefix optional, any case; "#" starts a comment); an environment variable that is set wins. Written with
-// every setting commented out (the defaults) when there is none.
+// every setting commented out (the defaults) when there is none. The height menu (menu.c) writes its settings back into
+// it (vr_config_save): their lines changed in place, every other line - comments too - kept.
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "vrmod.h"
 
@@ -20,8 +22,17 @@ static const char k_template[] =
     "# keep_pitch = 0\n"
     "# game units per meter of head movement\n"
     "# world_scale = 1\n"
+    "# Your body (the height menu sets these - hold the menu button a second in the headset):\n"
     "# your height (cm), for matching it to the character's: your reach becomes its reach (auto: measured from the floor)\n"
     "# height = auto\n"
+    "# cm the headset's floor is off (+: the real floor is higher than it says)\n"
+    "# floor_offset = 0\n"
+    "# 1: you play seated - your height isn't measured (set it, or the calibration takes it from your arm span), no crouching\n"
+    "# seated = 0\n"
+    "# your arm span, cm from controller to controller with your arms out to the sides (0: from your height)\n"
+    "# arm_span = 0\n"
+    "# your hands' reach x this (auto: the character's arm straight where yours is - from your arm span; 1: your hands' real reach)\n"
+    "# arm_scale = auto\n"
     "# 0: your movement 1:1 in meters, whatever your height and the character's\n"
     "# match_height = 1\n"
     "# how far ahead the head pose is predicted (default: the measured delay from a camera update to its image -...\n"
@@ -65,8 +76,6 @@ static const char k_template[] =
     "# swap_wait_ms = 100\n"
     "# body = arms: 0 keeps the body where the game has it when you lean or step (1: it leans and steps under your head)\n"
     "# body_follow = 1\n"
-    "# your hands' distance from your head x this (1: where your hands really are; 0: scaled to the character's...\n"
-    "# arm_scale = 1\n"
     "# the render height x this of the headset's recommended eye height (0: the game's own setting)\n"
     "# resolution = 1\n"
     "# 0: the game's image 16:9 (the desktop window normal; about half of it drawn for nothing)\n"
@@ -96,10 +105,82 @@ static const char k_template[] =
     "# degrees a snap turn turns\n"
     "# snap_deg = 30\n";
 
+static char g_path[1100];
+// The height menu's settings an environment variable set (before the file was read): locked in the menu
+static const char *const k_menu_keys[] = {"HEIGHT", "FLOOR_OFFSET", "SEATED", "ARM_SPAN", "ARM_SCALE"};
+static bool g_locked[sizeof k_menu_keys / sizeof *k_menu_keys];
+bool vr_config_locked(const char *key) {
+    for (size_t i = 0; i < sizeof k_menu_keys / sizeof *k_menu_keys; i++)
+        if (!strcasecmp(key, k_menu_keys[i])) return g_locked[i];
+    return false;
+}
+
+// "key" (no prefix, any case) is the setting at the start of s (after the LEGENDSVR_ prefix, if any) - followed by "="
+static bool line_sets(const char *s, const char *key) {
+    while (isspace((unsigned char)*s)) s++;
+    if (!strncasecmp(s, "LEGENDSVR_", 10)) s += 10;
+    size_t n = strlen(key);
+    if (strncasecmp(s, key, n)) return false;
+    s += n;
+    while (*s == ' ' || *s == '\t') s++;
+    return *s == '=';
+}
+bool vr_config_save(int n, const char *const *keys, const char *const *values) {
+    if (!g_path[0]) return false;
+    char *lines[600];
+    int nl = 0;
+    FILE *f = fopen(g_path, "r");
+    char buf[1024];
+    while (f && nl < 600 && fgets(buf, sizeof buf, f)) lines[nl++] = strdup(buf);
+    if (f) fclose(f);
+    for (int k = 0; k < n; k++) {
+        char want[300];
+        snprintf(want, sizeof want, "%s = %s\n", keys[k], values[k]);
+        int on = -1, commented = -1;
+        for (int i = 0; i < nl; i++) {
+            const char *s = lines[i];
+            while (isspace((unsigned char)*s)) s++;
+            if (*s == '#') {  // ("# key = <default>": the template's line for it - taken in if there's no other)
+                s++;
+                if (commented < 0 && line_sets(s, keys[k])) commented = i;
+            } else if (line_sets(s, keys[k])) on = i;  // (the last one wins when read)
+        }
+        int at = on >= 0 ? on : commented;
+        if (at >= 0) {
+            const char *hash = on >= 0 ? strchr(lines[at], '#') : NULL;  // (a comment after its value stays)
+            char line[1100];
+            if (hash) snprintf(line, sizeof line, "%s = %s  %s", keys[k], values[k], hash);
+            else snprintf(line, sizeof line, "%s", want);
+            free(lines[at]), lines[at] = strdup(line);
+        } else if (nl < 600) {
+            if (nl && lines[nl - 1][strlen(lines[nl - 1]) - 1] != '\n') {  // (a last line without its newline)
+                char line[1100];
+                snprintf(line, sizeof line, "%s\n", lines[nl - 1]);
+                free(lines[nl - 1]), lines[nl - 1] = strdup(line);
+            }
+            lines[nl++] = strdup(want);
+        }
+    }
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s.new", g_path);
+    bool ok = (f = fopen(tmp, "w")) != NULL;
+    for (int i = 0; ok && i < nl; i++) ok = fputs(lines[i], f) >= 0;
+    if (f) ok = fclose(f) == 0 && ok;
+    for (int i = 0; i < nl; i++) free(lines[i]);
+    if (ok) ok = rename(tmp, g_path) == 0;
+    if (!ok) remove(tmp);
+    return ok;
+}
+
 void vr_config_load(const LarecompPluginApi *api) {
     const char *root = api->abi >= 4 && api->data_root ? api->data_root() : NULL;
-    char path[1100];
-    snprintf(path, sizeof path, "%s/legendsvr.ini", root && *root ? root : ".");
+    char *path = g_path;
+    snprintf(g_path, sizeof g_path, "%s/legendsvr.ini", root && *root ? root : ".");
+    for (size_t i = 0; i < sizeof k_menu_keys / sizeof *k_menu_keys; i++) {
+        char k[64];
+        snprintf(k, sizeof k, "LEGENDSVR_%s", k_menu_keys[i]);
+        g_locked[i] = getenv(k) != NULL;
+    }
     FILE *f = fopen(path, "r");
     if (!f) {
         if ((f = fopen(path, "w"))) fputs(k_template, f), fclose(f), api->log("[vr] wrote %s (the settings, all at their defaults)\n", path);

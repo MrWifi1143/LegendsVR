@@ -24,7 +24,7 @@ static VkQueue g_queue;
 static VkFormat g_fmt;
 static VkRenderPass g_rp;
 static VkPipelineLayout g_layout;
-static VkPipeline g_pipe, g_mpipe;  // (the ray-traced sphere - a fallback; the game's ball models)
+static VkPipeline g_pipe, g_mpipe, g_fpipe;  // (the ray-traced sphere - a fallback; the game's ball models; the height menu)
 static bool g_failed;
 static struct { VkImage img; uint32_t w, h; VkFormat fmt; VkImageView view; VkFramebuffer fb; VkImage depth; VkDeviceMemory dmem; VkImageView dview; } g_fbs[32];
 static VkDescriptorSetLayout g_dsl;
@@ -137,6 +137,15 @@ static bool pipeline(VkFormat fmt) {
         mcb.attachmentCount = 1, mcb.pAttachments = &mba;
         pi.pVertexInputState = &mvi, pi.pInputAssemblyState = &mia, pi.pDepthStencilState = &mds, pi.pColorBlendState = &mcb;
         r = vs && fs ? vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_mpipe) : VK_ERROR_INITIALIZATION_FAILED;
+        if (vs) vkDestroyShaderModule(g_dev, vs, NULL);
+        if (fs) vkDestroyShaderModule(g_dev, fs, NULL);
+    }
+    if (r == VK_SUCCESS) {  // (the height menu: quads from their corners, blended, on top - no depth)
+        if (g_fpipe) vkDestroyPipeline(g_dev, g_fpipe, NULL), g_fpipe = VK_NULL_HANDLE;
+        vs = module(k_flat_vert, sizeof k_flat_vert), fs = module(k_flat_frag, sizeof k_flat_frag);
+        st[0].module = vs, st[1].module = fs;
+        pi.pVertexInputState = &vi, pi.pInputAssemblyState = &ia, pi.pDepthStencilState = &dss, pi.pColorBlendState = &cb;
+        r = vs && fs ? vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_fpipe) : VK_ERROR_INITIALIZATION_FAILED;
         if (vs) vkDestroyShaderModule(g_dev, vs, NULL);
         if (fs) vkDestroyShaderModule(g_dev, fs, NULL);
     }
@@ -500,6 +509,151 @@ void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, ui
     vkCmdEndRenderPass(cb);
 }
 
+// ---- the height menu (menu.c): its panel - menu.c's pixels in a texture, updated when they change - as a quad in the
+// local space (the eye's view of it) or flat on the cinema screen, the pointer's dot on it, and the lasers
+typedef struct { float c[4][4], color[4], misc[4], misc2[4]; } FlatPush;
+static struct {
+    bool ok, failed, laid_out;
+    VkImage img;
+    VkDeviceMemory mem;
+    VkImageView view;
+    VkDescriptorSet set;
+    VkBuffer stage[4];
+    VkDeviceMemory smem[4];
+    void *map[4];
+    int next;
+    unsigned ver;
+} g_mt;
+static bool menu_texture(void) {
+    if (g_mt.ok || g_mt.failed) return g_mt.ok;
+    g_mt.failed = true;
+    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_SRGB,
+                            {VR_MENU_TW, VR_MENU_TH, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VkMemoryRequirements mr;
+    if (vkCreateImage(g_dev, &ii, NULL, &g_mt.img) != VK_SUCCESS) return false;
+    vkGetImageMemoryRequirements(g_dev, g_mt.img, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_dev, &ai, NULL, &g_mt.mem) != VK_SUCCESS ||
+        vkBindImageMemory(g_dev, g_mt.img, g_mt.mem, 0) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, g_mt.img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_SRGB, {0},
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_dpool, 1, &g_dsl};
+    if (vkCreateImageView(g_dev, &vi, NULL, &g_mt.view) != VK_SUCCESS || vkAllocateDescriptorSets(g_dev, &da, &g_mt.set) != VK_SUCCESS) return false;
+    VkDescriptorImageInfo di = {g_samp, g_mt.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_mt.set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di};
+    vkUpdateDescriptorSets(g_dev, 1, &wd, 0, NULL);
+    // (four staging buffers in turn: a frame or two still in flight may be copying from the last ones)
+    for (int i = 0; i < 4; i++) {
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)VR_MENU_TW * VR_MENU_TH * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        if (vkCreateBuffer(g_dev, &bi, NULL, &g_mt.stage[i]) != VK_SUCCESS) return false;
+        vkGetBufferMemoryRequirements(g_dev, g_mt.stage[i], &mr);
+        VkMemoryAllocateInfo sa = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size,
+                                   mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+        if (sa.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_dev, &sa, NULL, &g_mt.smem[i]) != VK_SUCCESS ||
+            vkBindBufferMemory(g_dev, g_mt.stage[i], g_mt.smem[i], 0) != VK_SUCCESS ||
+            vkMapMemory(g_dev, g_mt.smem[i], 0, VK_WHOLE_SIZE, 0, &g_mt.map[i]) != VK_SUCCESS) return false;
+    }
+    g_mt.failed = false, g_mt.ok = true;
+    VLOG("draw: the height menu's panel (%ux%u)\n", VR_MENU_TW, VR_MENU_TH);
+    return true;
+}
+// a point (local space) to the eye's clip space (perspective: its own w)
+static void clip_of(const VrShot *s, const float p[3], float out[4]) {
+    float rel[3] = {p[0] - s->pose.p[0], p[1] - s->pose.p[1], p[2] - s->pose.p[2]}, e[3];
+    inv_rot(s->pose.q, rel, e);
+    out[0] = e[0] / s->rx, out[1] = -e[1] / s->ry, out[2] = 0, out[3] = -e[2];
+}
+void vr_draw_menu(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s) {
+    VrMenuView mv;
+    if (!vr_menu_view(&mv) || !mv.open || vr_menu_test_view() > 0) return;  // (a test's outside view: not where the eye is)
+    bool tracked = s->valid && s->rx > 0 && s->ry > 0;
+    if (mv.screen == tracked) return;  // (placed for the other kind of image: it moves there within a frame)
+    if (!pipeline(fmt) || !g_fpipe || !menu_texture()) return;
+    VkFramebuffer fb = framebuffer(dst, fmt, w, h);
+    if (!fb) return;
+    if (mv.ver != g_mt.ver) {  // (new pixels: copied in before the pass)
+        int k = g_mt.next;
+        unsigned v = vr_menu_pixels(g_mt.map[k], g_mt.ver);
+        if (v != g_mt.ver) {
+            g_mt.next = (k + 1) % 4, g_mt.ver = v;
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                      g_mt.laid_out ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, g_mt.img,
+                                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &b);
+            VkBufferImageCopy r = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VR_MENU_TW, VR_MENU_TH, 1}};
+            vkCmdCopyBufferToImage(cb, g_mt.stage[k], g_mt.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            g_mt.laid_out = true;
+        }
+    }
+    if (!g_mt.laid_out) return;
+    FlatPush p = {{{0}}, {0.35f, 0.85f, 1.0f, 0.9f}, {0, mv.hit ? mv.hu : -1.0f, mv.hit ? mv.hv : -1.0f, 0.009f}, {mv.w / mv.h, 0, 0, 0}};
+    for (int k = 0; k < 4; k++) {  // (the corners: top left, top right, bottom left, bottom right)
+        float sx = (k & 1) ? 0.5f : -0.5f, sy = (k & 2) ? -0.5f : 0.5f, P[3];
+        for (int i = 0; i < 3; i++) P[i] = mv.c[i] + mv.r[i] * sx * mv.w + mv.u[i] * sy * mv.h;
+        if (tracked) clip_of(s, P, p.c[k]);
+        else {
+            float sw, sh, sd;
+            vr_screen_rect(w, h, &sw, &sh, &sd);
+            p.c[k][0] = P[0] / (sw * 0.5f), p.c[k][1] = -P[1] / (sh * 0.5f), p.c[k][2] = 0, p.c[k][3] = 1;
+        }
+    }
+    {
+        static int said;
+        if (!said++)
+            VLOG("draw: menu %s, corners %.2f %.2f %.2f %.2f / %.2f %.2f %.2f %.2f, eye at %.2f %.2f %.2f, panel at %.2f %.2f %.2f\n",
+                 tracked ? "in the eye" : "on the screen", p.c[0][0], p.c[0][1], p.c[0][2], p.c[0][3], p.c[3][0], p.c[3][1], p.c[3][2], p.c[3][3],
+                 s->pose.p[0], s->pose.p[1], s->pose.p[2], mv.c[0], mv.c[1], mv.c[2]);
+    }
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    VkClearValue clear[2] = {{{{0, 0, 0, 0}}}, {.depthStencil = {0.0f, 0}}};
+    VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, g_rp, fb, {{0, 0}, {w, h}}, 2, clear};
+    vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fpipe);
+    VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
+    VkRect2D sc = {{0, 0}, {w, h}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_mt.set, 0, NULL);
+    vkCmdPushConstants(cb, g_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+    vkCmdDraw(cb, 4, 1, 0, 0);
+    if (tracked && mv.ray) {  // (the laser: a ribbon facing the eye, from the controller to the panel - or a metre and a half out)
+        float a[3], ea[3], eb[3];
+        float ra[3] = {mv.ro[0] - s->pose.p[0], mv.ro[1] - s->pose.p[1], mv.ro[2] - s->pose.p[2]};
+        float rb2[3] = {mv.re[0] - s->pose.p[0], mv.re[1] - s->pose.p[1], mv.re[2] - s->pose.p[2]};
+        inv_rot(s->pose.q, ra, ea), inv_rot(s->pose.q, rb2, eb);
+        const float zn = -0.02f;  // (cut where it passes behind the eye)
+        if (ea[2] < zn || eb[2] < zn) {
+            if (ea[2] > zn) { float t = (zn - eb[2]) / (ea[2] - eb[2]); for (int i = 0; i < 3; i++) ea[i] = eb[i] + (ea[i] - eb[i]) * t; }
+            if (eb[2] > zn) { float t = (zn - ea[2]) / (eb[2] - ea[2]); for (int i = 0; i < 3; i++) eb[i] = ea[i] + (eb[i] - ea[i]) * t; }
+            float d[3] = {eb[0] - ea[0], eb[1] - ea[1], eb[2] - ea[2]}, m[3] = {(ea[0] + eb[0]) / 2, (ea[1] + eb[1]) / 2, (ea[2] + eb[2]) / 2};
+            float sd[3] = {d[1] * m[2] - d[2] * m[1], d[2] * m[0] - d[0] * m[2], d[0] * m[1] - d[1] * m[0]};
+            float sl = sqrtf(sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2]);
+            if (sl > 1e-7f) {
+                for (int i = 0; i < 3; i++) sd[i] /= sl;
+                const float wa = 0.004f, wb = 0.003f;
+                for (int k = 0; k < 4; k++) {
+                    const float *e0 = (k & 2) ? eb : ea;
+                    float wd = ((k & 2) ? wb : wa) * ((k & 1) ? 1.0f : -1.0f);
+                    for (int i = 0; i < 3; i++) a[i] = e0[i] + sd[i] * wd;
+                    p.c[k][0] = a[0] / s->rx, p.c[k][1] = -a[1] / s->ry, p.c[k][2] = 0, p.c[k][3] = -a[2];
+                }
+                p.misc[0] = 1;
+                vkCmdPushConstants(cb, g_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+                vkCmdDraw(cb, 4, 1, 0, 0);
+            }
+        }
+    }
+    vkCmdEndRenderPass(cb);
+}
+
 // ---- the test shot (LEGENDSVR_SC_SHOT): dst copied to a host buffer on this frame's commands, written once submitted
 static VkBuffer g_rb;
 static VkDeviceMemory g_rbm;
@@ -525,7 +679,8 @@ void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint6
     if (g_rb_pending || !g_dev) return;
     g_shot_name[0] = 0;
     if (next < nwant && (long)present >= want[next]) g_shot_at = want[next++];  // (the first present at or after it)
-    else if (!vr_sweep_shot(present, g_shot_name, sizeof g_shot_name)) return;  // (LEGENDSVR_TEST_POSES' shots)
+    else if (!vr_sweep_shot(present, g_shot_name, sizeof g_shot_name) &&  // (LEGENDSVR_TEST_POSES' shots)
+             !vr_menu_shot(present, g_shot_name, sizeof g_shot_name)) return;  // (LEGENDSVR_TEST_MENU's)
     if (g_rb && (g_rbw != w || g_rbh != h)) {  // (the image's size changed - cinema mode's 16:9 and back: a new buffer)
         vkDestroyBuffer(g_dev, g_rb, NULL), vkFreeMemory(g_dev, g_rbm, NULL);
         g_rb = VK_NULL_HANDLE, g_rbm = VK_NULL_HANDLE;

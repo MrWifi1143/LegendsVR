@@ -38,14 +38,25 @@ static float g_scale = 1.0f;      // LEGENDSVR_WORLD_SCALE: game units per meter
 // stretch for a tall player's hands or bunch up for a short one's - and the world, the hands, your eyes' distance apart
 // all scale alike, so your hands still look exactly where they are. Your eye height: LEGENDSVR_HEIGHT (your height,
 // cm - eyes at 93.5% of it) or, auto, measured over the floor (the runtime's STAGE space): the highest you've stood
-// (a second's average), from 3 s of standing on - seated it's taken as 1.35 m at least; again after a recenter.
+// (a second's average), from 3 s of standing on - 1.35 m at least; again after a recenter.
+// Standing, your eyes are at the character's when you stand straight - your head's height over the floor against your eye
+// height - not where your head happened to be at the start; seated (LEGENDSVR_SEATED=1) from where it was at the start
+// (or the last recenter), your height not measured (LEGENDSVR_HEIGHT, else from your arm span) and crouching off.
+// LEGENDSVR_FLOOR_OFFSET: cm the runtime's floor is off (+: the real floor is higher) - the height menu sets these.
 static bool g_match = true;
 static bool g_crouch = true;      // LEGENDSVR_CROUCH=0: your crouching doesn't crouch your character
-static float g_height_cm;         // (0: auto)
+static volatile float g_height_cm;  // (0: auto)
 static float g_user_eye;          // (meters; 0 not known yet: an average adult's 1.63 m)
 static float g_k = 1.0f;          // (your movement's scale, eased toward the target)
 static volatile bool g_user_reset;
-static volatile float g_floor_eye;  // (your eyes over the floor now - the runtime's STAGE - 0: not known)
+static volatile float g_floor_eye;  // (your eyes over the floor now - the runtime's STAGE, corrected - 0: not known)
+static volatile float g_floor_off;  // LEGENDSVR_FLOOR_OFFSET (meters here)
+static volatile bool g_seated;      // LEGENDSVR_SEATED=1
+static volatile float g_floor_y;    // (the real floor's height in the local space; g_floor_have: known)
+static volatile bool g_floor_have;
+static volatile float g_rc_yaw;     // (the height menu's recenter: the local space's heading that is ahead - radians)
+static volatile float g_test_eye_feet;  // (the eye over the character's feet last drawn, meters: the menu test's log)
+float vr_test_eye_feet(void) { return g_test_eye_feet; }
 static bool g_keep_pitch;          // LEGENDSVR_KEEP_PITCH=1: the game camera's pitch stays (the head adds to it)
 static bool g_stereo = true;       // LEGENDSVR_STEREO=0: mono
 static bool g_no_head;             // LEGENDSVR_TEST_NOHEAD=1: the head pose is ignored (tests: the simulated headset wobbles)
@@ -158,8 +169,8 @@ static VrShot shot_for(uint64_t present) {
         float qy[4] = {0, sinf(yaw / 2), 0, cosf(yaw / 2)};
         qmul(qy, s.pose.q, s.pose.q);
     }
-    if (getenv("LEGENDSVR_TEST_PITCH")) {  // (tests: looking up / down by that many degrees)
-        float p = (float)atof(getenv("LEGENDSVR_TEST_PITCH")) * 3.14159265f / 180.0f;
+    if (getenv("LEGENDSVR_TEST_PITCH") || vr_menu_test_pitch() != 0) {  // (tests: looking up / down by that many degrees)
+        float p = (vr_menu_test_pitch() != 0 ? vr_menu_test_pitch() : (float)atof(getenv("LEGENDSVR_TEST_PITCH"))) * 3.14159265f / 180.0f;
         float qp[4] = {sinf(p / 2), 0, 0, cosf(p / 2)};
         qmul(s.pose.q, qp, s.pose.q);
     }
@@ -173,7 +184,7 @@ static VrShot shot_for(uint64_t present) {
 // Where your head was at the start (the first valid views): first person puts that at the character's head, so only
 // your head's movement from there moves the eyes
 static volatile bool g_origin_have;
-void vr_camera_recenter(void) { g_origin_have = false, g_user_reset = true; }  // (vrmod.c: the headset's space was recentered: your height measured again too)
+void vr_camera_recenter(void) { g_origin_have = false, g_user_reset = true, g_rc_yaw = 0; }  // (vrmod.c: the headset's space was recentered: your height measured again too)
 static V3 head_origin(void) {
     bool have = g_origin_have;
     static V3 o;
@@ -186,12 +197,43 @@ static V3 head_origin(void) {
     return o;
 }
 
-// Your eye height (meters) and the scale your movement takes (track_scale: world units per meter of it)
+// Your eye height (meters) and the scale your movement takes (track_scale: world units per meter of it). Seated without a
+// height set: from your arm span (controller to controller, about 0.92 of your height) when it's been measured
 static float user_eye(void) {
     if (g_height_cm > 0) return g_height_cm * 0.00935f;
+    if (g_seated) { float sp = vr_arm_span(); return sp > 0.8f ? sp / 0.92f * 0.935f : 1.63f; }
     return g_user_eye > 0 ? g_user_eye : 1.63f;
 }
 float vr_user_size(void) { return user_eye() / 1.63f; }
+float vr_user_height(void) { return user_eye() / 0.935f; }
+float vr_height_cm(void) { return g_height_cm; }
+void vr_set_height_cm(float cm) { g_height_cm = cm > 0 ? cm : 0; }
+float vr_floor_offset(void) { return g_floor_off; }
+void vr_set_floor_offset(float m) { g_floor_off = m; }
+bool vr_seated(void) { return g_seated; }
+void vr_set_seated(bool on) {
+    if (on != g_seated) g_seated = on, g_origin_have = false, VLOG("%s\n", on ? "seated: your height not measured, crouching off" : "standing");
+}
+float vr_eye_over_floor(void) { return g_floor_eye; }
+// The view's start where your head is now - your facing ahead (the height menu's Recenter: no runtime has one an
+// application can ask for); standing, the height stays the floor's
+void vr_camera_recenter_here(void) {
+    pthread_mutex_lock(&g_lock);
+    VrViews v = g_views;
+    pthread_mutex_unlock(&g_lock);
+    if (!v.valid) return;
+    V3 f = qrot(v.head.q, v3(0, 0, -1));
+    if (f.x * f.x + f.z * f.z > 1e-4f) g_rc_yaw = atan2f(-f.x, -f.z);
+    g_origin_have = false;
+    VLOG("recentered: your facing is ahead (%.0f degrees in the headset's space), your head here the character's\n", g_rc_yaw * 57.29578f);
+}
+// Where your eyes are the character's: where your head was at the start (or the last recenter); standing with a floor,
+// its height where your eyes are when you stand straight
+static V3 view_origin(void) {
+    V3 o = head_origin();
+    if (!g_seated && g_floor_have) o.y = g_floor_y + user_eye();
+    return o;
+}
 static float track_scale(float dt) {
     VrViews v;
     pthread_mutex_lock(&g_lock);
@@ -199,9 +241,11 @@ static float track_scale(float dt) {
     pthread_mutex_unlock(&g_lock);
     static float avg, since, best;
     if (g_user_reset) g_user_reset = false, since = 0, best = 0;
-    g_floor_eye = v.valid && v.floor_valid ? v.eye_floor : 0;
-    if (g_height_cm <= 0 && v.valid && v.floor_valid && v.eye_floor > 0.5f && v.eye_floor < 2.5f) {
-        avg = since > 0 ? avg + (v.eye_floor - avg) * fminf(dt, 1.0f) : v.eye_floor;  // (a second's average: no jumps)
+    float ef = v.valid && v.floor_valid ? v.eye_floor - g_floor_off : 0;  // (over the real floor)
+    g_floor_eye = ef;
+    if (v.valid && v.floor_valid) g_floor_y = v.head.p[1] - ef, g_floor_have = true;
+    if (g_height_cm <= 0 && !g_seated && v.valid && v.floor_valid && ef > 0.5f && ef < 2.5f) {
+        avg = since > 0 ? avg + (ef - avg) * fminf(dt, 1.0f) : ef;  // (a second's average: no jumps)
         since += dt;
         if (since > 3.0f && avg > best + 0.005f) {
             best = avg;
@@ -469,6 +513,7 @@ int vr_sweep_pose(uint64_t present, const char **name, bool *measure) {
 // body.c: the sweep shows the body from outside now (its head drawn)
 bool vr_sweep_outside(uint64_t present) {
     int pi, vi, off;
+    if (vr_menu_test_view() > 0) return true;
     return sweep_at(present, &pi, &vi, &off) && g_sw.view[vi < 0 ? 0 : vi] != SV_EYE;
 }
 // draw.c: a shot due at this present (the first from 6 presents into each view's hold on, while the image drawn - of a
@@ -570,10 +615,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         else if (!since) since = present;
         else if (present > since + 300) g_sw.t0 = (long)present + 1, VLOG("pose sweep: started at present %llu\n", (unsigned long long)present + 1);
     }
+    if (g_first && vr_menu_test_view() > 0) sview = vr_menu_test_view();  // (LEGENDSVR_TEST_MENU's outside views)
     {
         int pi, vi, off;
         if (g_first && sweep_at(present, &pi, &vi, &off)) {
-            sp = &g_sw.p[pi], sview = g_sw.view[vi < 0 ? 0 : vi], sw_head = head_origin();
+            sp = &g_sw.p[pi], sview = g_sw.view[vi < 0 ? 0 : vi], sw_head = view_origin();
             tlo[0] = sp->lean[0], tlo[1] = -sp->crouch, tlo[2] = -sp->lean[1];
             float e[3] = {sp->yaw, sp->pitch, 0};
             euler_q(e, s.pose.q);
@@ -619,7 +665,10 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     }
     V3 Xb = norm(cross(Yb, Zb));
     Yb = cross(Zb, Xb);
-#define TO_WORLD(h) add(add(mul(Xb, (h).x), mul(Yb, (h).y)), mul(Zb, (h).z))
+    // (the height menu's recenter: the local space turned so the heading you faced then is ahead)
+    float rcy = g_rc_yaw, rc_c = cosf(-rcy), rc_s = sinf(-rcy);
+#define YFIX(h) (rcy != 0.0f ? v3((h).x * rc_c + (h).z * rc_s, (h).y, -(h).x * rc_s + (h).z * rc_c) : (h))
+#define TO_WORLD(h0) ({ V3 h_ = (h0); h_ = YFIX(h_); add(add(mul(Xb, h_.x), mul(Yb, h_.y)), mul(Zb, h_.z)); })
     V3 X = TO_WORLD(qrot(s.pose.q, v3(1, 0, 0)));
     Y = TO_WORLD(qrot(s.pose.q, v3(0, 1, 0)));
     Z = TO_WORLD(qrot(s.pose.q, v3(0, 0, 1)));
@@ -661,13 +710,14 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 if (r.y > 0.97f * bind) stand_y = r.y;  // (upright: not on the way down)
                 bool w = want ? drop > 0.20f * ue : drop > 0.28f * ue;
                 bool arceus = g_game->target_off == 0x320;  // (Arceus: B crouches - in Z-A B is something else)
-                if (g_crouch && arceus && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
+                bool on = g_crouch && !g_seated && !vr_menu_is_open();  // (seated, or reaching for the floor in the menu: never)
+                if (on && arceus && !in_event() && w != want && present > last_press + 30 && vr_input_left_idle()) {
                     bool upright = r.y > 0.9f * bind && r.y < 1.1f * bind;  // (on foot, standing - not riding, swimming...)
                     if (w && !gc && upright) vr_press(1u << 1), ours = true, last_press = present, VLOG("crouch: you crouched - so does your character\n");
                     else if (!w && gc && ours) vr_press(1u << 1), ours = false, last_press = present, VLOG("crouch: you stood up - so does your character\n");
                     want = w;
                 } else if (w == want) {}
-                else if (!g_crouch || !arceus || in_event()) want = w;
+                else if (!on || !arceus || in_event()) want = w;
                 if (!gc && !w) ours = false;
                 if (gc && ours && stand_y > 0) r.y = stand_y;
             }
@@ -687,7 +737,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             eye = add(add(feet, v3(0, g_eye_height * g_scale, 0)), mul(fwd, g_face * g_scale));
         }
         if (g_game->near_off) *(float *)(uintptr_t)(self + g_game->near_off) = g_near * g_scale;
-        origin = head_origin();
+        origin = view_origin();
     }
     V3 head_world = eye;  // (where your starting head is in the world: the hands are placed from it)
     eye = add(eye, mul(TO_WORLD(sub(v3(s.pose.p[0], s.pose.p[1], s.pose.p[2]), origin)), ts));
@@ -802,7 +852,8 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         }
         V3 pf = v3(0, 0, 0);
         VrBody b = {.valid = player_at(self, &pf), .first = first, .feet = {pf.x, pf.y, pf.z}, .yaw = atan2f(-Zb.x, -Zb.z),
-                    .scale = ts, .head_joint = {joint.x, joint.y, joint.z}};
+                    .scale = ts, .head_joint = {joint.x, joint.y, joint.z}, .user_height = vr_user_height(),
+                    .eye_off = {0, g_eye_up * g_scale, g_eye_fwd * g_scale}};
         V3 hd = add(head_world, mul(TO_WORLD(sub(v3(hv.head.p[0], hv.head.p[1], hv.head.p[2]), origin)), ts));
         b.head[0] = hd.x, b.head[1] = hd.y, b.head[2] = hd.z;
         b.lean[0] = hd.x - head_world.x, b.lean[1] = hd.y - head_world.y, b.lean[2] = hd.z - head_world.z;
@@ -842,6 +893,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 ti.hand_valid[h] = b.hand_valid[h];
                 memcpy(ti.hand[h], b.hand[h], 12);
                 ti.grip[h] = hv.fingers[h].grip, ti.trigger[h] = hv.fingers[h].trigger;
+                if (vr_menu_is_open()) ti.grip[h] = ti.trigger[h] = 0;  // (the menu has the controllers)
                 V3 dw = TO_WORLD(qrot(hv.hand[h].q, v3(0, 0, -1)));
                 ti.hand_dir[h][0] = dw.x, ti.hand_dir[h][1] = dw.y, ti.hand_dir[h][2] = dw.z;
                 memcpy(ti.hand_rot[h], b.hand_rot[h], sizeof ti.hand_rot[h]);
@@ -865,7 +917,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (have < 0) have = getenv("LEGENDSVR_TEST_CAM") && sscanf(getenv("LEGENDSVR_TEST_CAM"), "%f,%f,%f", &off[0], &off[1], &off[2]) == 3;
         if (have) { V3 o = mul(TO_WORLD(v3(off[0], off[1], off[2])), g_scale); eye = add(eye, o), g_test_cam = o; }
     }
-    if (sp && sview != SV_EYE) {  // (the sweep's outside views: looking at the chest from around the character)
+    if (sview != SV_EYE) {  // (the sweep's outside views - or the menu test's: looking at the chest from around the character)
         static const float dir[SV_N][3] = {{0, 0, 0}, {0, 0.12f, -1}, {-1, 0.12f, 0}, {1, 0.12f, 0}, {0, 0.2f, 1}, {0.2f, 1, -0.45f}};
         float ch = vr_body_eye_height();  // (the character's eyes over its feet, world units)
         if (ch <= 0) ch = 1.3f * g_scale;
@@ -884,6 +936,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         memcpy(view1, m, sizeof m);
     }
 #undef TO_WORLD
+    if (first && sview == SV_EYE) g_test_eye_feet = (eye.y - feet.y) / g_scale;
     cam[0] = eye.x, cam[1] = eye.y, cam[2] = eye.z;
     cam[4] = X.x, cam[8] = X.y, cam[12] = X.z;
     cam[5] = Y.x, cam[9] = Y.y, cam[13] = Y.z;
@@ -991,6 +1044,8 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_MATCH_HEIGHT"))) g_match = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_CROUCH"))) g_crouch = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_HEIGHT")) && atof(e) > 0) g_height_cm = (float)atof(e) < 3.0f ? (float)atof(e) * 100.0f : (float)atof(e);  // (cm, or meters)
+    if ((e = getenv("LEGENDSVR_FLOOR_OFFSET"))) g_floor_off = (float)atof(e) / 100.0f;
+    if ((e = getenv("LEGENDSVR_SEATED"))) g_seated = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_KEEP_PITCH"))) g_keep_pitch = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_STEREO"))) g_stereo = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_TEST_NOHEAD"))) g_no_head = atoi(e) != 0;

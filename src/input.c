@@ -24,11 +24,12 @@ static XrAction g_act[NACT];
 static bool g_have;
 static XrPath g_hand_path[2];
 
-typedef struct { int act; const char *path; } Bind;  // (act -1: the grip pose)
+typedef struct { int act; const char *path; } Bind;  // (act -1: the grip pose, -2: the aim pose)
 #define LH "/user/hand/left/input/"
 #define RH "/user/hand/right/input/"
+#define AIMS {-2, LH "aim/pose"}, {-2, RH "aim/pose"}
 static const Bind k_frame[] = {
-    {-1, LH "grip/pose"}, {-1, RH "grip/pose"},
+    {-1, LH "grip/pose"}, {-1, RH "grip/pose"}, AIMS,
     {B_A, RH "b/click"}, {B_B, RH "a/click"}, {B_X, RH "y/click"}, {B_Y, RH "x/click"}, {B_PLUS, RH "menu/click"},
     {B_MINUS, LH "view/click"}, {B_LEFT, LH "dpad_left/click"}, {B_UP, LH "dpad_up/click"}, {B_RIGHT, LH "dpad_right/click"},
     {B_DOWN, LH "dpad_down/click"}, {B_L, LH "bumper/click"}, {B_R, RH "bumper/click"}, {B_ZL, LH "trigger/value"},
@@ -43,7 +44,7 @@ static const Bind k_frame[] = {
     {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"},
 };
 static const Bind k_touch[] = {
-    {-1, LH "grip/pose"}, {-1, RH "grip/pose"},
+    {-1, LH "grip/pose"}, {-1, RH "grip/pose"}, AIMS,
     {B_A, RH "a/click"}, {B_B, RH "b/click"}, {B_X, LH "y/click"}, {B_Y, LH "x/click"}, {B_PLUS, LH "menu/click"},
     {B_L, LH "squeeze/value"}, {B_R, RH "squeeze/value"}, {B_ZL, LH "trigger/value"}, {B_ZR, RH "trigger/value"},
     {B_LSTICK, LH "thumbstick/click"}, {B_RSTICK, RH "thumbstick/click"}, {ST_L, LH "thumbstick"}, {ST_R, RH "thumbstick"},
@@ -54,7 +55,7 @@ static const Bind k_touch[] = {
     {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"},
 };
 static const Bind k_index[] = {
-    {-1, LH "grip/pose"}, {-1, RH "grip/pose"},
+    {-1, LH "grip/pose"}, {-1, RH "grip/pose"}, AIMS,
     {B_A, RH "a/click"}, {B_B, RH "b/click"}, {B_X, LH "b/click"}, {B_Y, LH "a/click"},
     {B_L, LH "squeeze/value"}, {B_R, RH "squeeze/value"}, {B_ZL, LH "trigger/value"}, {B_ZR, RH "trigger/value"},
     {B_LSTICK, LH "thumbstick/click"}, {B_RSTICK, RH "thumbstick/click"}, {ST_L, LH "thumbstick"}, {ST_R, RH "thumbstick"},
@@ -64,22 +65,22 @@ static const Bind k_index[] = {
     {A_TTOUCH, RH "b/touch"}, {A_TTOUCH, LH "trackpad/touch"}, {A_TTOUCH, RH "trackpad/touch"},
     {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"},
 };
-static const Bind k_simple[] = {{-1, LH "grip/pose"}, {-1, RH "grip/pose"}, {B_A, RH "select/click"}, {B_PLUS, LH "menu/click"},
+static const Bind k_simple[] = {{-1, LH "grip/pose"}, {-1, RH "grip/pose"}, AIMS, {B_A, RH "select/click"}, {B_PLUS, LH "menu/click"},
                                 {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"}};
-static const Bind k_vive[] = {{-1, LH "grip/pose"}, {-1, RH "grip/pose"}, {B_ZL, LH "trigger/value"}, {B_ZR, RH "trigger/value"},
+static const Bind k_vive[] = {{-1, LH "grip/pose"}, {-1, RH "grip/pose"}, AIMS, {B_ZL, LH "trigger/value"}, {B_ZR, RH "trigger/value"},
                               {B_L, LH "squeeze/click"}, {B_R, RH "squeeze/click"}, {B_PLUS, LH "menu/click"},
                               {A_GRIP, LH "squeeze/click"}, {A_GRIP, RH "squeeze/click"}, {A_TRIG, LH "trigger/value"},
                               {A_TRIG, RH "trigger/value"}, {A_TTOUCH, LH "trackpad/touch"}, {A_TTOUCH, RH "trackpad/touch"},
                               {A_HAPTIC, "/user/hand/left/output/haptic"}, {A_HAPTIC, "/user/hand/right/output/haptic"}};
 
-static void suggest(XrInstance inst, const char *profile, const Bind *b, size_t n, XrAction grip) {
+static void suggest(XrInstance inst, const char *profile, const Bind *b, size_t n, XrAction grip, XrAction aim) {
     XrActionSuggestedBinding sb[64];
     size_t k = 0;
     for (size_t i = 0; i < n && k < 64; i++) {
         XrPath p;
-        if (b[i].act >= 0 && !g_act[b[i].act]) continue;
+        if ((b[i].act >= 0 && !g_act[b[i].act]) || (b[i].act == -2 && !aim)) continue;
         if (!XR_SUCCEEDED(xrStringToPath(inst, b[i].path, &p))) continue;
-        sb[k++] = (XrActionSuggestedBinding){b[i].act < 0 ? grip : g_act[b[i].act], p};
+        sb[k++] = (XrActionSuggestedBinding){b[i].act == -1 ? grip : b[i].act == -2 ? aim : g_act[b[i].act], p};
     }
     XrPath prof;
     xrStringToPath(inst, profile, &prof);
@@ -108,7 +109,7 @@ static void suggest(XrInstance inst, const char *profile, const Bind *b, size_t 
     VLOG("controller bindings for %s: %zu of %zu %s\n", profile, m, k, XR_SUCCEEDED(r) ? "taken" : "refused again");
 }
 
-void vr_input_setup(XrInstance inst, XrActionSet set, XrAction grip, bool frame_ext) {
+void vr_input_setup(XrInstance inst, XrActionSet set, XrAction grip, XrAction aim, bool frame_ext) {
     xrStringToPath(inst, "/user/hand/left", &g_hand_path[0]);
     xrStringToPath(inst, "/user/hand/right", &g_hand_path[1]);
     static const char *const fname[] = {"grip_curl", "trigger_curl", "trigger_touch", "thumb_touch", "haptic"};
@@ -124,11 +125,11 @@ void vr_input_setup(XrInstance inst, XrActionSet set, XrAction grip, bool frame_
         if (!XR_SUCCEEDED(xrCreateAction(set, &ac, &g_act[i]))) g_act[i] = XR_NULL_HANDLE;
         else g_have = true;
     }
-    if (frame_ext) suggest(inst, "/interaction_profiles/valve/frame_controller", k_frame, sizeof k_frame / sizeof *k_frame, grip);
-    suggest(inst, "/interaction_profiles/oculus/touch_controller", k_touch, sizeof k_touch / sizeof *k_touch, grip);
-    suggest(inst, "/interaction_profiles/valve/index_controller", k_index, sizeof k_index / sizeof *k_index, grip);
-    suggest(inst, "/interaction_profiles/htc/vive_controller", k_vive, sizeof k_vive / sizeof *k_vive, grip);
-    suggest(inst, "/interaction_profiles/khr/simple_controller", k_simple, sizeof k_simple / sizeof *k_simple, grip);
+    if (frame_ext) suggest(inst, "/interaction_profiles/valve/frame_controller", k_frame, sizeof k_frame / sizeof *k_frame, grip, aim);
+    suggest(inst, "/interaction_profiles/oculus/touch_controller", k_touch, sizeof k_touch / sizeof *k_touch, grip, aim);
+    suggest(inst, "/interaction_profiles/valve/index_controller", k_index, sizeof k_index / sizeof *k_index, grip, aim);
+    suggest(inst, "/interaction_profiles/htc/vive_controller", k_vive, sizeof k_vive / sizeof *k_vive, grip, aim);
+    suggest(inst, "/interaction_profiles/khr/simple_controller", k_simple, sizeof k_simple / sizeof *k_simple, grip, aim);
 }
 
 // ---- The fingers. Hand tracking (XR_EXT_hand_tracking - SteamVR gives it for the Valve Index's and the Steam Frame's
@@ -378,36 +379,71 @@ static int snap_turn(float x) {
     return 1;
 }
 
-void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrFingers out[2]) {
-    fingers_poll(s, focused, base, t, out);
-    if (vr_api->abi < 2 || !vr_api->set_pad) return;  // (an older recomp: no controller input)
+void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrViews *v) {
+    fingers_poll(s, focused, base, t, v->fingers);
     uint64_t b = 0;
     int32_t ax[4] = {0, 0, 0, 0};
+    float st[2][2] = {{0, 0}, {0, 0}};
+    bool st_ok[2] = {false, false};
     if (g_have && focused) {  // (xrSyncActions already ran this frame)
         for (int i = 0; i < NBTN; i++) {
-            XrActionStateBoolean st = {XR_TYPE_ACTION_STATE_BOOLEAN};
+            XrActionStateBoolean bs = {XR_TYPE_ACTION_STATE_BOOLEAN};
             XrActionStateGetInfo gi = {XR_TYPE_ACTION_STATE_GET_INFO, NULL, g_act[i], XR_NULL_PATH};
-            if (g_act[i] && XR_SUCCEEDED(xrGetActionStateBoolean(s, &gi, &st)) && st.isActive && st.currentState) b |= 1ull << i;
+            if (g_act[i] && XR_SUCCEEDED(xrGetActionStateBoolean(s, &gi, &bs)) && bs.isActive && bs.currentState) b |= 1ull << i;
         }
         for (int k = 0; k < 2; k++) {
-            XrActionStateVector2f st = {XR_TYPE_ACTION_STATE_VECTOR2F};
+            XrActionStateVector2f vs = {XR_TYPE_ACTION_STATE_VECTOR2F};
             XrActionStateGetInfo gi = {XR_TYPE_ACTION_STATE_GET_INFO, NULL, g_act[ST_L + k], XR_NULL_PATH};
-            if (g_act[ST_L + k] && XR_SUCCEEDED(xrGetActionStateVector2f(s, &gi, &st)) && st.isActive) {
-                float x = st.currentState.x, y = st.currentState.y;
-                if (vr_throw_stick(k, x)) x = 0;      // (the hand holding an empty ball: its stick picks the ball)
-                else if (k == 1 && snap_turn(x)) x = 0;  // (the right stick across: snap turns)
-                ax[k * 2] = (int32_t)(fmaxf(-1.0f, fminf(1.0f, x)) * 32767), ax[k * 2 + 1] = (int32_t)(fmaxf(-1.0f, fminf(1.0f, y)) * 32767);
-            }
+            if (g_act[ST_L + k] && XR_SUCCEEDED(xrGetActionStateVector2f(s, &gi, &vs)) && vs.isActive)
+                st[k][0] = vs.currentState.x, st[k][1] = vs.currentState.y, st_ok[k] = true;
         }
     }
+    // The height menu: hold + a second (or both stick buttons: the Index has no +) - while it's open the controllers are
+    // its own, the game gets nothing (the belt, snap turns, the buttons); a short press of + still goes to the game
+    VrMenuIn mi = {.plus = (b >> B_PLUS) & 1, .sticks = ((b >> B_LSTICK) & 1) && ((b >> B_RSTICK) & 1), .b = (b >> B_B) & 1,
+                   .trigger = {v->fingers[0].trigger, v->fingers[1].trigger}, .stick = {{st[0][0], st[0][1]}, {st[1][0], st[1][1]}}};
+    uint64_t tb = vr_menu_test(v, &mi);  // (LEGENDSVR_TEST_MENU: made-up presses - into mi, and the game's buttons it presses)
+    if (tb) b |= tb, mi.b |= (tb >> B_B) & 1;
+    int m = vr_menu_input(v, &mi);
+    b &= ~(1ull << B_PLUS);
+    if (m & VR_MENU_PLUS) b |= 1ull << B_PLUS;
+    // (just closed: what closed it - the trigger on Done, B, the stick - and whatever else is held stays the menu's until
+    // let go, not a press for the game)
+    static bool was_open, guard;
+    if (was_open && !(m & VR_MENU_TAKES)) guard = true;
+    was_open = (m & VR_MENU_TAKES) != 0;
+    if (guard) {
+        bool held = b || mi.trigger[0] > 0.2f || mi.trigger[1] > 0.2f;
+        for (int k = 0; k < 2; k++) held |= fabsf(st[k][0]) > 0.3f || fabsf(st[k][1]) > 0.3f;
+        if (held) m |= VR_MENU_TAKES;
+        else guard = false;
+    }
+    if (m & VR_MENU_TAKES) {
+        static uint64_t said;
+        if (b && vr_present_count > said + 60) said = vr_present_count, VLOG("menu: open - the game's buttons kept from it (held 0x%llx)\n", (unsigned long long)b);
+        b = 0, st_ok[0] = st_ok[1] = false;
+    } else if (tb) {
+        static uint64_t said;
+        if (vr_present_count > said + 60) said = vr_present_count, VLOG("input: buttons 0x%llx to the game\n", (unsigned long long)b);
+    }
+    for (int k = 0; k < 2; k++) {
+        if (!st_ok[k]) continue;
+        float x = st[k][0], y = st[k][1];
+        if (vr_throw_stick(k, x)) x = 0;      // (the hand holding an empty ball: its stick picks the ball)
+        else if (k == 1 && snap_turn(x)) x = 0;  // (the right stick across: snap turns)
+        ax[k * 2] = (int32_t)(fmaxf(-1.0f, fminf(1.0f, x)) * 32767), ax[k * 2 + 1] = (int32_t)(fmaxf(-1.0f, fminf(1.0f, y)) * 32767);
+    }
+    if (vr_api->abi < 2 || !vr_api->set_pad) return;  // (an older recomp: no controller input)
     {   // (LEGENDSVR_TEST_FLICK=<present>: two flicks of the right stick then, 20 presents apart - the belt's ball kinds)
         static long tf = -1;
         if (tf < 0) tf = getenv("LEGENDSVR_TEST_FLICK") ? atol(getenv("LEGENDSVR_TEST_FLICK")) : 0;
         long k = (long)vr_present_count - tf;
         if (tf && k >= -10 && k < 40) vr_throw_stick(1, k >= 0 && (k % 15) < 4 ? 1.0f : 0.0f);
     }
-    b &= ~vr_throw_mask();     // (a grip at the belt isn't the game's L / R)
-    b |= vr_throw_buttons();  // (the belt's presses: the wheel, the throw)
+    if (!(m & VR_MENU_TAKES)) {
+        b &= ~vr_throw_mask();     // (a grip at the belt isn't the game's L / R)
+        b |= vr_throw_buttons();  // (the belt's presses: the wheel, the throw)
+    }
     for (int h = 0; h < 2; h++) {  // (buzzes asked for since the last poll)
         int ms = __atomic_exchange_n(&g_buzz_ms[h], 0, __ATOMIC_RELAXED);
         if (ms <= 0 || !g_act[A_HAPTIC] || !focused) continue;
