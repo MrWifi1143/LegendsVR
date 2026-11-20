@@ -234,10 +234,10 @@ static void follow_copies(Pose *ps, const float *orig) {
     }
 }
 
-// The model's forward (model space): -z - measured, the view's direction in the model while the player walks ahead is
-// (0, 0, -1) (its left is +x: a mirrored frame). The upper body's code took +z: the chest turned 70 degrees away from the
-// view, the elbows' hint pointed forward and the elbow's hinge was taken the wrong way round (the IK twisted the upper arm
-// half a turn to match, the elbow bending backwards through the mesh) - the arms "cooked".
+// -z, model space: the view's direction in the model while the player walks ahead was measured as (0, 0, -1) from a
+// view vector that pointed back - the model faces +z (its toes, its thumbs in the bind pose; its left is +x). The facing
+// code (pose, pose_head) is written around this -z, negated where it means ahead. The arms don't use it: arm_ik's hinge
+// and elbow take the bind's forward from the thumbs (skel_cache) - with -z the elbow's hinge was the wrong way round.
 #define FWD v3(0, 0, -1)
 
 // The joints (palette slots) the posing needs, per game
@@ -306,13 +306,67 @@ static float twist_about(const M3 *r, V3 u) {
 }
 
 // One arm: the shoulder, elbow and wrist bend so the wrist is at `wrist` (model space), the hand held with its fingers
-// toward `fingers` and its palm facing `palm`; side +1 left (the character's +x), -1 right.
-// The elbow is a hinge: the upper arm is turned to both its new direction and its hinge's new axis (the bind pose's
-// hinge - the arm out straight, bending forward - carried by the bone as the game posed it), so the forearm then only
-// bends about it. The twist bones (the wrist's, the forearm's) take the hand's twist about the forearm (all of it,
-// half of it), never its bend: a bend given to them bows the forearm.
-// (what each arm was asked for, the last posing: the IK check compares the posed skeleton with it)
-static struct { bool on; V3 wrist, aim; float dist, reach; M3 want; } g_ikt[2];  // (aim: the target the arm took)
+// toward `fingers` and its palm facing `palm`; side +1 left (the character's +x), -1 right. As a human arm:
+// - The elbow is a hinge that bends the way an elbow does: the forearm folds toward the front of the bind pose's upper
+//   arm (the bind's forward found from the thumbs - skel_cache; the code's FWD is the bind's back: taken for the hinge,
+//   it rolled the upper arm half a turn and the forearm with it, the hand twisted ~150 degrees back on it - candy-wrapped
+//   forearms, elbows bending backwards). It bends 145 degrees at most (a target nearer the shoulder: the wrist stops short).
+// - Where the elbow goes (its swivel about the shoulder-wrist line) is chosen each frame: the one where the hand's twist
+//   on the forearm (pronation / supination), the wrist's bend and the upper arm's roll stay in a human's range, the
+//   elbow down, out and a little back, the elbow and forearm (their thickness too) out of the chest, the upper arm no
+//   more than 50 degrees behind the chest or across it, and near where it was (palm up: the elbow in; palm down or
+//   overhead: out).
+// - What the arm still can't do is taken off the hand: its bend on the forearm is limited (70 degrees toward the palm,
+//   60 back, 20 toward the thumb, 30 away), its twist to 90 degrees either way; the twist joints share it (the
+//   wrist's all of it, the forearm's half) so no stretch of skin twists more than 45 degrees.
+// - A target inside the chest is taken to its surface (the hand doesn't go into the body); past reach the arm points at
+//   it, straight. Bones are only turned: nothing is stretched.
+static struct { bool on; V3 wrist, aim; float dist, reach; M3 want; } g_ikt[2];  // (aim: the target the arm took - out of the chest)
+#define DEG (3.14159265f / 180.0f)
+// (per skeleton: the bind's forward, each hand's thumb side - skel_cache)
+static struct { const float *inv; int n; V3 fb; float thumb[2]; } g_sk;
+// the chest as posed (pose(): after the upper body is placed): its spine joint, up, forward, left; height, half-sizes
+typedef struct { bool ok; V3 sp, up, fwd, left; float L, rx, rz; } Chest;
+static Chest g_chest;
+static V3 g_prev_v[2];  // (each elbow's last swivel direction, in the chest's frame: left, up, forward)
+static bool g_prev_ok[2];
+
+static float torso_depth(const Chest *c, V3 p, float margin) {  // (how far p is inside the chest grown by margin; 0 outside)
+    if (!c->ok) return 0;
+    V3 q = sub(p, c->sp);
+    float rx = c->rx + margin, rz = c->rz + margin;
+    float y = dot(q, c->up), x = dot(q, c->left) / rx, z = dot(q, c->fwd) / rz, e = sqrtf(x * x + z * z);
+    if (y < -0.5f * c->L || y > c->L || e >= 1) return 0;
+    return (1 - e) * fminf(rx, rz);
+}
+static V3 torso_out(const Chest *c, V3 p, float margin) {  // (p moved out of the chest across, to `margin` past its surface)
+    if (!c->ok) return p;
+    V3 q = sub(p, c->sp);
+    float y = dot(q, c->up), x = dot(q, c->left), z = dot(q, c->fwd);
+    float rx = c->rx + margin, rz = c->rz + margin, e = sqrtf((x / rx) * (x / rx) + (z / rz) * (z / rz));
+    if (y < -0.5f * c->L || y > c->L || e >= 1) return p;
+    if (e < 1e-3f) z = rz, x = 0;  // (dead centre: out the front)
+    else x /= e, z /= e;
+    return add(c->sp, add(mul(c->up, y), add(mul(c->left, x), mul(c->fwd, z))));
+}
+// the twist of rotation cn (bind cb) relative to rn (bind rb) about the model-space axis ax (as in the bind): radians
+static float twist_m(const M3 *cn, const M3 *cb, const M3 *rn, const M3 *rb, V3 ax) {
+    M3 rnt = m3_t(rn), cbt = m3_t(cb), rbt = m3_t(rb);
+    M3 t1 = m3_mul(&rnt, cn), t2 = m3_mul(&t1, &cbt), d = m3_mul(&t2, rb);
+    return twist_about(&d, norm(m3v(&rbt, ax)));
+}
+// the wrist's bend: the forearm direction fa as the hand (rotation hw, bind hb) sees it in its bind frame - hbf the
+// hand's bind direction, bp its palm, tl toward its thumb. wf: toward the palm (flexion, + ) or its back; wd: toward
+// the thumb (radial, +) or away. Radians.
+static V3 wrist_seen(const M3 *hw, const M3 *hb, V3 fa) {
+    M3 r = m3_t(hb);
+    r = m3_mul(hw, &r);
+    M3 rt = m3_t(&r);
+    return m3v(&rt, fa);
+}
+static float sq(float x) { return x * x; }
+static float over(float x, float lim) { return x > lim ? x - lim : 0; }
+
 static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     int r = side > 0 ? 0 : 1;
     g_ikt[r].on = false;
@@ -321,49 +375,104 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     V3 S = bpos(ps, bs), E = bpos(ps, be), H = bpos(ps, bh);
     float a = len(sub(E, S)), b = len(sub(H, E));
     if (a < 1e-4f || b < 1e-4f) return;
+    // the hand as asked (the bind's: pointing on from the forearm, its palm (forearm x forward) x side), and its length
+    V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
+    V3 tl = mul(norm(cross(bp, bf)), g_sk.thumb[r]);
+    M3 hb = bind_rot(ps, bh), hand = m3_frames(bf, bp, fingers, palm), hw = m3_mul(&hand, &hb);
+    {
+        V3 to0 = sub(wrist, S);
+        g_ikt[r] = (typeof(g_ikt[r])){true, wrist, wrist, len(to0), a + b, hw};
+    }
+    // into the chest: out to its surface (the wrist, or as far as the hand's middle needs)
+    if (g_chest.ok) {
+        float m = 0.25f * b;  // (the hand's half thickness and some)
+        V3 hc = add(wrist, mul(norm(fingers), 0.4f * b)), w1 = torso_out(&g_chest, wrist, m * 0.5f), h1 = torso_out(&g_chest, hc, m * 0.5f);
+        V3 dw = sub(w1, wrist), dh = sub(h1, hc);
+        wrist = add(wrist, len(dh) > len(dw) ? dh : dw);
+    }
+    g_ikt[r].aim = wrist;
     V3 to = sub(wrist, S);
     float d = len(to);
     if (d < 1e-4f) return;
     V3 u = mul(to, 1.0f / d);
-    d = fminf(fmaxf(d, fabsf(a - b) + 1e-3f), (a + b) * 0.999f);
-    // the elbow: in the plane of the reach and a hint - down, out to its side, a little back
-    V3 pole = norm(add(v3(0.5f * (float)side, -1.0f, 0), mul(FWD, -0.3f)));
-    V3 v = sub(pole, mul(u, dot(pole, u)));
-    if (len(v) < 1e-4f) v = v3(0, 0, -1);
-    v = norm(v);
-    float ca = (a * a + d * d - b * b) / (2 * a * d);
-    ca = fminf(fmaxf(ca, -1.0f), 1.0f);
-    V3 E2 = add(S, add(mul(u, a * ca), mul(v, a * sqrtf(1 - ca * ca))));
+    float dmin = sqrtf(fmaxf(a * a + b * b + 2 * a * b * cosf(145.0f * DEG), 1e-8f));
+    d = fminf(fmaxf(d, dmin), (a + b) * 0.999f);
+    float ca = fminf(fmaxf((a * a + d * d - b * b) / (2 * a * d), -1.0f), 1.0f), sa = sqrtf(1 - ca * ca);
     V3 W = add(S, mul(u, d));  // (the wrist where it can reach)
-    // the hinge: bind pose (upper arm x forward), as the upper arm is turned now; wanted: (upper x forearm) = v x u
+    // the hinge: the bind's upper arm x its forward (the elbow folds the forearm ahead), as the upper arm is turned now
     V3 bu = norm(sub(bind_pos(ps, be), bind_pos(ps, bs)));
-    M3 now1 = bone_rot(ps, bs), bind1 = bind_rot(ps, bs), bind1t = m3_t(&bind1);
-    M3 rel1 = m3_mul(&now1, &bind1t);
-    V3 hinge_now = m3v(&rel1, norm(cross(bu, FWD))), hinge_new = norm(cross(v, u));
-    M3 r1 = m3_frames(sub(E, S), hinge_now, sub(E2, S), hinge_new);
+    M3 U0 = bone_rot(ps, bs), Ub = bind_rot(ps, bs), Ubt = m3_t(&Ub), F0 = bone_rot(ps, be), Fb = bind_rot(ps, be);
+    M3 rel1 = m3_mul(&U0, &Ubt);
+    V3 hinge0 = m3v(&rel1, norm(cross(bu, g_sk.fb)));
+    int pu = ps->parent[bs];
+    M3 Pn = pu >= 0 ? bone_rot(ps, pu) : U0, Pb = pu >= 0 ? bind_rot(ps, pu) : Ub;
+    // the elbow's swivel: candidates about the shoulder-wrist line, each scored
+    V3 e1 = cross(u, v3(0, 1, 0));
+    if (len(e1) < 1e-3f) e1 = cross(u, v3(1, 0, 0));
+    e1 = norm(e1);
+    V3 e2 = cross(u, e1);
+    V3 up = g_chest.ok ? g_chest.up : v3(0, 1, 0), fw = g_chest.ok ? g_chest.fwd : g_sk.fb;
+    V3 out = g_chest.ok ? mul(g_chest.left, (float)side) : v3((float)side, 0, 0);
+    V3 pref = add(add(mul(out, 0.35f), mul(up, -1.0f)), mul(fw, -0.25f));
+    pref = sub(pref, mul(u, dot(pref, u)));
+    float pref_w = 1.5f * fminf(len(pref) / 0.5f, 1.0f);
+    pref = norm(pref);
+    V3 prev = g_prev_ok[r] ? norm(add(add(mul(g_chest.left, g_prev_v[r].x), mul(up, g_prev_v[r].y)), mul(fw, g_prev_v[r].z))) : pref;
+    prev = norm(sub(prev, mul(u, dot(prev, u))));
+    float best = 1e30f, bphi = 0;
+    float lo = 0, step = 10 * DEG;
+    int nstep = 36;
+    for (int pass = 0; pass < 3; pass++) {
+        float c0 = bphi;
+        for (int k = 0; k < nstep; k++) {
+            float phi = pass == 0 ? lo + step * (float)k : c0 + step * (float)(k - nstep / 2);
+            V3 v = add(mul(e1, cosf(phi)), mul(e2, sinf(phi)));
+            V3 E2 = add(S, add(mul(u, a * ca), mul(v, a * sa)));
+            M3 r1 = m3_frames(sub(E, S), hinge0, sub(E2, S), cross(v, u));
+            V3 Hp = add(S, m3v(&r1, sub(H, S)));
+            M3 r2 = m3_between(sub(Hp, E2), sub(W, E2)), m = m3_mul(&r2, &r1), Fn = m3_mul(&m, &F0), Un = m3_mul(&r1, &U0);
+            V3 fa = norm(sub(W, E2));
+            float pro = twist_m(&hw, &hb, &Fn, &Fb, bf) / DEG, hum = twist_m(&Un, &Ub, &Pn, &Pb, bu) / DEG;
+            V3 fdh = wrist_seen(&hw, &hb, fa);
+            float x = dot(fdh, bf), wf = atan2f(-dot(fdh, bp), x) / DEG, wd = atan2f(-dot(fdh, tl), x) / DEG;
+            V3 ud = mul(sub(E2, S), 1.0f / a);  // (the upper arm: behind the chest's plane, across it - a shoulder's limits)
+            float ext = asinf(fminf(fmaxf(-dot(ud, fw), -1.0f), 1.0f)) / DEG, acr = asinf(fminf(fmaxf(-dot(ud, out), -1.0f), 1.0f)) / DEG;
+            float pen = (torso_depth(&g_chest, E2, 0.15f * b) + torso_depth(&g_chest, mul(add(E2, W), 0.5f), 0.12f * b)) * 100;
+            float cost = sq(over(fabsf(pro), 60) / 25) + sq(over(wf, 55) / 20) + sq(over(-wf, 45) / 20) + sq(over(wd, 15) / 12) +
+                         sq(over(-wd, 25) / 12) + 0.5f * sq(over(fabsf(hum), 100) / 30) + pref_w * (1 - dot(v, pref)) + sq(pen / 1.0f) + sq(over(ext, 50) / 10) + sq(over(acr, 50) / 10) +
+                         0.4f * (1 - dot(v, prev));
+            if (cost < best) best = cost, bphi = phi;
+        }
+        step *= pass == 0 ? 0.2f : 0.25f, nstep = 11;
+    }
+    V3 v = add(mul(e1, cosf(bphi)), mul(e2, sinf(bphi)));
+    if (g_chest.ok) g_prev_v[r] = v3(dot(v, g_chest.left), dot(v, up), dot(v, fw)), g_prev_ok[r] = true;
+    V3 E2 = add(S, add(mul(u, a * ca), mul(v, a * sa)));
+    M3 r1 = m3_frames(sub(E, S), hinge0, sub(E2, S), cross(v, u));
     turn_tree(ps, bs, &r1, S);
     M3 r2 = m3_between(sub(bpos(ps, bh), E2), sub(W, E2));
     turn_tree(ps, be, &r2, E2);
-    // the hand (and its fingers) turned as held, bent at most 75 degrees off the forearm. In the bind pose the hand
-    // points on from the forearm, its palm down (T-pose) or in (A-pose): (forearm x forward) x side
-    V3 fa = norm(sub(W, E2)), fingers0 = fingers, palm0 = palm;
-    float bend = acosf(fminf(fmaxf(dot(norm(fingers), fa), -1.0f), 1.0f)), lim = 75.0f * 3.14159265f / 180.0f;
-    if (bend > lim) {  // (toward the forearm, in their plane)
-        V3 ax = cross(fa, fingers);
-        if (len(ax) > 1e-5f) {
-            M3 back = m3_axis(norm(ax), lim - bend);
-            fingers = m3v(&back, fingers), palm = m3v(&back, palm);
+    // the hand: its twist on the forearm and its bend limited (each once more after the other: they share the axis)
+    V3 fa = norm(sub(W, E2));
+    M3 Fn = bone_rot(ps, be);
+    for (int it = 0; it < 2; it++) {
+        float tw = twist_m(&hw, &hb, &Fn, &Fb, bf), lim = 90 * DEG;
+        if (fabsf(tw) > lim) {  // (hw x hb^T x (about the bind's forearm, back by the excess) x hb)
+            float e = tw - (tw > 0 ? lim : -lim);
+            M3 hbt = m3_t(&hb), t = m3_axis(bf, -e), x1 = m3_mul(&hw, &hbt), x2 = m3_mul(&x1, &t);
+            hw = m3_mul(&x2, &hb);
+        }
+        V3 fdh = wrist_seen(&hw, &hb, fa);
+        float x = dot(fdh, bf), wf = atan2f(-dot(fdh, bp), x), wd = atan2f(-dot(fdh, tl), x);
+        float wf2 = fminf(fmaxf(wf, -60 * DEG), 70 * DEG), wd2 = fminf(fmaxf(wd, -30 * DEG), 20 * DEG);
+        if (wf2 != wf || wd2 != wd) {  // (the forearm as the hand would see it within the limits: the hand turned to that)
+            V3 f2 = norm(sub(sub(bf, mul(bp, tanf(wf2))), mul(tl, tanf(wd2))));
+            M3 c = m3_between(fdh, f2), ct = m3_t(&c), hbt = m3_t(&hb), x1 = m3_mul(&hw, &hbt), x2 = m3_mul(&x1, &ct);
+            hw = m3_mul(&x2, &hb);
         }
     }
-    V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
-    {   // (as asked, before any limit)
-        M3 hr = m3_frames(bf, bp, fingers0, palm0), bb = bind_rot(ps, bh);
-        g_ikt[r] = (typeof(g_ikt[r])){true, wrist, wrist, len(to), a + b, m3_mul(&hr, &bb)};
-    }
-    M3 hand = m3_frames(bf, bp, fingers, palm);
-    M3 now = bone_rot(ps, bh), bind = bind_rot(ps, bh);
-    M3 want = m3_mul(&hand, &bind), nowt = m3_t(&now);
-    M3 dh = m3_mul(&want, &nowt);
+    M3 now = bone_rot(ps, bh), nowt = m3_t(&now);
+    M3 dh = m3_mul(&hw, &nowt);
     turn_tree(ps, bh, &dh, W);
     float tw = twist_about(&dh, fa);
     int roll = bone_at(ps, S_HAND_ROLL + r), roll2 = bone_at(ps, S_ARM_02_ROLL + r);
@@ -376,12 +485,9 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
         turn_bone(ps->b + roll2 * 16, &t, bpos(ps, roll2));
     }
     if (getenv("LEGENDSVR_IK_LOG") && vr_present_count % 300 == 0) {
-        M3 got = bone_rot(ps, bh);
-        V3 fw = m3v(&want, v3(1, 0, 0)), fg = m3v(&got, v3(1, 0, 0));
         VLOG("ik %s: target (%.3f %.3f %.3f) reach %.3f of %.3f, wrist now (%.3f %.3f %.3f), elbow (%.3f %.3f %.3f), "
-             "hand x %.2f %.2f %.2f wanted %.2f %.2f %.2f, twist %.0f deg\n",
-             side > 0 ? "left" : "right", wrist.x, wrist.y, wrist.z, len(to), a + b, bpos(ps, bh).x, bpos(ps, bh).y,
-             bpos(ps, bh).z, E2.x, E2.y, E2.z, fg.x, fg.y, fg.z, fw.x, fw.y, fw.z, tw * 57.2958f);
+             "swivel cost %.2f, twist %.0f deg\n", side > 0 ? "left" : "right", wrist.x, wrist.y, wrist.z, len(to), a + b, bpos(ps, bh).x,
+             bpos(ps, bh).y, bpos(ps, bh).z, E2.x, E2.y, E2.z, best, tw / DEG);
     }
 }
 
@@ -437,6 +543,8 @@ static bool g_still_upper = true;
 static void set_bone(float *b, const M3 *r, V3 p);
 static int finger_root(Pose *ps, int b);
 static void ik_check(Pose *ps, const float *orig, int pi, const char *name);
+static void skel_cache(Pose *ps);
+static Chest chest_of(Pose *ps);
 static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const M3 *now, const VrFingers *fg, V3 *pos, M3 *rot);
 static void still_upper(Pose *ps, int spine, float yaw, const bool game_arm[2]) {
     static float game[MAXB * 16];
@@ -471,6 +579,7 @@ static void still_upper(Pose *ps, int spine, float yaw, const bool game_arm[2]) 
 static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     static float orig[MAXB * 16];
     memcpy(orig, ps->b, (size_t)ps->n * 64);
+    skel_cache(ps);
     // the model's frame in the world: axes X, Y, Z (rows of the skeleton's matrix) and its position
     V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8);
     float sc = len(X);
@@ -530,6 +639,7 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     }
     // the arms: your hands' place from the head the eyes were put on, at the character's head; the hands turned as the controllers are
     g_ikt[0].on = g_ikt[1].on = false;
+    g_chest = chest_of(ps);
     if (g_ik && head >= 0 && vb->valid) {
         float as = g_arm_scale;
         int a0 = bone_at(ps, S_ARM_01), a1 = bone_at(ps, S_ARM_02), a2 = bone_at(ps, S_HAND);
@@ -871,6 +981,43 @@ static float twist_rel(const Pose *ps, int c, int ref, V3 ax) {  // (c's twist a
 static M3 rel_now(const Pose *ps, int b) {  // (b's turn from the bind pose, model space)
     M3 n = bone_rot(ps, b), bb = bind_rot(ps, b), bt = m3_t(&bb);
     return m3_mul(&n, &bt);
+}
+// the bind's forward (the side the left thumb is on) and each hand's thumb side, once per skeleton
+static void skel_cache(Pose *ps) {
+    if (g_sk.inv == ps->inv && g_sk.n == ps->n) return;
+    g_sk.inv = ps->inv, g_sk.n = ps->n, g_sk.fb = v3(0, 0, 1), g_sk.thumb[0] = g_sk.thumb[1] = 1;
+    for (int h = 0; h < 2; h++) {
+        int bh = bone_at(ps, S_HAND + h), side = h ? -1 : 1;
+        if (bh < 0 || ps->parent[bh] < 0) continue;
+        V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, ps->parent[bh]))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
+        V3 tl = norm(cross(bp, bf));
+        int hr = finger_root(ps, bh);
+        if (ps->parent[hr] < 0) continue;
+        Chain ch[5];
+        if (finger_chains(ps, hr, norm(sub(bind_pos(ps, hr), bind_pos(ps, ps->parent[hr]))), ch) < 2) continue;
+        V3 t = sub(bind_pos(ps, ch[0].b[0]), bind_pos(ps, hr));
+        g_sk.thumb[h] = dot(t, tl) < 0 ? -1.0f : 1.0f;
+        if (h == 0) g_sk.fb = v3(0, 0, t.z < 0 ? -1.0f : 1.0f);
+    }
+    VLOG("body: skeleton of %d bones - its forward %+.0f z, the thumbs %+.0f %+.0f\n", ps->n, g_sk.fb.z, g_sk.thumb[0], g_sk.thumb[1]);
+}
+static Chest chest_of(Pose *ps) {
+    Chest c = {0};
+    int spine = bone_at(ps, S_SPINE), neck = bone_at(ps, S_NECK), sl = bone_at(ps, S_ARM_01), sr = bone_at(ps, S_ARM_01 + 1);
+    if (spine < 0 || neck < 0 || sl < 0 || sr < 0) return c;
+    c.sp = bpos(ps, spine);
+    V3 d = sub(bpos(ps, neck), c.sp);
+    c.L = len(d);
+    if (c.L < 1e-4f) return c;
+    c.up = mul(d, 1.0f / c.L);
+    M3 rs = rel_now(ps, spine);
+    V3 f = m3v(&rs, g_sk.fb);
+    f = sub(f, mul(c.up, dot(f, c.up)));
+    if (len(f) < 1e-4f) return c;
+    c.fwd = norm(f), c.left = cross(c.up, c.fwd);
+    float hs = len(sub(bind_pos(ps, sl), bind_pos(ps, sr))) * 0.5f;
+    c.rx = 0.85f * hs, c.rz = 0.75f * hs, c.ok = true;
+    return c;
 }
 static float angle_deg(V3 a, V3 b) { return acosf(fminf(fmaxf(dot(norm(a), norm(b)), -1.0f), 1.0f)) * 57.29578f; }
 static float dist_ratio(const float *b, const Pose *ps, int i, int p) {  // (bone i from its parent p in b over the bind's)

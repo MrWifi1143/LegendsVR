@@ -206,9 +206,15 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   body object's turns later than what's seen). The joints it needs (neck, head, the arm chains) are palette slots,
   the same for every human of a game. Z-A's clothes copy the body's bones rather than hang from them: bones that
   stood exactly where a moved one stood move with it. Found with the recomp's `LARECOMP_HWWATCH` on a palette entry.
-- **The arms.** The elbow is a hinge: the upper arm turns to both its new direction and its hinge's new axis (the
-  bind pose's, carried by the bone), so the forearm only bends about it; the wrist bends at most 75°. The twist bones
-  take only the hand's twist about the forearm (the wrist's all of it, the forearm's half).
+- **The arms.** The elbow is a hinge that bends the way an elbow does: the upper arm turns to both its new direction
+  and its hinge's new axis (the bind pose's upper arm x the bind's forward - found from the thumbs, the model faces
+  +z - carried by the bone), so the forearm only folds ahead of it, at most 145°. Where the elbow goes about the
+  shoulder-wrist line is chosen each frame from candidates: the one that keeps the hand's twist on the forearm, the
+  wrist's bend and the upper arm's roll in a human's range, the elbow down, out and a little back, the elbow and
+  forearm out of the chest, the upper arm no more than 50° behind the chest or across it, and near the last frame's.
+  What's still out of range comes off the hand (its twist to ±90°, its bend 70° toward the palm, 60° back, 20° toward
+  the thumb, 30° away); the twist joints share the twist (the wrist's all of it, the forearm's half). A hand inside
+  the chest is put on its surface. Bones are only turned, never stretched (the IK pose sweep checks it: below).
 - **Which image is which eye.** The time from a camera update to its image varies (2 to 3 presents). So the mod
   matches the view matrix each frame's draws read (the runtime's `cbuf_bound` hook, the per-view constants) to the
   setups it wrote. Every image goes to the eye, pose and field of view it was really drawn with.

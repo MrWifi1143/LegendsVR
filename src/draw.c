@@ -522,10 +522,14 @@ void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint6
         }
         g_nshots = nwant;
     }
-    if (g_rb_pending || !g_dev || (g_rb && (g_rbw != w || g_rbh != h))) return;
+    if (g_rb_pending || !g_dev) return;
     g_shot_name[0] = 0;
     if (next < nwant && (long)present >= want[next]) g_shot_at = want[next++];  // (the first present at or after it)
     else if (!vr_sweep_shot(present, g_shot_name, sizeof g_shot_name)) return;  // (LEGENDSVR_TEST_POSES' shots)
+    if (g_rb && (g_rbw != w || g_rbh != h)) {  // (the image's size changed - cinema mode's 16:9 and back: a new buffer)
+        vkDestroyBuffer(g_dev, g_rb, NULL), vkFreeMemory(g_dev, g_rbm, NULL);
+        g_rb = VK_NULL_HANDLE, g_rbm = VK_NULL_HANDLE;
+    }
     if (!g_rb) {
         VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         if (vkCreateBuffer(g_dev, &bi, NULL, &g_rb) != VK_SUCCESS) return;
