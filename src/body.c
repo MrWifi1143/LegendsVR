@@ -812,7 +812,7 @@ static float stance_begin(Pose *ps, const float *wm, const VrBody *vb, const Leg
     if (lowest > 0.15f * g->leg) on_foot = false;
     bool want = on_foot && g_st.still > 0.12f && !vr_in_event();
     if (getenv("LEGENDSVR_TEST_NO_STANCE")) want = false;  // (research: the game's legs, as before)
-    g_lg.w = fminf(fmaxf(g_lg.w + (want ? dt : -dt) / 0.25f, 0), 1);
+    g_lg.w = fminf(fmaxf(g_lg.w + fminf(dt / 0.25f, 0.12f) * (want ? 1 : -1), 0), 1);  // (a hitch doesn't jump it)
     if (g_lg.w <= 0) g_lg.planted = false, g_lg.stepping = -1;
     g_st.game_y = g_st.game_y > 0 ? g_st.game_y + (wy - g_st.game_y) * fminf(dt / 0.12f, 1) : wy;
     float ws = smooth01(g_lg.w);
@@ -975,7 +975,7 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
     }
     if (g_lg.stepping >= 0) {
         int h = g_lg.stepping;
-        g_st.st += dt / 0.25f;
+        g_st.st += fminf(dt / 0.25f, 0.15f);
         if (g_st.st >= 1) g_st.g[h] = g_st.stt, g_st.fy[h] = g_st.yt, g_lg.stepping = -1, g_st.last = h, g_lg.steps++;
         else {
             float e = smooth01(g_st.st);
