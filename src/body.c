@@ -286,6 +286,9 @@ static void follow_copies(Pose *ps, const float *orig) {
 // code (pose, pose_head) is written around this -z, negated where it means ahead. The arms don't use it: arm_ik's hinge
 // and elbow take the bind's forward from the thumbs (skel_cache) - with -z the elbow's hinge was the wrong way round.
 #define FWD v3(0, 0, -1)
+// (first person: how far the folded neck goes from its base joint toward the shoulder joints' middle - the end of pose:
+// 0.5 left a stub over an Arceus T-shirt's collar, 0.8 lies flush in both games)
+#define NECK_DROP 0.8f
 
 // The joints (palette slots) the posing needs, per game
 enum { S_SPINE, S_NECK, S_HEAD, S_ARM_01, S_ARM_02 = S_ARM_01 + 2, S_HAND = S_ARM_02 + 2, S_HAND_ROLL = S_HAND + 2,
@@ -1215,11 +1218,16 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
         else if (pi < 0 && every > 0 && vr_present_count >= last + (uint64_t)every)
             last = vr_present_count, ik_check(ps, orig, -1, nm), leg_check(ps, orig, -1, nm);
     }
-    // first person: the head and all on it (hair, hat, face: hanging from it, or copies of its bones and what hangs
-    // from those) folded into the neck
+    // first person: the neck, the head and all on them (hair, hat, face: hanging from them, or copies of their bones
+    // and what hangs from those) folded into the neck's base. (The head alone folded left the neck drawn with its top
+    // pulled down to the base by the head's share of its skin: a funnel 10-15 cm under your eyes - looking down, a big
+    // pale shape filled the bottom of the view.)
     if (g_hide_head && vb->first && head >= 0 && !vr_sweep_outside(vr_present_count)) {
         static uint8_t hide[MAXB];
-        mark_tree(ps, head);
+        int top = head, nk = bone_at(ps, S_NECK);
+        for (int b = ps->parent[head], k = 0; nk >= 0 && b >= 0 && b < ps->n && k < 8; b = ps->parent[b], k++)
+            if (b == nk) { top = nk; break; }  // (the neck on the head's chain: from it - else the head alone)
+        mark_tree(ps, top);
         for (int i = 0; i < ps->n; i++) hide[i] = ps->under[i] == 1;
         for (int i = 0; i < ps->n; i++) {
             if (hide[i] != 1) continue;
@@ -1232,7 +1240,11 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
                 for (int m = 0; m < ps->n; m++) if (ps->under[m] == 1 && !hide[m]) hide[m] = 2;
             }
         }
-        V3 n = bpos(ps, bone_at(ps, S_NECK) >= 0 ? bone_at(ps, S_NECK) : head);
+        V3 n = bpos(ps, top != head ? top : nk >= 0 ? nk : head);
+        // (the neck's base joint sits a little over the collar: folded there, the skin around it - partly the chest's -
+        // stood as a stub right under your eyes; most of the way down to the shoulder joints' middle it lies flush)
+        int sl = bone_at(ps, S_ARM_01), sr = bone_at(ps, S_ARM_01 + 1);
+        if (top != head && sl >= 0 && sr >= 0) n = add(n, mul(sub(mul(add(bpos(ps, sl), bpos(ps, sr)), 0.5f), n), NECK_DROP));
         M3 zero = {{0}};
         for (int i = 0; i < ps->n; i++) if (hide[i]) turn_bone(ps->b + i * 16, &zero, n);
     }

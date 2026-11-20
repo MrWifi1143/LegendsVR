@@ -513,8 +513,12 @@ int vr_sweep_pose(uint64_t present, const char **name, bool *measure) {
     return pi;
 }
 // body.c: the sweep shows the body from outside now (its head drawn)
+// (LEGENDSVR_TEST_HIDE_OUTSIDE=1: the first person's hidden head and neck stay hidden there - to see what's left from outside)
 bool vr_sweep_outside(uint64_t present) {
     int pi, vi, off;
+    static int keep = -1;
+    if (keep < 0) keep = getenv("LEGENDSVR_TEST_HIDE_OUTSIDE") && atoi(getenv("LEGENDSVR_TEST_HIDE_OUTSIDE"));
+    if (keep) return false;
     if (vr_menu_test_view() > 0) return true;
     return sweep_at(present, &pi, &vi, &off) && g_sw.view[vi < 0 ? 0 : vi] != SV_EYE && g_sw.view[vi < 0 ? 0 : vi] != SV_DOWN;
 }

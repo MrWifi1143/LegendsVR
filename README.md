@@ -23,7 +23,7 @@ and the game runs as usual. `LEGENDSVR=0` turns it off.
 
 **Legends: Arceus and Legends Z-A, head-tracked, in first person.** The game draws from your headset's view, with
 both eyes at the character's head: the head joint as it's drawn, so crouching, riding and swimming move your eyes with
-it (its animated bobbing kept out of your eyes). The head, hair and hat are folded away so they don't block the view. Both
+it (its animated bobbing kept out of your eyes). The head, neck, hair and hat are folded away so they don't block the view (looking down you see your shoulders and chest, not the inside of a neck). Both
 eyes see the same moment: the game draws the left eye, and the recomp draws that same frame again from the right eye
 (plugin interface 6: LZ&A Recomp after 2026-11-04; an older one gets one eye per frame, alternating -
 `LEGENDSVR_PAIRS=0` too). Uncapped, both eyes: Legends: Arceus' Jubilife walk 135 times a second (1% lows 98), Legends Z-A's Lumiose
@@ -135,7 +135,7 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_FINGERS` | tracking | `controller`: from the grip / trigger / touch even with hand tracking; `off`: the hands open |
 | `LEGENDSVR_STILL_UPPER` | 1 | arms: 0 keeps the game's animation on the upper body (the run's lean and twist) |
 | `LEGENDSVR_IK` | 1 | 0: the arms as the game animates them |
-| `LEGENDSVR_HIDE_HEAD` | 1 | 0: keep the character's head in first person |
+| `LEGENDSVR_HIDE_HEAD` | 1 | 0: keep the character's head and neck in first person |
 | `LEGENDSVR_BODY_TURN` | 70 | degrees the chest may turn toward your view (0: never) |
 | `LEGENDSVR_ARM_SCALE` | auto | your hands' distance from your head x this. Auto (0 too): the character's arm straight where yours is straight - your T-pose from your arm span, mapped as the IK maps your hands, the reach that puts the character's wrist an arm's length from its shoulder there; 1: your hands' real reach (the character's hand stops short of it: its arms are shorter for its size) |
 | `LEGENDSVR_RESOLUTION` | 1 | the render height x this of the headset's recommended eye height (0: the game's own setting) |
@@ -314,7 +314,7 @@ and shot from each view to `legendsvr_pose_<n>_<name>_<view>.ppm`; with `LEGENDS
 `LEGENDSVR_TEST_POSE_VIEWS=eye,front,left,right,back,above`, `LEGENDSVR_TEST_POSE_SETTLE=<presents>` (24),
 `LEGENDSVR_TEST_POSE_HOLD=<presents>` (16 per view), `LEGENDSVR_TEST_POSE_FRAME=body` (the outside views at the hips
 from further away: the whole body, the feet too; the view `down` is the eye looking 65 degrees down; a pose line may end
-with a head roll, degrees, + to the left), `LEGENDSVR_IK_CHECK=<presents>` (the same check every that many
+with a head roll, degrees, + to the left), `LEGENDSVR_TEST_HIDE_OUTSIDE=1` (the outside views keep the first person's folded head and neck - what's left of them seen from around), `LEGENDSVR_IK_CHECK=<presents>` (the same check every that many
 presents, outside a sweep; with it the legs' check: "legcheck" lines - the knee's bend and its axis, its twist and where it
 points against the toes, the ankle, the heel, the foot over the ground and the game's own foot, the most a planted foot
 moved in a frame, the hips' line, the lean, the balance over the feet; body.c's `leg_check` says what each is; the leg
