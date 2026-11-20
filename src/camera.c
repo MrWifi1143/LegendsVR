@@ -471,18 +471,18 @@ bool vr_sweep_outside(uint64_t present) {
     int pi, vi, off;
     return sweep_at(present, &pi, &vi, &off) && g_sw.view[vi < 0 ? 0 : vi] != SV_EYE;
 }
-// draw.c: a shot due at this present (the first from the middle of each view's hold on, while the image drawn - of a
-// setup 2-3 presents old - is still that view's): its file name
+// draw.c: a shot due at this present (the first from 6 presents into each view's hold on, while the image drawn - of a
+// setup 2-3 presents old - is still that view's: a slow headset frame can skip a few presents): its file name
 bool vr_sweep_shot(uint64_t present, char *name, size_t n) {
     static long next;  // (the next shot: pose * views + view)
     long t0 = g_sw.t0;
     if (!g_sw.n || !t0 || (long)present < t0) return false;
     long dur = g_sw.settle + (long)g_sw.nview * g_sw.hold;
     while (next < (long)g_sw.n * g_sw.nview) {
-        long pi = next / g_sw.nview, vi = next % g_sw.nview, due = t0 + pi * dur + g_sw.settle + vi * g_sw.hold + g_sw.hold / 2;
+        long pi = next / g_sw.nview, vi = next % g_sw.nview, due = t0 + pi * dur + g_sw.settle + vi * g_sw.hold + 6;
         if ((long)present < due) return false;
         next++;
-        if ((long)present > due + g_sw.hold / 2 - 3) continue;  // (missed: that view's time is over)
+        if ((long)present > due + g_sw.hold - 9) continue;  // (missed: that view's time is over)
         snprintf(name, n, "legendsvr_pose_%03ld_%s_%s.ppm", pi, g_sw.p[pi].name, k_view_name[g_sw.view[vi]]);
         return true;
     }

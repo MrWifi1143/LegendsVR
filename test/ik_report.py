@@ -3,7 +3,7 @@
 # table - every flagged pose/arm with its numbers; with two logs, before -> after for each pose/arm flagged in either.
 import re, sys
 
-KEYS = ['reach', 'miss', 'rot', 'stretch', 'flex', 'bend', 'hum', 'uroll', 'pro', 'seg', 'wf', 'wd', 'ext', 'acr', 'torso']
+KEYS = ['reach', 'miss', 'out', 'rot', 'epoint', 'stretch', 'flex', 'bend', 'hum', 'uroll', 'pro', 'seg', 'wf', 'wd', 'ext', 'acr', 'torso']
 
 def load(path):
     out = {}
@@ -22,8 +22,8 @@ def load(path):
 def flags(d): return [] if d['flags'] == '-' else d['flags'].split(',')
 
 def cell(d):
-    return ('reach %s miss %s rot %s; str %s%%; flex %s bend %s; hum %s pro %s seg %s; wrist %s/%s; ext %s acr %s; torso %s (%s)' %
-            (d['reach'], d['miss'], d['rot'], d['stretch'], d['flex'], d['bend'], d['hum'], d['pro'], d['seg'], d['wf'], d['wd'],
+    return ('reach %s miss %s out %s rot %s; str %s%%; flex %s bend %s; hum %s epoint %s pro %s seg %s; wrist %s/%s; ext %s acr %s; torso %s (%s)' %
+            (d['reach'], d['miss'], d['out'], d['rot'], d['stretch'], d['flex'], d['bend'], d['hum'], d['epoint'], d['pro'], d['seg'], d['wf'], d['wd'],
              d['ext'], d['acr'], d['torso'], d['torso_at']))
 
 def summary(r, title):

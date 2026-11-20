@@ -312,7 +312,7 @@ static float twist_about(const M3 *r, V3 u) {
 // bends about it. The twist bones (the wrist's, the forearm's) take the hand's twist about the forearm (all of it,
 // half of it), never its bend: a bend given to them bows the forearm.
 // (what each arm was asked for, the last posing: the IK check compares the posed skeleton with it)
-static struct { bool on; V3 wrist; float dist, reach; M3 want; } g_ikt[2];
+static struct { bool on; V3 wrist, aim; float dist, reach; M3 want; } g_ikt[2];  // (aim: the target the arm took)
 static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     int r = side > 0 ? 0 : 1;
     g_ikt[r].on = false;
@@ -358,7 +358,7 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
     {   // (as asked, before any limit)
         M3 hr = m3_frames(bf, bp, fingers0, palm0), bb = bind_rot(ps, bh);
-        g_ikt[r] = (typeof(g_ikt[r])){true, wrist, len(to), a + b, m3_mul(&hr, &bb)};
+        g_ikt[r] = (typeof(g_ikt[r])){true, wrist, wrist, len(to), a + b, m3_mul(&hr, &bb)};
     }
     M3 hand = m3_frames(bf, bp, fingers, palm);
     M3 now = bone_rot(ps, bh), bind = bind_rot(ps, bh);
@@ -845,13 +845,17 @@ static void socket_update(Pose *ps, const float *wm, const VrBody *vb, const boo
 // the character's cm (its model's units are meters); "anatomical" forward is found from the bind pose (the thumbs: a
 // T- or A-pose's palms face down or in, the thumbs ahead) - not from FWD:
 //   reach    the wrist's target from the shoulder over the arm's length (over 1: past reach)
-//   miss     the wrist from its target, cm (past reach: the rest) - flagged when the target was in reach
+//   miss     the wrist from its target, cm (past reach: the rest) - flagged when the target was in reach and the
+//            elbow not folded as far as it goes; out: how far the IK moved the target out of the chest first, cm
 //   rot      the hand's turn off the controller's
 //   up/fore  the upper arm's / forearm's length off the bind's, %; stretch: the most any bone's distance from its
 //            parent changed over what the game's own pose had (which bone)
 //   flex     the elbow's bend (0 straight); bend: its bend's axis off the anatomical hinge (0 forward as an elbow
 //            bends, 180 backwards - hyperextended, 90 sideways)
 //   hum      the upper arm's twist (humeral rotation) about itself relative to the shoulder joint, from the bind's
+//            (swing-twist from the T- / A-pose: how far a roll is from there depends on the way the arm got there -
+//            flagged only past 150); epoint: where the elbow's point (the bind's back of the upper arm, carried) faces
+//            across the arm, off a natural one (down, back, a little out): 0 natural, 180 the opposite - up, ahead, in
 //   pro      the hand's twist about the forearm relative to it (pronation / supination) from the bind's; seg: the most
 //            twist between neighbours along the forearm (forearm, its roll joint, the wrist's, the hand: a candy
 //            wrapper); uroll: the upper arm's roll joint's twist relative to the shoulder
@@ -924,7 +928,7 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
         V3 bu = norm(sub(bind_pos(ps, be), bind_pos(ps, bs))), bfa = norm(sub(bind_pos(ps, bh), bind_pos(ps, be)));
         float ua = len(sub(E, S)) / fmaxf(len(sub(bind_pos(ps, be), bind_pos(ps, bs))), 1e-4f) - 1;
         float fo = len(sub(H, E)) / fmaxf(len(sub(bind_pos(ps, bh), bind_pos(ps, be))), 1e-4f) - 1;
-        float miss = len(sub(H, g_ikt[h].wrist)) * 100, reach = g_ikt[h].dist / fmaxf(g_ikt[h].reach, 1e-4f);
+        float miss = len(sub(H, g_ikt[h].aim)) * 100, outcm = len(sub(g_ikt[h].aim, g_ikt[h].wrist)) * 100, reach = g_ikt[h].dist / fmaxf(g_ikt[h].reach, 1e-4f);
         M3 got = bone_rot(ps, bh), wt = m3_t(&g_ikt[h].want), dr = m3_mul(&got, &wt);
         float rot = acosf(fminf(fmaxf((dr.m[0] + dr.m[4] + dr.m[8] - 1) * 0.5f, -1.0f), 1.0f)) * 57.29578f;
         // the elbow: its bend, and the bend's axis against the anatomical hinge (the bind's upper arm x ahead, carried)
@@ -960,6 +964,9 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
         float ext = asinf(fminf(fmaxf(-dot(u, cf), -1.0f), 1.0f)) * 57.29578f, acr = asinf(fminf(fmaxf(-dot(u, out), -1.0f), 1.0f)) * 57.29578f;
         float elev = asinf(fminf(fmaxf(dot(u, up), -1.0f), 1.0f)) * 57.29578f;
         V3 el = mul(norm(sub(E, S)), 1.0f);
+        V3 pt = m3v(&ru, mul(fb, -1.0f)), nat = add(add(mul(up, -1.0f), mul(cf, -0.5f)), mul(out, 0.3f));
+        pt = sub(pt, mul(u, dot(pt, u))), nat = sub(nat, mul(u, dot(nat, u)));
+        float epoint = len(pt) > 0.2f && len(nat) > 0.2f ? angle_deg(pt, nat) : -1;
         // inside the chest: the elbow, the forearm's middle, the wrist, the hand's middle
         V3 hm = H;
         Chain hc2[5];
@@ -982,19 +989,20 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
         FLAG(flex > 150, "FOLDED");
         FLAG(bside > 120, "BACKWARDS");
         FLAG(bside > 35 && bside <= 120, "SIDEWAYS");
-        FLAG(fabsf(hum) > 95, "HUMERAL");
+        FLAG(fabsf(hum) > 150, "HUMERAL");
+        FLAG(epoint > 120, "ELBOW_POINT");
         FLAG(fabsf(pro) > 95, "FOREARM_TWIST");
         FLAG(seg > 60, "CANDY");
         FLAG(wf > 80 || wf < -75 || fabsf(wd) > 35, "WRIST");
         FLAG(ext > 60, "SHOULDER_BACK");
         FLAG(acr > 55, "SHOULDER_ACROSS");
         FLAG(deep > 1.5f, "IN_TORSO");
-        FLAG(reach < 0.98f && miss > 1.0f, "MISS");
+        FLAG(reach < 0.98f && flex < 144 && miss > 1.0f, "MISS");
 #undef FLAG
-        VLOG("ikcheck pose=%d name=%s side=%c reach=%.2f miss=%.1f rot=%.0f up=%+.1f fore=%+.1f stretch=%.1f@%d flex=%.0f "
-             "bend=%.0f hum=%+.0f uroll=%+.0f pro=%+.0f r2=%+.0f rh=%+.0f seg=%.0f wf=%+.0f wd=%+.0f ext=%.0f acr=%.0f elev=%.0f "
-             "elbow=%+.2f,%+.2f,%+.2f torso=%.1f@%s flags=%s\n", pi, name, sc, reach, miss, rot, ua * 100, fo * 100, worst[h] * 100,
-             wb[h], flex, bside, hum, uroll, pro, t2, th, seg, wf, wd, ext, acr, elev, dot(el, out), dot(el, up), dot(el, cf), deep,
+        VLOG("ikcheck pose=%d name=%s side=%c reach=%.2f miss=%.1f out=%.1f rot=%.0f up=%+.1f fore=%+.1f stretch=%.1f@%d flex=%.0f "
+             "bend=%.0f hum=%+.0f epoint=%.0f uroll=%+.0f pro=%+.0f r2=%+.0f rh=%+.0f seg=%.0f wf=%+.0f wd=%+.0f ext=%.0f acr=%.0f elev=%.0f "
+             "elbow=%+.2f,%+.2f,%+.2f torso=%.1f@%s flags=%s\n", pi, name, sc, reach, miss, outcm, rot, ua * 100, fo * 100, worst[h] * 100,
+             wb[h], flex, bside, hum, epoint, uroll, pro, t2, th, seg, wf, wd, ext, acr, elev, dot(el, out), dot(el, up), dot(el, cf), deep,
              dk >= 0 ? pn[dk] : "-", o ? fl : "-");
     }
     if (wother > 0.01f) VLOG("ikcheck pose=%d name=%s other stretch=%.1f@%d\n", pi, name, wother * 100, wob);
