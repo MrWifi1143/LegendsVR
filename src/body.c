@@ -383,7 +383,7 @@ static float twist_about(const M3 *r, V3 u) {
 //   wrist's all of it, the forearm's half) so no stretch of skin twists more than 45 degrees.
 // - A target inside the chest is taken to its surface (the hand doesn't go into the body); past reach the arm points at
 //   it, straight. Bones are only turned: nothing is stretched.
-static struct { bool on; V3 wrist, aim; float dist, reach; M3 want; } g_ikt[2];  // (aim: the target the arm took - out of the chest)
+static struct { bool on; V3 wrist, aim; float dist, reach; M3 want; float gird; } g_ikt[2];  // (aim: the target the arm took - out of the chest)
 #define DEG (3.14159265f / 180.0f)
 // (per skeleton: the bind's forward, each hand's thumb side - skel_cache)
 static struct { const float *inv; int n; V3 fb; float thumb[2]; } g_sk;
@@ -430,6 +430,77 @@ static V3 wrist_seen(const M3 *hw, const M3 *hb, V3 fa) {
 static float sq(float x) { return x * x; }
 static float over(float x, float lim) { return x > lim ? x - lim : 0; }
 
+// The shoulder girdle (before the arm is solved): reaching far, the shoulder comes along as a shoulder blade slides - the
+// joint above the upper arm (the collarbone's) turns about itself, everything on it with it, so the shoulder moves
+// toward the target: forward (protraction) up to 25 degrees, up (elevation) 30, back 10, down 6, in between on an
+// ellipse. Nothing for a target under 0.988 of the arm's length from the shoulder (poses in reach as they were: a
+// ramp from 0.94 bent an arm held straight overhead 20 degrees); from there it eases in (a short smooth ramp, no pop),
+// past 1.008 as far as it takes to have the arm at full length - or as far as it goes (the rest of the way the arm
+// points, straight, as before). (The eyes 10 cm ahead of the head joint - 9fd2324 - leave the
+// shoulders 12 cm behind them: held straight ahead the hand stopped 4-7 cm short of the controller.)
+// LEGENDSVR_GIRDLE: its limits' scale (a test's A/B: 0 off). Returns the turn, degrees (for the IK check).
+static float g_girdle = -1;
+static float smooth01(float x);
+static float girdle(Pose *ps, int bs, V3 T, float L, int side) {
+    if (g_girdle < 0) g_girdle = getenv("LEGENDSVR_GIRDLE") ? fmaxf((float)atof(getenv("LEGENDSVR_GIRDLE")), 0) : 1.0f;
+    int pc = ps->parent[bs];
+    if (g_girdle <= 0 || pc < 0 || !g_chest.ok || L < 1e-4f) return 0;
+    // (only that arm's own joint: not one the head or the other arm hangs from too - that would move them)
+    int other = bone_at(ps, S_ARM_01 + (side > 0 ? 1 : 0)), head = bone_at(ps, S_HEAD);
+    for (int k = 0; k < 2; k++)
+        for (int b = k ? other : head, n = 0; b >= 0 && n < 96; b = ps->parent[b], n++)
+            if (b == pc) return 0;
+    V3 S = bpos(ps, bs), C = bpos(ps, pc), c = sub(S, C);
+    float lc = len(c), d = len(sub(T, S));
+    if (lc < 1e-3f || d < 1e-4f) return 0;
+    float x = d / L, h = 0.01f, x0 = 0.998f - h;  // (the wanted distance: d up to x0, then a short smooth ramp to 0.998 of L)
+    if (x <= x0) return 0;
+    float want = L * (x < x0 + 2 * h ? x - sq(x - x0) / (4 * h) : x0 + h);
+    V3 ch = mul(c, 1.0f / lc), u = norm(sub(T, S)), t = sub(u, mul(ch, dot(u, ch)));
+    // (a target out along the collarbone - arms out to the sides: turning it hardly brings the shoulder nearer - a T-pose
+    // shrugged 16 degrees for 2 mm - so it doesn't: none within 20 degrees of it, all from 50)
+    float along = smooth01((len(t) - 0.35f) / 0.4f);
+    if (along <= 0) return 0;
+    t = norm(t);
+    float tf = dot(t, g_chest.fwd), tu = dot(t, g_chest.up), n2 = sqrtf(tf * tf + tu * tu);
+    if (n2 < 1e-3f) return 0;
+    tf /= n2, tu /= n2;
+    float lf = (tf > 0 ? 25.0f : 10.0f) * DEG * g_girdle, lu = (tu > 0 ? 30.0f : 6.0f) * DEG * g_girdle;
+    float cap = along / sqrtf(sq(tf / lf) + sq(tu / lu));
+    V3 ax = norm(cross(ch, t));
+    // the least turn that brings the shoulder to `want` from the target, else the one that brings it nearest
+    float best = d, bth = 0, lo = 0, hi = -1;
+    for (int k = 1; k <= 16; k++) {
+        float th = cap * (float)k / 16;
+        M3 r = m3_axis(ax, th);
+        float dk = len(sub(T, add(C, m3v(&r, c))));
+        if (dk < best) best = dk, bth = th;
+        if (dk <= want) { lo = cap * (float)(k - 1) / 16, hi = th; break; }
+    }
+    if (hi > 0) {
+        for (int it = 0; it < 10; it++) {
+            float m = 0.5f * (lo + hi);
+            M3 r = m3_axis(ax, m);
+            if (len(sub(T, add(C, m3v(&r, c)))) <= want) hi = m;
+            else lo = m;
+        }
+        bth = hi;
+    } else if (bth > 0 && bth < cap) {  // (the nearest between two samples: found exactly - no steps as the target moves)
+        float a0 = bth - cap / 16, a1 = fminf(bth + cap / 16, cap);
+        for (int it = 0; it < 16; it++) {
+            float m0 = a0 + (a1 - a0) / 3, m1 = a1 - (a1 - a0) / 3;
+            M3 r0 = m3_axis(ax, m0), r1 = m3_axis(ax, m1);
+            if (len(sub(T, add(C, m3v(&r0, c)))) < len(sub(T, add(C, m3v(&r1, c))))) a1 = m1;
+            else a0 = m0;
+        }
+        bth = 0.5f * (a0 + a1);
+    }
+    if (bth <= 0) return 0;
+    M3 r = m3_axis(ax, bth);
+    turn_tree(ps, pc, &r, C);
+    return bth / DEG;
+}
+
 static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     int r = side > 0 ? 0 : 1;
     g_ikt[r].on = false;
@@ -444,7 +515,7 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     M3 hb = bind_rot(ps, bh), hand = m3_frames(bf, bp, fingers, palm), hw = m3_mul(&hand, &hb);
     {
         V3 to0 = sub(wrist, S);
-        g_ikt[r] = (typeof(g_ikt[r])){true, wrist, wrist, len(to0), a + b, hw};
+        g_ikt[r] = (typeof(g_ikt[r])){true, wrist, wrist, len(to0), a + b, hw, 0};
     }
     // into the chest: out to its surface (the wrist, or as far as the hand's middle needs)
     if (g_chest.ok) {
@@ -454,6 +525,8 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
         wrist = add(wrist, len(dh) > len(dw) ? dh : dw);
     }
     g_ikt[r].aim = wrist;
+    g_ikt[r].gird = girdle(ps, bs, wrist, a + b, side);
+    if (g_ikt[r].gird > 0) S = bpos(ps, bs), E = bpos(ps, be), H = bpos(ps, bh);  // (the arm from the moved shoulder)
     V3 to = sub(wrist, S);
     float d = len(to);
     if (d < 1e-4f) return;
@@ -1510,6 +1583,7 @@ static void socket_update(Pose *ps, const float *wm, const VrBody *vb, const boo
 //   torso    how deep the elbow, forearm, wrist or hand is inside the chest (an elliptic cylinder from the shoulders' width)
 //   elat     the elbow's distance out from the chest's middle line, cm (its own side +): under a quarter of the
 //            shoulders' half width the two elbows go into each other (hands at the face, together)
+//   gird     the shoulder girdle's turn toward the target (girdle: reaching far), degrees
 static float twist_rel(const Pose *ps, int c, int ref, V3 ax) {  // (c's twist about ax (model space, bind) relative to ref)
     M3 rn = bone_rot(ps, ref), rb = bind_rot(ps, ref), cn = bone_rot(ps, c), cb = bind_rot(ps, c);
     M3 rnt = m3_t(&rn), cbt = m3_t(&cb), rbt = m3_t(&rb);
@@ -1688,9 +1762,9 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
 #undef FLAG
         VLOG("ikcheck pose=%d name=%s side=%c reach=%.2f miss=%.1f out=%.1f rot=%.0f up=%+.1f fore=%+.1f stretch=%.1f@%d flex=%.0f "
              "bend=%.0f hum=%+.0f epoint=%.0f uroll=%+.0f pro=%+.0f r2=%+.0f rh=%+.0f seg=%.0f wf=%+.0f wd=%+.0f ext=%.0f acr=%.0f elev=%.0f "
-             "elbow=%+.2f,%+.2f,%+.2f elat=%.1f torso=%.1f@%s flags=%s\n", pi, name, sc, reach, miss, outcm, rot, ua * 100, fo * 100, worst[h] * 100,
+             "elbow=%+.2f,%+.2f,%+.2f elat=%.1f torso=%.1f@%s gird=%.1f flags=%s\n", pi, name, sc, reach, miss, outcm, rot, ua * 100, fo * 100, worst[h] * 100,
              wb[h], flex, bside, hum, epoint, uroll, pro, t2, th, seg, wf, wd, ext, acr, elev, dot(el, out), dot(el, up), dot(el, cf), elat, deep,
-             dk >= 0 ? pn[dk] : "-", o ? fl : "-");
+             dk >= 0 ? pn[dk] : "-", g_ikt[h].gird, o ? fl : "-");
     }
     if (wother > 0.01f) VLOG("ikcheck pose=%d name=%s other stretch=%.1f@%d\n", pi, name, wother * 100, wob);
 }
