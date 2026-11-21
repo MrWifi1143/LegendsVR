@@ -53,8 +53,18 @@ Z-A: its glad motion; Legends: Arceus: its glad emotion) and the controller buzz
 **Hands that meet the world.** In first person your hands stop at walls, rocks, the ground - the game's own solid
 collision, not people or Pokémon (above), water, grass or triggers. A hand pressed into a wall rests on it and slides
 along it; push the controller far through (35 cm past the surface) and the hand lets go and snaps to it, coming back
-out once the way from your head is clear - as in Boneworks. A touch buzzes, harder the faster your hand came. Standing
-still, your character's feet stand on the ground under them - a slope, a curb - not on a flat floor through it.
+out once the way from your head is clear - as in Boneworks. A touch buzzes, harder the faster your hand came. Your
+forearms and elbows meet the world and bodies too: with a wall beside you the elbow swings away from it instead of into
+it, an arm reaching down beside a Pokémon at your feet keeps out of it, and where the arm can't reach your hand without
+going through, the hand stops short. Standing still, your character's feet stand on the ground under them - a slope, a curb - not on a flat
+floor through it.
+
+**Shoving.** Push a hand (or a forearm) on into a Pokémon or a person and they're pushed - by how far your controller is
+behind their surface and how fast it comes, times how easily they move for their weight: a Pikachu goes along with your
+hand, a Gardevoir or a person (60 kg) gives a little, a Snorlax or an Aggron barely moves. What they don't give, you do:
+lean both hands on a heavy one and you're pushed back off it. A punch keeps its flinch and cry and knocks them back by
+the same rule. They're moved through the game's own movers and stay out of walls; nothing starts a battle, and nothing
+is shoved during one, an event or a menu.
 
 **Picking Pokémon up.** Squeeze the grip with your hand on a small Pokémon (up to 15 kg - Pikachu, Eevee) and it
 comes up in that hand, held where you took it; let go and it's set down on the ground. A medium one (up to 70 kg -
@@ -264,7 +274,12 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
 - **The body.** Both games pose a character in one function (Legends: Arceus `0x7002a6ba60`, Z-A `0x700188e920`,
   the skeleton as `x0`), which ends by having its skinning write the bone palette the vertex shaders read through
   `0x70029c983c` / `0x7000e79680` (inverse binds, bone matrices, palette slots, count). `src/body.c` hooks both:
-  for the player's skeleton (the one standing where the player's body is) it hands the palette maker a posed copy
+  for the player's skeleton (the one built as the player's is - its bones and parents hashed - at the player's body's
+  place, or up to 3 m from it outside events: riding, Arceus' body's place is the mount's and the rider sits 1.3 m over
+  it - then "mounted": the arms posed, the legs left in the game's riding pose, no stepping; a new one, an outfit changed,
+  taken from a skeleton of a person's size right at that place once the known one hasn't been posed for 10 presents, any
+  within half a metre after 2 s; never a skeleton under 100 bones - a mount; each taken logged) it hands the palette
+  maker a posed copy
   of the bones instead of the game's. The skeleton holds the bones' parents and its world matrix (the one drawn: the
   body object's turns later than what's seen). The joints it needs (neck, head, the arm chains) are palette slots,
   the same for every human of a game. Z-A's clothes copy the body's bones rather than hang from them: bones that
@@ -315,8 +330,10 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   distance - 1.1 cm from Lucario's vertices on average, in both games); other creatures a
   capsule per bone segment, its radius guessed from the bones (3.6 cm median off over 65 of Z-A's meshes); people of
   the player's rig a torso, head and limbs from its slots. The hand's wrist, middle and fingers are spheres: any of
-  them inside a shape moves the wrist (the IK's target) out to the surface. Whatever stands where the player's body
-  is - the ride Pokémon while riding, something carried - is left out, and so are props of a few bones.
+  them inside a shape moves the wrist (the IK's target) out to the surface. Arceus' ride Pokémon while you ride it is left
+  out (mounted, the creature at the player's body's own place - or the player's attach component, vtable `0x70040ec370`,
+  holding a weak reference to its model owner, `+0x58` / `+0x60`), and so are props of a few bones; anything else is kept
+  however close it stands.
 - **Petting.** A hand on a Pokémon's upper side (the surface's normal at least 20 degrees above level), not pressed 25 cm in, slower than 0.8 m/s
   across it, for 0.6 s: Z-A sets `once_action_int` 7 and `once_action_trigger` on the node's animation blackboard (its
   setters `0x700010aad4` / `0x700010ba8c`; once-action 7 is `00550_glad01` in the motion sets); Arceus sets
@@ -338,7 +355,9 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
 - **The world.** The hands meet the game's own collision (`src/world.c`), asked from the scene camera's update once a
   frame. Arceus: `FieldPhysics` (the field singleton `+0x230`) - its sphere cast `0x7002af6354` (the field scripts'
   `CastSphereToLayerMask`) with the ground layers `0x2e000`. Z-A: the physics manager's ray `0x700003a5ac` (manager
-  `[0x700610a190]`), layers Ground, FieldGimmick, ClimbableWall (1, 6, 26), a sphere's sweep from its middle's ray. Both
+  `[0x700610a190]`), layers Ground, FieldGimmick, ClimbableWall (1, 6, 26); a sphere of 2 cm and more is the game's own
+  sphere cast `0x70000c8110` (what its character controllers use: it builds an hknp sphere and casts it through
+  `hknpWorld::castShape`, results of 0x40 bytes - point, normal, fraction at `+0x20`), a thinner one its middle's ray. Both
   take the lock the world's step holds; the steps (Arceus `0x7002af25b4`, Z-A `0x70011ca7e0`) are hooked and nothing is
   asked while one runs. Each hand: a 3.5 cm sphere at the grip and a 1.5 cm one at the fingertips, swept from where the
   hand was drawn to where the controller is (the rest of the move slid along the surface met, up to three); a free hand
@@ -347,6 +366,25 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   foot plants or steps on, asked once (a thin ray 0.6 m over to 0.6 m under it), its height against the ground under
   the character's root and its slope (30 degrees at most) - the hips lower so the lower foot still reaches; both feet within
   1.5 cm of the model's ground on under 4 degrees: nothing changed (a paving's unevenness isn't followed).
+- **The arms.** Each frame body.c hands world.c the arm as posed (shoulder, elbow, wrist, world) and where the elbow
+  would be with nothing in the way; world.c sweeps the upper arm (from the shoulder) and the forearm (from the wrist)
+  toward both elbows - spheres of the arm's thickness - and keeps what they meet as planes for 0.6 s, only surfaces facing
+  the shoulder (a ray started behind a wall meets its far side); nothing near: a sphere 6 cm bigger along each, once, then
+  nothing until the arm moves that far; within 3 cm of its last sweep: nothing. The swivel (the elbow's angle about the shoulder-wrist line)
+  scores each candidate also by how deep its upper arm and forearm (to the wrist's last quarter) are in those planes and in
+  the shapes of the bodies near (collide.c's capsules, `vr_collide_caps_near`) - from 1 cm in, squared (1 cm costs about
+  what the elbow's preferred direction is worth). If the best still goes over 1.5 cm in, the wrist is brought back toward
+  the shoulder, 8% at a time down to 60%, until it's under 1 cm. Nothing near: the same swivel as before, to the bit.
+- **Shoving.** A hand's contact (its depth: how far the controller is asked into the body, its speed into the surface)
+  and an arm held into a body (the free swivel's arm against the capsules) push the body across (the normal's level part)
+  at `mobility x (speed in - 0.15 + (depth - 3 cm) / 0.15 s)`, at most 2 m/s, `mobility = 1 / (1 + kg / 18)` (weights from
+  the personal tables, people 60 kg); the player goes back at `(1 - mobility) x (depth - 3 cm) / 0.3 s`, at most 0.6 m/s. A
+  punch adds a knockback of `0.6 x mobility x` its speed (at most 2.5 m/s), fading at 8/s. On a game thread once a present
+  each move is swept against the world (the body's feet's sphere, then slid), then made: Arceus Warp on the body's
+  physics character (a Pokémon's `0x700413ef88`, a person's `0x700413cad8`), set on the ground under it; Z-A its
+  character proxy's `+0x90` before its step (the body hook), or its scene node's `+0xe0` (station Pokémon, spawned
+  people). The player: its body's `+0x90` before its own step (both games). Not in a battle (Z-A's `wait_int`), an event,
+  a menu, out of first person; not the body held.
 - **Weight and tossing.** A held Pokémon follows the hands' target through a critically damped spring of `40 * sqrt(6 /
   kg)` rad/s (8..45), sagging `g / w^2`; the drawn hands are moved by where it is against where the controllers hold it.
   Each frame (game thread) its feet's and (a tall one) head's spheres are swept from where the world let it be to the
@@ -439,7 +477,16 @@ Test switches: `LEGENDSVR_TEST_NOHEAD=1` (ignore the head pose: the simulated on
 latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame drew), `LEGENDSVR_LOG_EYES=<present>`,
 `LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_SNAP=<present>` (one snap turn right then), `LEGENDSVR_TEST_CURL=1` (the made-up hands close and open), `LEGENDSVR_TEST_JOINTS=1` (the hand-tracking bends checked on a made-up hand), `LEGENDSVR_TEST_TRACK=1` (a made-up tracked hand through the whole tracking path), `LEGENDSVR_TEST_CAM=x,y,z` (the picture drawn from there, meters in the character's frame, -z ahead: a mirror to see the body, with `LEGENDSVR_TEST_YAW=165`), `LEGENDSVR_TEST_ONEHAND=0|1`, `LEGENDSVR_TEST_REACH=1` (the made-up hands through reach poses: high, wide, low, crossed, far, close), `LEGENDSVR_TEST_IPD=<k>` (the eyes k times as far apart: eye 1's artifacts show), `LEGENDSVR_TEST_THROW=<present>` (a made-up belt throw: the right hand to the hip, a grip, a swing ahead and right; with `LEGENDSVR_TEST_HOLD=1` the grip kept - the ball held out where the swing ended; `LEGENDSVR_TEST_AHEAD=1` that is a metre ahead), `LEGENDSVR_TEST_BALL_AT_GRIP=1` (the held ball at the controller, 3.5 cm ahead of the grip, as before the hand's socket), `LEGENDSVR_SOCKET_LOG=1` (where each hand's attach joint is from its controller), `LEGENDSVR_SC_SHOT=<present>[,<present>...]` (the headset's eye 0, balls drawn, to legendsvr_eye[_<present>].ppm), `LEGENDSVR_TEST_BIND=1` (the player in its bind pose), `LEGENDSVR_SKEL_LOG=1`, `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
 slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to),
-`LEGENDSVR_WORLD=0` (the hands pass into the world, the held Pokémon too - an A/B), `LEGENDSVR_GROUND=0` (the standing
+`LEGENDSVR_WORLD=0` (the hands pass into the world, the held Pokémon too - an A/B), `LEGENDSVR_ARM_WORLD=0` (the
+forearms and elbows pass into the world and bodies, as before - their depth still measured: the IK check's `apen=`),
+`LEGENDSVR_SHOVE=0` (nothing shoved), `LEGENDSVR_WORLD_ZACAST=0` (Z-A: spheres as rays, not the game's sphere cast),
+`LEGENDSVR_WORLD_RAYS=1|5` (... with its middle's ray only, as in phase 6, or that and four around it),
+`LEGENDSVR_WORLD_PROBE=5` with `LEGENDSVR_WORLD_PROBE_AT=x,y,z` (once: a hand's sphere swept past that spot in 1 cm steps
+across, then up - with one ray, five, the game's cast: "world rays" lines), `LEGENDSVR_WORLD_PROBE_FROM=<present>` (the
+probe not before then), `LEGENDSVR_ARM_LOG=<presents>` (the arms' IK time), `LEGENDSVR_TEST_SIG_LOSE=<present>` (the player's skeleton's
+signature forgotten then - as an outfit change makes it: "the player's skeleton:" lines say when it's taken again),
+`LEGENDSVR_WORLD_PROBE=4` (once: rays all round every 2 degrees at three heights, out to 20 m - a map of what's near:
+"world lidar" lines), `LEGENDSVR_GROUND=0` (the standing
 feet on the model's flat ground - an A/B), `LEGENDSVR_WORLD_LOG=<presents>` (the hands' contacts, the queries' count and
 cost, the steps, every that many presents), `LEGENDSVR_WORLD_TRACE=1` (each hand each frame), `LEGENDSVR_WORLD_PROBE=1|2|3`
 (research: walls ahead and the layers; each layer around; slopes and steps around), `LEGENDSVR_WORLD_MASK=<hex>` (the
@@ -470,12 +517,13 @@ view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: be
 
 ## Not yet
 
-- The world: only the hands stop at it (two spheres each) - forearms and elbows still pass into walls; Arceus' trees,
-  fences and buildings weren't tried (its terrain and a boulder were), Z-A's benches and props (FieldGimmick) weren't
-  either; Z-A's walls are met by rays from the spheres' middles, so a thin rail can slip between. Climbing (pulling
-  yourself along what you hold) isn't there.
-- Collision: only the hands (wrist, palm, fingers) stop at bodies - forearms and elbows still pass through, and nothing
-  is pushed (the bodies don't move for your hands - only what you pick up). Petting, punching and picking up were
+- The world: the hands and arms meet it, not the rest of the body (the torso leaning into a wall); Z-A's benches and
+  props (FieldGimmick) weren't tried. Climbing (pulling yourself along what you hold) isn't there.
+- Collision: shoving only moves bodies across (not up); a shoved Pokémon's own AI isn't paused (it may walk back). In
+  Z-A the arms' and hands' world queries cost about 30 µs a frame near walls (the game's sphere cast is ~60 µs a query).
+  Riding was checked on Wyrdeer only; the mount is recognised by the riding state (the attach component's reference to it
+  wasn't seen to match). An outfit changed in the game wasn't tried (a forgotten signature was: taken again in 11 presents).
+  Petting, punching, shoving and picking up were
   checked with Monado's simulated headset and made-up hands only, the cries from their calls (the playing id Wwise
   gave back), not by ear; Arceus' voice types' names aren't known (a punch's cry is type 2). Arceus people's head
   shake was seen from the front on Laventon. Picking up: Pokémon of Lua scripts in both games and a station Pokémon of
