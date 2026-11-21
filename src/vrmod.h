@@ -314,6 +314,7 @@ int vr_world_ground(const float p[3], float *gy, float n[3]);
 // world - body.c's swivel keeps the elbow and forearm out of them)
 typedef struct { bool ok; uint64_t present; float s[3], e[3], w[3], ef[3], ru, rf; } VrArmPose;
 bool vr_body_arm_pose(int arm, VrArmPose *out);
+bool vr_body_mounted(void);  // (body.c: riding - the player's skeleton well over its body's place, which is the mount's)
 int vr_world_arm_planes(int arm, float (*p)[3], float (*n)[3], int max);
 // collide.c: the shapes of the bodies near a place (world; not the one held) - capsules a..b, radius r, elliptic ones k
 // times wider along e (a torso)

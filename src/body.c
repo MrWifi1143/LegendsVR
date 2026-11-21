@@ -575,6 +575,8 @@ static VrArmPose g_armp[2];
 static pthread_mutex_t g_arm_lk = PTHREAD_MUTEX_INITIALIZER;
 static float g_mpu = 1.0f;     // (meters per model unit, as posed)
 static float g_arm_pen[2];     // (the posed arm's depth in the world / a body, m: the IK check)
+static volatile bool g_mounted;  // (riding: the player's skeleton well over the body's place - no stance, no stepping: palette_maker)
+bool vr_body_mounted(void) { return g_mounted; }
 static int g_arm_near;         // (the last arm had planes or bodies near: the cost log)
 static int g_armobst = -1;     // (LEGENDSVR_ARM_WORLD=0: the arms pass through the world and bodies, as before - a test's A/B)
 bool vr_body_arm_pose(int arm, VrArmPose *out) {
@@ -1489,7 +1491,7 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     }
     // standing still: the legs and hips the mod's (stance_begin: the waist level, turned with your body; the chest too)
     LegGeo lgeo;
-    bool stance = g_mode == BODY_ARMS && vb->first && vb->valid && head >= 0 && leg_geo(ps, &lgeo);
+    bool stance = g_mode == BODY_ARMS && vb->first && vb->valid && head >= 0 && !g_mounted && leg_geo(ps, &lgeo);
     float ws = 0;
     if (stance) ws = stance_begin(ps, wm, vb, &lgeo, orig, &ang);
     else g_lg.w = 0, g_lg.planted = false, g_lg.stepping = -1;
@@ -1507,7 +1509,7 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     if (stance) stance_body(ps, wm, vb, &lgeo, ws, head_pre);
     // (a game without the legs' joints: the chest leans toward where your head went (about the spine, up to 25
     // degrees), and what that doesn't cover the whole body steps - only across)
-    else if (g_follow && g_mode == BODY_ARMS && vb->first && vb->valid && head >= 0 && spine >= 0) {
+    else if (g_follow && g_mode == BODY_ARMS && vb->first && vb->valid && head >= 0 && spine >= 0 && !g_mounted) {
         V3 lw = at3(vb->lean);
         V3 l = mul(DIR_MODEL(lw), len(lw) / sc);  // (model units)
         V3 hl = v3(l.x, 0, l.z);
@@ -2270,6 +2272,7 @@ static int skeleton_update(struct Cpu *c, uint64_t addr) {
 // the same way (the outfit's hair, hat and clothes make that the player's alone) - somewhere else, while an event runs.
 // The eyes go into it then; the field body is left as the game has it.
 static volatile uint32_t g_sig;           // (the player's skeleton: its bone count and parents, hashed)
+static volatile uint64_t g_sig_seen;      // (the present it was last posed)
 static volatile uint64_t g_copy, g_copy_seen;
 static uint32_t skel_sig(const int16_t *par, int n) {
     uint32_t h = 2166136261u ^ (uint32_t)n;
@@ -2284,7 +2287,31 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
     if (!sk || !body || n <= 0 || n > MAXB || *(const uint64_t *)(uintptr_t)(sk + g_game->bones_off) != XREG(c, 2)) return 0;
     const float *wm = (const float *)(uintptr_t)(sk + g_game->world_off), *bp = (const float *)(uintptr_t)(body + 0x90);
     const int16_t *par = (const int16_t *)(uintptr_t)*(const uint64_t *)(uintptr_t)(sk + g_game->parents_off);
-    if (fabsf(wm[12] - bp[0]) + fabsf(wm[13] - bp[1]) + fabsf(wm[14] - bp[2]) > 0.5f) {  // (not the player's field body)
+    // The player's field body: the skeleton at the body's place built as the player's is (its signature: bones, parents) -
+    // not merely the one near it: a Pikachu at your feet, a person pressed against you, Arceus' mount under you stand within
+    // half a metre too and are someone else (collide.c: the hands meet them). A new signature (an outfit changed, a new
+    // area's body) is taken when none has matched for SIG_LOST presents from a skeleton right at the body's place (5 cm),
+    // and - should none be - after 12 times that (2 s) from any within half a metre, as before (the body never stays
+    // unposed).
+    // Every one taken is logged.
+#define SIG_LOST 10
+    // Riding (Arceus), the body's place is the mount's, on the ground: the player's skeleton - the rider - sits 1.3 m over it.
+    // So the player's signature is the player's up to 3 m from the body's place (outside events: a cutscene's copy is
+    // elsewhere); then it's mounted - the arms posed, the legs left in the game's riding pose. A skeleton of under 100
+    // bones (not a person: the mount right at the body's place) is never taken for the player's.
+    float dbody = fabsf(wm[12] - bp[0]) + fabsf(wm[13] - bp[1]) + fabsf(wm[14] - bp[2]);
+    uint32_t sig = dbody <= 3.0f ? skel_sig(par, n) : 0;
+    {   // (LEGENDSVR_TEST_SIG_LOSE=<present>: the known signature forgotten then - as an outfit change makes it: re-taken?)
+        static long lose = -1;
+        if (lose < 0) lose = getenv("LEGENDSVR_TEST_SIG_LOSE") ? atol(getenv("LEGENDSVR_TEST_SIG_LOSE")) : 0;
+        if (lose && (long)vr_present_count >= lose && g_sig) lose = 0, g_sig ^= 0x5a5a5a5au, VLOG("test: the player's skeleton signature forgotten\n");
+    }
+    uint64_t lost = g_sig ? vr_present_count - g_sig_seen : 1000000;
+    bool mine = (sig == g_sig && (dbody <= 0.5f || !vr_in_event())) ||
+                (n >= 100 && ((dbody < 0.05f && lost > SIG_LOST) || (dbody <= 0.5f && lost > 12 * SIG_LOST)));
+    if (!mine && dbody < 0.05f && lost > 1) return 0;  // (right at the body's place while the known one is missing: most likely
+    // the player's own, re-made - not someone else for the hands to meet; the game's pose for those few presents)
+    if (!mine) {  // (not the player's field body)
         if (!g_sig || !vr_in_event() || skel_sig(par, n) != g_sig) {
             // (someone else: collide.c keeps those near the player - the hands stop at them)
             if (g_mode == BODY_GAME) return 0;
@@ -2297,7 +2324,14 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
         if (g_copy != sk) VLOG("the cutscene's copy of the player: skeleton %llx (present %llu) - the eyes in it\n", (unsigned long long)sk, (unsigned long long)vr_present_count);
         g_copy = sk, g_copy_seen = vr_present_count;
     } else {
-        g_sig = skel_sig(par, n);
+        if (g_sig != sig) VLOG("the player's skeleton: %llx, %d bones (signature %08x, was %08x), %.3f m from the body, the known one not posed "
+                               "for %llu presents\n", (unsigned long long)sk, n, sig, g_sig, dbody, (unsigned long long)(g_sig ? vr_present_count - g_sig_seen : 0));
+        g_sig = sig, g_sig_seen = vr_present_count;
+        if ((dbody > 0.5f) != g_mounted) {
+            g_mounted = dbody > 0.5f;
+            if (g_mounted) VLOG("body: mounted (the player's skeleton %.2f m from the body's place) - the arms posed, the legs the game's\n", dbody);
+            else VLOG("body: on foot again\n");
+        }
         vr_collide_player(bp, vr_present_count, t_owner);
         if (g_copy && vr_present_count - g_copy_seen < 30 && vr_in_event()) return 0;  // (a copy acts: the field body as the game has it)
     }

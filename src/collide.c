@@ -23,8 +23,9 @@
 // - other Pokémon (and creatures): a capsule along each bone segment, its radius guessed from the bones (shape_bones);
 // - people of the player's rig (the palette slots of body.c's table): a torso (an elliptic capsule from the waist to the
 //   neck, as wide as the shoulders), head, arms, legs; people of other rigs as Pokémon without a mesh;
-// - not: props of a few bones; whatever stands at the player's own place (the ride Pokémon while riding - its body is
-//   the player's then - and anything the player carries).
+// - not: props of a few bones; Arceus' ride Pokemon while the player rides it (body.c says mounted: the creature at the
+//   player's body's own place - or the player's attach component holds it: pla_is_mount). Anything else is kept however
+//   close it stands.
 // A hand's sample points (its middle, its fingers) inside a shape are taken out to its surface (vr_collide_hand).
 //
 // Petting: a hand on a Pokémon's upper side (its head, its back), resting there or moving slowly across it, for 0.6 s:
@@ -595,6 +596,8 @@ static bool in_battle(const Body *b) {  // (no taking hold, petting or punching:
 void vr_collide_player(const float pos[3], uint64_t present, uint64_t owner) {  // (body.c: where the player's body is - its feet; each pose)
     g_player[0] = pos[0], g_player[1] = pos[1], g_player[2] = pos[2], g_player_present = present;
     static uint64_t tried;
+    if (!g_za && owner && owner != g_player_owner && rd64(owner) == PLA_OWNER_VT) g_player_owner = owner;  // (Arceus: the player's model
+    // owner - its attach component tells the mount while riding: pla_is_mount)
     if (g_za && owner && owner != g_player_owner && present >= tried + 60) {  // (Z-A: the player's node - its blackboard: battles)
         tried = present;
         // (the player's node by its name - whatever stands at the player's place (one held, the ride) comes here too)
@@ -606,6 +609,27 @@ void vr_collide_player(const float pos[3], uint64_t present, uint64_t owner) {  
     }
 }
 
+// Arceus: is this model owner the player's mount now? Riding, the player's model owner hangs off the ride Pokemon's: its
+// attach component (vtable 0x70040ec370 - RideManager 0x70016e2bb4 attaches the player through 0x7000c81760) holds a weak
+// reference {[owner + 0x58], [owner + 0x60]} to the ride Pokemon's model owner (pla-mp's notes) - that pair found in the
+// component is the mount. (g_lock held)
+#define PLA_ATTACH_VT 0x70040ec370ull
+static uint64_t g_mount_said;
+static bool pla_is_mount(uint64_t owner) {
+    uint64_t po = g_player_owner;
+    if (!owner || !po || owner == po || rd64(po) != PLA_OWNER_VT) return false;
+    static uint64_t cpo, cac;
+    if (po != cpo) cpo = po, cac = pla_comp(po, PLA_ATTACH_VT);
+    uint64_t w[2], buf[64];
+    if (!cac || !rd(owner + 0x58, w, 16) || !w[0] || !rd(cac, buf, sizeof buf)) return false;
+    for (int i = 1; i < 63; i++)
+        if (buf[i] == w[0] && buf[i + 1] == w[1]) {
+            if (g_mount_said != owner) g_mount_said = owner, VLOG("collide: the player rides %llx (its attach component %llx +0x%x) - the mount left out\n",
+                                                                (unsigned long long)owner, (unsigned long long)cac, i * 8);
+            return true;
+        }
+    return false;
+}
 // A skeleton other than the player's being made a palette (body.c palette_maker): kept with its shape if near
 void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, const int16_t *par, const float *inv,
                        const int16_t *slots, const float *wm, uint64_t present) {
@@ -623,8 +647,13 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
     if (in->kind != K_NONE && dh >= 0.35f && dh < g_nearest) g_nearest = dh;
     int bi = -1;
     for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == sk) bi = i;
-    // (out of arm's reach - or at the player's own place: the ride Pokémon, something carried)
-    if (in->kind == K_NONE || dh - reach > 1.6f || (dh < 0.35f && sk != g_held_sk)) {
+    // (out of arm's reach - or the ride: Arceus' mount while the player rides it - riding, the player's body's place is the
+    // mount's own, so the creature right there is it; or the attach component says so (pla_is_mount: its layout from
+    // pla-mp's notes, not yet seen to match). Anything else is kept however close - a Pokemon or person right at your feet
+    // or pressed against you: that's where touching matters most; the player's own skeleton never comes here)
+    bool ride = !g_za && ((vr_body_mounted() && dh < 0.3f && fabsf(d.y) < 0.5f && in->kind != K_HUMAN) || (dh < 1.5f && pla_is_mount(owner)));
+    if (ride && g_mount_said != sk) g_mount_said = sk, VLOG("collide: riding - skeleton %llx at the body's place (%.2f m) is the mount: left out\n", (unsigned long long)sk, dh);
+    if (in->kind == K_NONE || dh - reach > 1.6f || (ride && sk != g_held_sk)) {
         if (bi >= 0) g_bodies[bi].sk = 0;
         pthread_mutex_unlock(&g_lock);
         return;
