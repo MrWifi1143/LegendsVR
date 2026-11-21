@@ -287,6 +287,7 @@ void vr_collide_record(uint64_t sk, uint64_t skinning, int n, const float *bones
                        const int16_t *slots, const float *wm, uint64_t present);
 bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, float shift[3]);
 bool vr_collide_contact(int h, VrContact *out);
+bool vr_collide_aim(float mid[3], float half[3]);  // (tests - the pose sweep's at=: the nearest Pokemon's middle and half size, world)
 void vr_collide_frame(uint64_t present);
 void vr_collide_game(struct Cpu *c);  // (camera.c, a game thread: petting / punching reactions run)
 // picking up: the grips (0..1), the view's yaw (VrBody's) and whether a hold may begin / go on (first person, no menu,

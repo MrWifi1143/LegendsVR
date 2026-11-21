@@ -443,6 +443,9 @@ typedef struct {
     float pitch, yaw, lean[2], crouch, roll;
     int move;  // (m=<presents> at the line's end: the hands glide there from the pose before over that many - its speed)
     float grip[2];  // (g=<l|r|lr>: those hands' grips squeezed through the pose - collide.c's picking up)
+    bool at[2];     // (at=<l|r|lr>: those hands from the nearest Pokemon's middle where it is now (collide.c), not from the eyes -
+                    // a place written "0.8h" is that much of its half size along that axis)
+    uint8_t ph[2];  // (which of a hand's x y z were written with h)
 } SweepPose;
 static struct {
     int n, settle, hold, nview, view[SV_N];
@@ -475,16 +478,21 @@ static void sweep_load(const char *spec) {
             if (k < nt && !strcmp(t[k], "-")) { k++; continue; }
             if (k + 6 > nt) { ok = false; break; }
             sp->hand[h] = true;
-            for (int i = 0; i < 3; i++) sp->p[h][i] = (float)atof(t[k + i]), sp->e[h][i] = (float)atof(t[k + 3 + i]);
+            for (int i = 0; i < 3; i++) {
+                sp->p[h][i] = (float)atof(t[k + i]), sp->e[h][i] = (float)atof(t[k + 3 + i]);
+                if (strchr(t[k + i], 'h')) sp->ph[h] |= (uint8_t)(1 << i);
+            }
             k += 6;
         }
         if (!ok || k + 5 > nt) { VLOG("pose sweep: line for %s not understood\n", t[0]); continue; }
         sp->pitch = (float)atof(t[k]), sp->yaw = (float)atof(t[k + 1]);
         sp->lean[0] = (float)atof(t[k + 2]), sp->lean[1] = (float)atof(t[k + 3]), sp->crouch = (float)atof(t[k + 4]);
-        sp->roll = k + 5 < nt && strncmp(t[k + 5], "m=", 2) && strncmp(t[k + 5], "g=", 2) ? (float)atof(t[k + 5]) : 0;
+        sp->roll = k + 5 < nt && strncmp(t[k + 5], "m=", 2) && strncmp(t[k + 5], "g=", 2) && strncmp(t[k + 5], "at=", 3) ? (float)atof(t[k + 5]) : 0;
         for (int j = k + 5; j < nt; j++) if (!strncmp(t[j], "m=", 2)) sp->move = atoi(t[j] + 2);
         for (int j = k + 5; j < nt; j++)
             if (!strncmp(t[j], "g=", 2)) sp->grip[0] = strchr(t[j] + 2, 'l') ? 1.0f : 0.0f, sp->grip[1] = strchr(t[j] + 2, 'r') ? 1.0f : 0.0f;
+        for (int j = k + 5; j < nt; j++)
+            if (!strncmp(t[j], "at=", 3)) sp->at[0] = strchr(t[j] + 3, 'l') != NULL, sp->at[1] = strchr(t[j] + 3, 'r') != NULL;
         g_sw.n++;
     }
     fclose(f);
@@ -793,6 +801,20 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         for (int i = 0; i < 3; i++) hv.head.p[i] += tlo[i];  // (LEGENDSVR_TEST_LEAN)
         if (g_test_hands && hv.valid) {  // (made up: in front of the head, the left lower, both waving slowly)
             float t = (float)present * 0.01f;
+            // (the sweep's at=: the nearest Pokemon's middle in the headset's space - where the made-up hands are)
+            V3 aim = v3(0, 0, 0), aim_h = v3(0, 0, 0);
+            bool aim_ok = false;
+            if (sp && (sp->at[0] || sp->at[1] || (sw_pi > 0 && (g_sw.p[sw_pi - 1].at[0] || g_sw.p[sw_pi - 1].at[1])))) {
+                float am[3], ah[3];
+                if (vr_collide_aim(am, ah) && ts > 1e-4f) {
+                    V3 d = mul(sub(v3(am[0], am[1], am[2]), head_world), 1.0f / ts), q = v3(dot(d, Xb), dot(d, Yb), dot(d, Zb));
+                    if (rcy != 0.0f) q = v3(q.x * rc_c - q.z * rc_s, q.y, q.x * rc_s + q.z * rc_c);  // (YFIX undone)
+                    aim = add(origin, q), aim_ok = true;
+                    // (its half size along the headset's axes - near enough: a level view)
+                    V3 hw = mul(v3(ah[0], ah[1], ah[2]), 1.0f / ts);
+                    aim_h = v3(fabsf(Xb.x) * hw.x + fabsf(Xb.z) * hw.z, hw.y, fabsf(Zb.x) * hw.x + fabsf(Zb.z) * hw.z);
+                }
+            }
             for (int h = 0; h < 2; h++) {
                 const float *hp = hv.head.p;
                 hv.hand_valid[h] = true;
@@ -809,7 +831,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     hv.hand_valid[h] = sp->hand[h];
                     const SweepPose *pp = sw_pi > 0 ? &g_sw.p[sw_pi - 1] : NULL;
                     float u = sp->move > 0 && pp && pp->hand[h] && sw_off < sp->move ? (float)sw_off / (float)sp->move : 1.0f;
-                    for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hp[i] + (u < 1 ? pp->p[h][i] + (sp->p[h][i] - pp->p[h][i]) * u : sp->p[h][i]);
+                    const float am[3] = {aim.x, aim.y, aim.z}, ahs[3] = {aim_h.x, aim_h.y, aim_h.z};
+                    const float *b1 = sp->at[h] && aim_ok ? am : hp, *b0 = pp && pp->at[h] && aim_ok ? am : hp;
+                    for (int i = 0; i < 3; i++) {
+                        float o1 = sp->p[h][i] * (sp->ph[h] >> i & 1 && aim_ok ? ahs[i] : 1.0f);
+                        float o0 = pp ? pp->p[h][i] * (pp->ph[h] >> i & 1 && aim_ok ? ahs[i] : 1.0f) : 0;
+                        hv.hand[h].p[i] = u < 1 ? b0[i] + o0 + (b1[i] + o1 - b0[i] - o0) * u : b1[i] + o1;
+                    }
                     euler_q(sp->e[h], hv.hand[h].q);
                     hv.fingers[h].grip = sp->grip[h];
                 }

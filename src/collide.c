@@ -1001,6 +1001,25 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
     return on || held;
 }
 
+// Tests (the pose sweep's at=): the nearest Pokemon's shapes' middle and half their size (world) - the made-up hands aim
+// at it where it is now, a wild one walking about included
+bool vr_collide_aim(float mid[3], float half[3]) {
+    static int want = -1;  // (LEGENDSVR_TEST_AIM=<species>: that one's)
+    if (want < 0) want = getenv("LEGENDSVR_TEST_AIM") ? atoi(getenv("LEGENDSVR_TEST_AIM")) : 0;
+    pthread_mutex_lock(&g_lock);
+    const Body *best = NULL;
+    float bd = 1e9f;
+    for (int i = 0; i < NBODY; i++) {
+        const Body *b = &g_bodies[i];
+        if (!b->sk || vr_present_count - b->present > 4 || !b->ncap || b->kind != K_POKE || (want && b->species != want)) continue;
+        float d = len(sub(b->root, v3(g_player[0], g_player[1], g_player[2]))) - (b->species > 0 ? 1.0f : 0);  // (a known Pokemon first)
+        if (d < bd) bd = d, best = b;
+    }
+    if (best) for (int k = 0; k < 3; k++) mid[k] = 0.5f * ((&best->lo.x)[k] + (&best->hi.x)[k]), half[k] = 0.5f * ((&best->hi.x)[k] - (&best->lo.x)[k]);
+    pthread_mutex_unlock(&g_lock);
+    return best != NULL;
+}
+
 bool vr_collide_contact(int h, VrContact *out) {
     if (h < 0 || h > 1) return false;
     pthread_mutex_lock(&g_ct_lock);
