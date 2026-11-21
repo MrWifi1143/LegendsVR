@@ -52,7 +52,8 @@
 // cry). While held the hands aren't pushed by it, it's moved where they hold it each frame by the game's own physics
 // (below: hold_step / vr_collide_body), its walking stopped; let go (or the hands lost, a menu, an event, a battle, out
 // of first person, the player far, its body gone), it's lowered to its ground at 1 m/s and left to the game again. The
-// game's L / R (the grips on Touch / Index) aren't sent while a hand is on a body or holding one.
+// game's L / R (the grips on Touch / Index) aren't sent while a squeeze takes hold of a Pokemon or holds one
+// (vr_collide_mask).
 // Cries, the game's own calls: Z-A Title/PokeVoice/PlayPokeVoice3D's 0x7000ad029c(&position, species, form, voice type,
 // 0) - PLAY_PV_<species> with its FORM and PV switches (voice types, read from the game: 0 INDEX 1 SAD 2 ANGER 3 ATK 4 SPATK
 // 5..7 GLAD1..3 8..11 EX1..4 12 ENV) - a pet GLAD1, a punch ANGER; Arceus SoundCommand.PlayPokeVoice2d's 0x7000f91160(
@@ -849,11 +850,49 @@ void vr_collide_input(const float grip[2], float yaw, bool can) {
     }
     g_pyaw = yaw, g_hold_can = can;
 }
-uint64_t vr_collide_mask(void) {  // (a hand on a body or holding one: its grip isn't the game's L / R)
+float vr_collide_grip(int h) { return h >= 0 && h < 2 ? g_grip[h] : 0; }
+// The game's L / R (the grips on Touch / Index; the input thread, with the buttons as the controllers have them): a grip
+// that is taking hold of a Pokemon or holding one isn't the game's - squeezed on a Pokemon it can lift (one hand on a small
+// one, either hand on a medium one: the other may follow), it's kept from the game until let go; holding one, too.
+// Anything else goes through: a squeeze in the air, one on a person or on a Pokemon too heavy to lift, a hand just
+// resting on a body - the game's L / R there are Arceus' throw wheel (its kind of ball, which Pokemon) and the like.
+static bool grab_can(const Contact *c, double t) {  // (the hand on a Pokemon that a squeeze could lift; g_ct_lock held)
+    // (on it within the squeeze's window: a hand resting there touches and lets go of its surface frame to frame)
+    if (t - c->last > 0.4 || c->kind != K_POKE || c->species <= 0 || !g_hold_can || !g_holdtest) return false;
+    int form = 0;
+    for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == c->sk) form = g_bodies[i].form;
+    float kg = weight_kg(c->species, form);
+    return kg < MEDIUM_KG;  // (not known: as a medium one)
+}
+static bool vr_collide_battle_sk(uint64_t sk) {  // (Z-A: a battle on that this body can't be taken in)
+    if (!g_za || !g_battles) return false;
+    if (g_za_battle) return true;
+    uint64_t bb = 0;
+    for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == sk) bb = g_bodies[i].bb;
+    return bb && wait_of(bb) == 3;
+}
+uint64_t vr_collide_mask(uint64_t buttons) {
+    static bool keep[2], was[2], was_hold[2];
     uint64_t m = 0;
     double t = now_s();
-    for (int h = 0; h < 2; h++)
-        if ((g_hold.state == HOLD_ON && (g_hold.hands >> h & 1)) || (g_ct[h].on && t - g_ct[h].last < 0.2)) m |= 1ull << (6 + h);
+    pthread_mutex_lock(&g_ct_lock);
+    for (int h = 0; h < 2; h++) {
+        bool down = buttons >> (6 + h) & 1, holding = g_hold.state == HOLD_ON && (g_hold.hands >> h & 1);
+        if (down && !was[h]) {  // (a press: is it a grab's?)
+            keep[h] = grab_can(&g_ct[h], t) && !vr_collide_battle_sk(g_ct[h].sk);
+            VLOG("grips: %s pressed - %s\n", h ? "R" : "L", keep[h] ? "taking hold of a Pokemon: kept from the game until let go" :
+                 holding ? "holding a Pokemon: kept from the game" : t - g_ct[h].last < 0.4 ? "on a body it doesn't lift: the game's" :
+                 "the game's");
+        }
+        if (down && !keep[h] && holding && !was_hold[h]) {  // (a hold begun after the press - late in its window: kept from now)
+            keep[h] = true;
+            VLOG("grips: %s - a hold begun after the press: kept from the game from now\n", h ? "R" : "L");
+        }
+        if (!down) keep[h] = false;
+        was[h] = down, was_hold[h] = holding;
+        if (keep[h] || holding) m |= 1ull << (6 + h);
+    }
+    pthread_mutex_unlock(&g_ct_lock);
     return m;
 }
 

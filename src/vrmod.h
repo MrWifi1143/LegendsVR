@@ -294,9 +294,10 @@ void vr_collide_game(struct Cpu *c);  // (camera.c, a game thread: petting / pun
 // no event or battle) - camera.c, each scene camera update; Z-A's character bodies as the physics steps them (camera.c's
 // body hook: a held one is put where the hands hold it); the game's L / R kept from it while a hand takes hold (input.c)
 void vr_collide_input(const float grip[2], float yaw, bool can);
+float vr_collide_grip(int h);  // (the grip as last given to vr_collide_input: tests)
 void vr_collide_body(uint64_t body);
 bool vr_collide_player_step(struct Cpu *c, uint64_t addr, uint64_t body);  // (camera.c, Z-A: the player's step run there - true: it ran)
-uint64_t vr_collide_mask(void);
+uint64_t vr_collide_mask(uint64_t buttons);  // (input.c: the game's L / R kept from it - a grip taking hold of a Pokemon or holding one)
 // model.c: skinned meshes (collide.c): a .trmdl's first mesh's file name, a .trmsh's buffer's, every shape's
 // positions, joints (palette slots) and weights
 bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);

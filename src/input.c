@@ -20,6 +20,7 @@ static const char *const k_btn_name[NBTN] = {"a", "b", "x", "y", "lstick", "rsti
 enum { ST_L = NBTN, ST_R, A_GRIP, A_TRIG, A_ITOUCH, A_TTOUCH, A_HAPTIC, NACT };  // (the sticks: vector2 actions; then the fingers'
 // inputs, per hand: the grip's and the trigger's pull, the trigger touched, the thumb on something)
 #define A_FINGERS A_GRIP
+static int g_test_gripb = -1;  // (LEGENDSVR_TEST_GRIP_BUTTONS: the made-up hands' grips are the game's L / R too)
 static XrAction g_act[NACT];
 static bool g_have;
 static XrPath g_hand_path[2];
@@ -440,10 +441,17 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrViews *v
         long k = (long)vr_present_count - tf;
         if (tf && k >= -10 && k < 40) vr_throw_stick(1, k >= 0 && (k % 15) < 4 ? 1.0f : 0.0f);
     }
+    {   // (LEGENDSVR_TEST_GRIP_BUTTONS=1: the made-up hands' grips (the pose sweep's g=) are the game's L / R too, as a
+        // controller's are - tests of what reaches the game)
+        if (g_test_gripb < 0) g_test_gripb = getenv("LEGENDSVR_TEST_GRIP_BUTTONS") && atoi(getenv("LEGENDSVR_TEST_GRIP_BUTTONS")) != 0;
+        if (g_test_gripb) for (int h = 0; h < 2; h++) if (vr_collide_grip(h) > 0.5f) b |= 1ull << (B_L + h);
+    }
     if (!(m & VR_MENU_TAKES)) {
         b &= ~vr_throw_mask();     // (a grip at the belt isn't the game's L / R)
-        b &= ~vr_collide_mask();   // (nor one on a body - taking hold of it, or holding it up)
+        b &= ~vr_collide_mask(b);  // (nor one taking hold of a Pokemon, or holding one up)
         b |= vr_throw_buttons();  // (the belt's presses: the wheel, the throw)
+        static uint64_t lr;  // (the game's L / R as sent: the test's log)
+        if (g_test_gripb > 0 && (b & (3ull << B_L)) != lr) lr = b & (3ull << B_L), VLOG("input: the game's L / R now %s%s%s\n", lr ? "" : "up", lr >> B_L & 1 ? "L " : "", lr >> B_R & 1 ? "R" : "");
     }
     for (int h = 0; h < 2; h++) {  // (buzzes asked for since the last poll)
         int ms = __atomic_exchange_n(&g_buzz_ms[h], 0, __ATOMIC_RELAXED);
