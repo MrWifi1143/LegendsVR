@@ -44,7 +44,7 @@ static const char k_template[] =
     "# first_person = 1\n"
     "# the eyes above / in front of the head joint, meters\n"
     "# eye_up = 0.08\n"
-    "# eye_forward = 0.06\n"
+    "# eye_forward = 0.10\n"
     "# seconds the eyes take to follow the character's head (a running stride's bob stays out: 12 cm of it...\n"
     "# head_settle = 0.5\n"
     "# before the head is known: eyes this high above the feet, this far ahead\n"

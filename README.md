@@ -127,7 +127,7 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_PREDICT_MS` | measured | how far ahead the head pose is predicted (default: the measured delay from a camera update to its image - frames between them x the frame time) |
 | `LEGENDSVR_SCREEN_M` / `LEGENDSVR_DISTANCE_M` | 3.2 / 2.2 | cinema screen width and distance, meters |
 | `LEGENDSVR_FIRST_PERSON` | 1 | 0: the game's third-person camera (head-tracked around it) |
-| `LEGENDSVR_EYE_UP` / `LEGENDSVR_EYE_FORWARD` | 0.08 / 0.06 | the eyes above / in front of the head joint, meters |
+| `LEGENDSVR_EYE_UP` / `LEGENDSVR_EYE_FORWARD` | 0.08 / 0.10 | the eyes above / in front of the head joint, meters |
 | `LEGENDSVR_HEAD_SETTLE` | 0.5 | seconds the eyes take to follow the character's head (a running stride's bob stays out: 12 cm of it reached the eyes before, 2.4 cm now; 0: at once) |
 | `LEGENDSVR_EYE_HEIGHT` / `LEGENDSVR_FACE_OFFSET` | 1.45 / 0.12 | before the head is known: eyes this high above the feet, this far ahead |
 | `LEGENDSVR_NEAR` | 0.03 | the near plane in first person, meters (Legends: Arceus) |

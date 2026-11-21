@@ -74,7 +74,8 @@ static float g_near = 0.03f;        // LEGENDSVR_NEAR: the near plane in first p
 // ... where the character's head is known (body.c: the head joint as drawn - crouching, riding, swimming move it), the
 // eyes are that far above and in front of it instead, the head's animated bobbing smoothed away
 static float g_eye_up = 0.08f;      // LEGENDSVR_EYE_UP: meters above the head joint (it's at the top of the neck)
-static float g_eye_fwd = 0.06f;     // LEGENDSVR_EYE_FORWARD: meters in front of it
+static float g_eye_fwd = 0.10f;     // LEGENDSVR_EYE_FORWARD: meters in front of it (as yours sit well ahead of your neck;
+                                    // 0.06 left the chest inside a round collar in view looking down)
 // LEGENDSVR_HEAD_SETTLE: seconds the eyes take to follow the head's move from the feet (a time constant: 0.5 lets through
 // under a tenth of a running stride's bob - measured ±7 cm of the head joint at 3.3 a second in Legends: Arceus, of which
 // the old 12 % a frame let ±5 cm into your eyes; crouching or swimming still come within about half a second; 0: at once)
