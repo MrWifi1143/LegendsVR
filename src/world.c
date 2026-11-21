@@ -23,8 +23,8 @@
 //     layers, and casts it in the hknp world under the manager's lock (+0x30, the one the world's step holds), with
 //     Ground, FieldGimmick and ClimbableWall (1, 6, 26 of system/physics/CollisionLayer/collision_layer_main.trhcl -
 //     Lumiose's streets and building walls are Ground; Water 2, NPC 4, SymbolPokemon 5, Spawner 22, the invisible walls
-//     (EventWall 13, BattleWall 17, PlayerNpcWall 25) left out): a sphere's sweep is the ray of its middle stopped its
-//     radius off the surface it meets.
+//     (EventWall 13, BattleWall 17, PlayerNpcWall 25) left out); a sphere (2 cm and more) is the game's own sphere cast
+//     (0x70000c8110 - see cast()), a thinner one the ray of its middle stopped its radius off the surface it meets.
 // Thread safety: both games' query paths take the physics lock the world's step holds (Arceus FieldPhysics +0x128 locked
 // by its step 0x7002af25b4 throughout; Z-A the manager's reader-writer lock +0x30: read by the queries, written around
 // stepCollide / stepSolve in 0x70011ca7e0) - and the steps are hooked: while one runs no query is asked at all (the
@@ -75,6 +75,8 @@ static uint64_t rd64(uint64_t a) { uint64_t v = 0; return rd(a, &v, 8) ? v : 0; 
 #define ZA_RAY 0x700003a5acull           // (x0 the manager, w1 the layers to meet, x2 the result (0x40), w3 1: the closest, x4 -> 4 flag
                                          // bytes, q0 / q1 from / to: true on a hit)
 #define ZA_LAYERS ((1u << 1) | (1u << 6) | (1u << 26))  // (Ground, FieldGimmick, ClimbableWall)
+#define ZA_SPHERE_CAST 0x70000c8110ull   // (x0 the manager, x1 -> {centre (16 bytes), radius}, w2 the layers, x3 the results (0x40 each),
+                                         // w4 how many fit, w5 1 (as one caller), q0 / q1 from / to: how many it met)
 static bool g_za, g_ok;
 static int g_on = 1;        // (LEGENDSVR_WORLD=0: the hands pass into the world, as before - a test's A/B)
 static int g_log;           // (LEGENDSVR_WORLD_LOG=<presents>: the hands' contacts and the cost, every that many)
@@ -83,7 +85,9 @@ static int g_probe;         // (LEGENDSVR_WORLD_PROBE=1|2|3: research - what's a
                             // each layer alone once; 2 each layer alone around; 3 slopes and steps around, once)
 static int g_trace;         // (LEGENDSVR_WORLD_TRACE=1: each hand, each frame - tests)
 static int g_force_rays;    // (probe 5: the rays a sphere is cast with, whatever its size)
-static int g_rays = 5;      // (Z-A: the rays a sphere is cast with - LEGENDSVR_WORLD_RAYS=1: its middle's only, as before - a test's A/B)
+static int g_zacast = 1;    // (Z-A: the game's own sphere cast for spheres of 2 cm and more - LEGENDSVR_WORLD_ZACAST=0: rays instead)
+static int g_rays = 5;      // (Z-A, the game's sphere cast off: the rays a sphere is cast with - LEGENDSVR_WORLD_RAYS=1: its middle's only, as
+                            // in phase 6; =5 its middle's and 4 around it - a test's A/B, either turns the game's cast off)
 
 static float g_sph[12] __attribute__((aligned(16)));
 static float g_q[8] __attribute__((aligned(16)));
@@ -169,6 +173,37 @@ static int cast(struct Cpu *c, V3 a, V3 b, float r, uint32_t mask, Hit *h) {
         uint32_t ready = 0;
         uint64_t pm = rd(ZA_PHYS_READY, &ready, 4) && ready ? rd64(ZA_PHYS) : 0;
         if (!pm) { pthread_mutex_unlock(&g_qlk); return 0; }
+        // (the game's own sphere cast - what its character controllers use, 0x70000c8110: the physics manager builds an hknp
+        // sphere of radius r and casts it from a to b through hknpWorld::castShape with the layers' filter, under its lock; up to
+        // 8 hits of 0x40 bytes - the point +0x00, the normal +0x10, the fraction of the way +0x20 - the nearest taken. Exact,
+        // and 60 us a query against 80 for 5 rays (37 for one): spheres of 2 cm and more; thinner ones the middle's ray)
+        if (g_zacast && g_force_rays != 1 && r >= 0.02f) {
+            static float sph[8] __attribute__((aligned(16)));
+            memset(sph, 0, sizeof sph), sph[4] = r;
+            float q[8] = {a.x, a.y, a.z, 0, b.x, b.y, b.z, 0};
+            memset(g_res, 0, sizeof g_res);
+            uint64_t args[6] = {pm, (uint64_t)(uintptr_t)sph, mask, (uint64_t)(uintptr_t)g_res, 8, 1};
+            int n = (int)(gcallv(c, ZA_SPHERE_CAST, args, 6, q, 2) & 0xffffffff);
+            static int dumped;
+            if (g_log && n > 0 && dumped < 6) {
+                dumped++;
+                for (int i = 0; i < n && i < 3; i++) {
+                    const float *f = (const float *)(g_res + 0x40 * i);
+                    VLOG("world: zacast %.3f %.3f %.3f -> %.3f %.3f %.3f r %.3f: %d hits; #%d %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.4f %.4f %.4f %.4f | %08x %08x %08x %08x\n",
+                         a.x, a.y, a.z, b.x, b.y, b.z, r, n, i, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11],
+                         ((uint32_t *)f)[12], ((uint32_t *)f)[13], ((uint32_t *)f)[14], ((uint32_t *)f)[15]);
+                }
+            }
+            float best = 2.0f;
+            for (int i = 0; i < n && i < 8; i++) {
+                const float *f = (const float *)(g_res + 0x40 * i);
+                V3 hn = norm(v3(f[4], f[5], f[6]));
+                if (dot(hn, hn) < 0.5f) hn = mul(u, -1.0f);
+                if (f[8] < best) best = f[8], h->p = v3(f[0], f[1], f[2]), h->n = hn;
+            }
+            if (n > 0 && best <= 1.0f) hit = true, h->f = fminf(fmaxf(best, 0), 1);
+            goto done;
+        }
         // (the sphere: its middle's ray, and - a sphere over 2 cm - g_rays - 1 more around it, 0.7 of the radius out
         // across the way: a thin rail or a post between the middle's rays isn't missed. Each ray's surface taken as a
         // plane: the sphere's middle stops its radius off it along the way it came - the earliest of them)
@@ -208,6 +243,7 @@ static int cast(struct Cpu *c, V3 a, V3 b, float r, uint32_t mask, Hit *h) {
         }
         if (best < dl) hit = true, h->f = fminf(best / dl, 1.0f);  // (met only past where the sphere ends: a miss)
     }
+done:
     if (hit) h->c = add(a, mul(d, h->f));
     double dt = now_s() - t0;
     g_cost += dt, g_ncast++;
@@ -238,10 +274,13 @@ static void probe(struct Cpu *c, V3 head, float sc, float yaw, V3 feet) {
         V3 T = at3(t), d = sub(T, feet);
         d.y = 0, d = norm(d);
         V3 side = v3(d.z, 0, -d.x);
-        for (int m = 0; m < 4; m++) {  // (across, then up and down: over a rail's top)
-            g_force_rays = m & 1 ? g_rays : 1;
-            V3 off = m < 2 ? side : v3(0, 1, 0);
-            int k = snprintf(line, sizeof line, "world rays %d past %.2f %.2f %.2f, cm %s: met at (m from the start)", g_force_rays, T.x, T.y, T.z, m < 2 ? "across" : "up");
+        int zc = g_zacast > 0;
+        for (int m = 0; m < 6; m++) {  // (across, then up and down: over a rail's top; the game's sphere cast too, when on)
+            if (m >= 4 && !zc) break;
+            g_force_rays = m < 4 ? (m & 1 ? g_rays : 1) : 5;
+            g_zacast = m >= 4;
+            V3 off = m < 2 || m == 4 ? side : v3(0, 1, 0);
+            int k = snprintf(line, sizeof line, "world rays %d%s past %.2f %.2f %.2f, cm %s: met at (m from the start)", g_force_rays, m >= 4 ? " (the game's sphere cast)" : "", T.x, T.y, T.z, m < 2 || m == 4 ? "across" : "up");
             int nmet = 0;
             for (int i = -25; i <= 25; i++) {
                 V3 a = add(sub(T, mul(d, 0.8f * sc)), mul(off, 0.01f * (float)i * sc)), b = add(a, mul(d, 1.1f * sc));
@@ -251,7 +290,7 @@ static void probe(struct Cpu *c, V3 head, float sc, float yaw, V3 feet) {
             }
             VLOG("%s - %d of 51\n", line, nmet);
         }
-        g_force_rays = 0, g_probe = 0;
+        g_force_rays = 0, g_probe = 0, g_zacast = zc;
         return;
     }
     if (g_probe == 4) {  // (a ring of rays at three heights over the feet, every 2 degrees, out to 20 m: what's around - a map; once)
@@ -465,10 +504,11 @@ static void ground_service(struct Cpu *c, float sc) {
 // toward where it would be with nothing in the way (ef: so a surface that turned the elbow away is still met while it's
 // there - no flip-flop). What they meet is kept per arm as planes (a point, its normal: ARM_KEEP s since last met, while
 // the arm is near), which body.c's swivel keeps the elbow and forearm out of. Nothing near: a sphere ARM_CLEAR bigger over
-// each way once, then no query while the arm stays within ARM_CLEAR of it; an arm held still: none either.
+// each way once, then no query while the arm stays within ARM_CLEAR of it; within ARM_STILL of its last sweep: none either.
 #define NPL 6
 #define ARM_CLEAR 0.06f  // (m)
 #define ARM_KEEP 0.6     // (s)
+#define ARM_STILL 0.03f  // (m: an arm within this of where it was last swept asks nothing - the planes met then still hold)
 typedef struct { V3 p, n; double t; } Plane;
 static struct {
     Plane pl[NPL];
@@ -521,15 +561,15 @@ static void arm_service(struct Cpu *c, float sc, double t) {
         pthread_mutex_unlock(&g_plk);
         if (!ok) { g_arm[a].clr = g_arm[a].last_ok = false; continue; }
         V3 S = at3(ap.s), E = at3(ap.e), W = at3(ap.w), F = at3(ap.ef);
-        if (g_arm[a].last_ok && near_all(S, E, W, F, g_arm[a].ls, g_arm[a].le, g_arm[a].lw, g_arm[a].lf, 0.01f * sc)) {
-            pthread_mutex_lock(&g_plk);  // (held still: what it met is still there)
+        if (g_arm[a].last_ok && near_all(S, E, W, F, g_arm[a].ls, g_arm[a].le, g_arm[a].lw, g_arm[a].lf, ARM_STILL * sc)) {
+            pthread_mutex_lock(&g_plk);  // (within ARM_STILL of where it was last swept: what it met then is still there)
             for (int i = 0; i < g_arm[a].n; i++) g_arm[a].pl[i].t = t;
             pthread_mutex_unlock(&g_plk);
             continue;
         }
         if (g_arm[a].clr && near_all(S, E, W, F, g_arm[a].cs, g_arm[a].ce, g_arm[a].cw, g_arm[a].cf, ARM_CLEAR * sc)) continue;
         Hit h;
-        bool two = len(sub(E, F)) > 0.03f * sc;
+        bool two = len(sub(E, F)) > 0.05f * sc;
         int r1 = cast(c, S, F, ap.ru + ARM_CLEAR * sc, g_mask, &h), r2 = r1 < 0 ? -1 : cast(c, W, F, ap.rf + ARM_CLEAR * sc, g_mask, &h);
         int r3 = two && r2 >= 0 ? cast(c, S, E, ap.ru + ARM_CLEAR * sc, g_mask, &h) : 0, r4 = two && r3 >= 0 ? cast(c, W, E, ap.rf + ARM_CLEAR * sc, g_mask, &h) : 0;
         g_arm_q += 2 + 2 * two;
@@ -680,6 +720,7 @@ void vr_world_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_WORLD_PROBE"))) g_probe = atoi(e);
     if ((e = getenv("LEGENDSVR_WORLD_TRACE"))) g_trace = atoi(e);
     if ((e = getenv("LEGENDSVR_WORLD_RAYS"))) g_rays = atoi(e) >= 1 && atoi(e) <= 9 ? atoi(e) : 5;
+    g_zacast = (e = getenv("LEGENDSVR_WORLD_ZACAST")) ? atoi(e) != 0 : !getenv("LEGENDSVR_WORLD_RAYS");
     g_mask = g_za ? ZA_LAYERS : PLA_GROUND_LAYERS;
     if ((e = getenv("LEGENDSVR_WORLD_MASK"))) g_mask = (uint32_t)strtoul(e, NULL, 16);
     g_ok = true;
