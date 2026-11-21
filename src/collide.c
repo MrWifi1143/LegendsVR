@@ -816,8 +816,8 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
         return;
     }
     weights_load();
-    if (H->state != HOLD_NONE || !g_hold_can || !g_holdtest || gr <= GRIP_ON || g_grip_on[h] <= g_grip_used[h] || t - g_grip_on[h] > 0.25) return;
-    if (!pb || !c->on || c->sk != pb->sk || t - c->last > 0.05) return;  // (a squeeze in the air: nothing)
+    if (H->state != HOLD_NONE || !g_hold_can || !g_holdtest || gr <= GRIP_ON || g_grip_on[h] <= g_grip_used[h] || t - g_grip_on[h] > 0.4) return;
+    if (!pb || !c->on || c->sk != pb->sk || t - c->last > 0.15) return;  // (a squeeze in the air: nothing)
     g_grip_used[h] = g_grip_on[h];
     if (vr_throw_holding(h)) return;  // (a ball in that hand)
     float kg = pb->kind == K_POKE && pb->species > 0 ? weight_kg(pb->species, pb->form) : -1;
@@ -832,13 +832,21 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
     }
     int o = 1 - h;
     const Contact *co = &g_ct[o];
+    // (both hands on it, gripping, apart across it - each on its own side: the surface there facing away from the other
+    // hand, not up - and not low down: under its arms, at its sides)
     float top = pb->hi.y - pb->root.y, ph = c->point.y - pb->root.y, po = co->point.y - pb->root.y;
-    bool both = co->on && co->sk == pb->sk && t - co->last < 0.1 && g_grip[o] > GRIP_ON && dot(c->normal, co->normal) < -0.2f &&
-                fabsf(c->normal.y) < 0.75f && fabsf(co->normal.y) < 0.75f && ph > 0.2f * top && po > 0.2f * top;
+    V3 across = sub(c->point, co->point);
+    across.y = 0;
+    float apart = len(across);
+    across = norm(across);
+    bool both = co->on && co->sk == pb->sk && t - co->last < 0.15 && g_grip[o] > GRIP_ON && apart > 0.03f && dot(c->normal, across) > 0.25f &&
+                dot(co->normal, across) < -0.25f && ph > 0.3f * top && po > 0.3f * top &&
+                c->normal.y < 0.7f && co->normal.y < 0.7f;  // (not from well above: nothing to lift it by)
     if (kg > SMALL_KG && !both) {  // (one hand on a medium one: a hint - both hands, either side)
         vr_haptic(h, 0.3f, 0.05f);
-        VLOG("hold: hand %d grips #%d (%.1f kg) - too heavy for one hand (the other %s)\n", h, pb->species, kg,
-             !co->on || co->sk != pb->sk ? "isn't on it" : g_grip[o] <= GRIP_ON ? "doesn't grip" : "isn't on its other side");
+        VLOG("hold: hand %d grips #%d (%.1f kg) - too heavy for one hand (the other %s: %.2f m apart, normals %+.2f / %+.2f across, %.2f / %.2f of its height)\n",
+             h, pb->species, kg, !co->on || co->sk != pb->sk ? "isn't on it" : g_grip[o] <= GRIP_ON ? "doesn't grip" : "isn't on its other side",
+             apart, dot(c->normal, across), dot(co->normal, across), top > 0 ? ph / top : 0, top > 0 ? po / top : 0);
         return;
     }
     memset((void *)H, 0, sizeof *H);
