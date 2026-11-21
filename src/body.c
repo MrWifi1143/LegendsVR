@@ -788,6 +788,18 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
         swivel_cost(&k, &ob, bphi, &bpen, &base);
         bphi0 = bphi;
     }
+    if (ob.nc && g_pose_wm && g_armobst) {  // (the arm as you hold it - the elbow where nothing would be in the way, the whole reach - in a body: it's shoved)
+        V3 v0 = add(mul(e1, cosf(bphi0)), mul(e2, sinf(bphi0))), F2 = add(S, add(mul(u, a * ca), mul(v0, a * sa)));
+        int ci = -1, cj = -1;
+        V3 cn = v3(0, 1, 0), cn2 = cn;
+        float q1 = obst_seg(&ob, add(S, mul(sub(F2, S), 0.3f)), F2, 0.16f * a, false, &ci, &cn), q2 = obst_seg(&ob, F2, add(F2, mul(sub(W, F2), 0.75f)), 0.14f * b, false, &cj, &cn2);
+        if (q2 > q1) q1 = q2, ci = cj, cn = cn2;
+        if (ci >= 0 && q1 > 0) {
+            V3 X = at3(g_pose_wm), Y = at3(g_pose_wm + 4), Z = at3(g_pose_wm + 8), nw = norm(add(add(mul(X, cn.x), mul(Y, cn.y)), mul(Z, cn.z)));
+            float n3[3] = {nw.x, nw.y, nw.z};
+            vr_collide_arm_push(r, ob.csk[ci], n3, q1 * len(X));
+        }
+    }
     // (the arm can't reach the hand without going into the world or a body: the hand stops short - as far back toward the
     // shoulder as it takes, down to 0.6 of the way)
     if (g_armobst && bpen * g_mpu > 0.015f) {

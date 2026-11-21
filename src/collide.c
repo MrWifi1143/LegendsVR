@@ -213,6 +213,8 @@ typedef struct {
     bool punched;         // (this touch: punched / measured)
     float vmax;           // (... its speed then, any way)
     double punch_t;       // (its last punch: no petting for a while after)
+    V3 rel0, n0;          // (where the touch began, from the body's root, and the normal there: how far the hand goes on past it -
+                          // shoving; a shape's own depth tops out at its radius, a hand past its axis would come out the far side)
 } Contact;
 // each hand's velocity (relative to the player's place), the last few frames: a touch's speed into the surface is the
 // fastest of them toward it
@@ -1042,6 +1044,88 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
          pb->species, pb->form, kg, (unsigned long long)pb->sk, H->lift, c->normal.x, c->normal.y, c->normal.z, co->normal.x, co->normal.y, co->normal.z);
 }
 
+// ---- shoving (palette side): a hand (or an arm, body.c) pushed into a Pokemon or a person moves them - by how far the
+// controller is behind their surface (past SHOVE_DEAD: a resting or petting hand doesn't) and how fast it comes in, times
+// their mobility 1 / (1 + kg / 18) (Pikachu 0.75, Lucario 0.25, a person - 60 kg - 0.23, Snorlax 0.04): small ones go
+// along with the hand, heavy ones barely move. Across only (a hand pressing down on one doesn't sink it). What they don't
+// give the player takes: pushed back by (1 - mobility) of it - leaning on a Snorlax shoves you off it. A punch keeps its
+// reaction and adds a knockback by its speed, the same mobility. The moves are made on the game's side (shove_step: the
+// world's queries keep them out of walls, then the same movers picking up uses); never in a battle, an event, a menu.
+#define NSHOVE 4
+#define SHOVE_DEAD 0.03f  // (m: the controller this far behind the surface before it shoves)
+#define SHOVE_MAX 2.0f    // (m/s: the fastest a shove moves a body)
+#define PLAYER_BACK 0.6f  // (m/s: the fastest the player is pushed back)
+#define PERSON_KG 60.0f
+typedef struct {
+    uint64_t sk, owner;
+    int kind, species;
+    float kg, mob, rad;
+    V3 at;            // (its root when the shove began: its mover is found by it)
+    V3 pend, knock;   // (world: the move waiting for the game side; the knockback's velocity)
+    double last, said, t0;
+    float total;      // (how far it's been moved)
+    int n;
+    // the game side
+    bool game_on;
+    uint64_t cc, proxy, node;
+    double resolve_t0;
+    V3 zp;            // (Z-A: the move waiting for its proxy's step)
+} Shove;
+static Shove g_sh[NSHOVE];
+static V3 g_ppend, g_pz;   // (the player pushed back: waiting for the game side's look at the world; then for its step)
+static double g_pback_said;
+static float g_pback_total;
+static bool g_shove = true;  // (LEGENDSVR_SHOVE=0: no shoving - a test's A/B)
+static float mobility(float kg) { return 1.0f / (1.0f + kg / 18.0f); }
+static Shove *shove_slot(const Body *pb, double t) {  // (g_lock held)
+    int fr = -1;
+    for (int i = 0; i < NSHOVE; i++) {
+        if (g_sh[i].sk == pb->sk) return &g_sh[i];
+        if (fr < 0 && (!g_sh[i].sk || (t - g_sh[i].last > 3.0 && len(g_sh[i].knock) < 0.01f && len(g_sh[i].pend) < 1e-5f && len(g_sh[i].zp) < 1e-5f))) fr = i;
+    }
+    if (fr < 0) return NULL;
+    Shove *s = &g_sh[fr];
+    memset(s, 0, sizeof *s);
+    s->sk = pb->sk, s->owner = pb->owner, s->kind = pb->kind, s->species = pb->species;
+    float kg = pb->kind == K_HUMAN ? PERSON_KG : pb->species > 0 ? weight_kg(pb->species, pb->form) : -1;
+    s->kg = kg > 0 ? kg : 50.0f, s->mob = mobility(s->kg), s->at = pb->root, s->t0 = t;
+    V3 e = sub(pb->hi, pb->lo);
+    s->rad = fminf(fmaxf(0.5f * fminf(e.x, e.z), 0.08f), 0.35f);
+    return s;
+}
+static bool shove_can(const Body *pb) {
+    return g_shove && g_on && g_hold_can && pb && pb->sk && (g_hold.state == HOLD_NONE || pb->sk != g_hold.sk) && !(pb->kind == K_POKE && in_battle(pb)) &&
+           !(g_za && g_za_battle) && (pb->kind == K_HUMAN || pb->kind == K_POKE);
+}
+// (g_lock held) nrm: the body's surface's outward normal there; depth: how far the hand / arm is asked in; vin: how fast it
+// comes in (m/s); dt: since this pusher's last
+static void shove_add(const Body *pb, V3 nrm, float depth, float vin, float dt, double t) {
+    if (!shove_can(pb) || dt <= 0 || dt > 0.1f) return;
+    V3 nh = v3(nrm.x, 0, nrm.z);
+    float l = len(nh);
+    if (l < 0.3f) return;
+    nh = mul(nh, 1.0f / l);
+    float de = fminf(fmaxf(depth - SHOVE_DEAD, 0), 0.4f), vi = fmaxf(vin - 0.15f, 0);
+    if (de <= 0 && vi <= 0) return;
+    Shove *s = shove_slot(pb, t);
+    if (!s) return;
+    float sp = fminf(s->mob * (vi + de / 0.15f), SHOVE_MAX);
+    s->pend = add(s->pend, mul(nh, -sp * dt)), s->last = t;
+    float pp = fminf((1 - s->mob) * de / 0.3f, PLAYER_BACK);
+    if (pp > 0) g_ppend = add(g_ppend, mul(nh, pp * dt));
+}
+void vr_collide_arm_push(int arm, uint64_t sk, const float n[3], float depth) {  // (body.c: an arm into a body as you hold it)
+    static double last[2];
+    if (arm < 0 || arm > 1) return;
+    double t = now_s();
+    float dt = last[arm] > 0 ? (float)(t - last[arm]) : 0;
+    last[arm] = t;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < NBODY; i++)
+        if (g_bodies[i].sk == sk && vr_present_count - g_bodies[i].present < 5) shove_add(&g_bodies[i], at3(n), depth, 0, dt, t);
+    pthread_mutex_unlock(&g_lock);
+}
+
 // One hand (0 left, 1 right): its sample points (world: n of them, each with a radius) - the shift (world) that takes
 // them all out of every body near, and the contact noted (touching: pushed out, or resting within TOUCH of a surface)
 #define TOUCH 0.012f  // (world units: a hand this near a surface touches it - held still on it, it's resting there)
@@ -1115,6 +1199,8 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
     if (on) {
         if (!c->on || c->sk != csk) {
             c->since = t, c->prev = cpoint, c->speed = 0, c->pet_since = 0, c->vin = 0, c->vmax = 0, c->punched = false;
+            c->rel0 = cpoint, c->n0 = cn;
+            for (int bi = 0; bi < NBODY; bi++) if (g_bodies[bi].sk == csk) c->rel0 = sub(cpoint, g_bodies[bi].root);
             vr_haptic(h, 0.15f, 0.02f);  // (a touch: felt)
         }
         // (how fast it came in: the fastest of the last frames' velocities toward the surface - the normal of each of the
@@ -1153,6 +1239,25 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
              c->bone, c->normal.x, c->normal.y, c->normal.z);
         if (g_nrq < 8) g_rq[g_nrq++] = (React){pb->owner, pb->sk, pb->species, pb->form, R_PUNCH, pb->kind, pb->root, t};
         vr_haptic(h, 0.9f, 0.12f);
+        V3 nh = v3(c->normal.x, 0, c->normal.z);
+        Shove *sv = shove_can(pb) && len(nh) > 0.3f ? shove_slot(pb, t) : NULL;
+        if (sv) {  // (knocked back: by the punch's speed, its mobility)
+            float k0 = fminf(sv->mob * c->vin * 0.6f, 2.5f);
+            sv->knock = mul(norm(nh), -k0), sv->last = t;
+            VLOG("shove: hand %d's punch knocks #%d (%.1f kg, mobility %.2f) back at %.2f m/s - about %.2f m\n", h, pb->species, sv->kg, sv->mob, k0, k0 / 8.0f);
+        }
+    }
+    {   // (shoving: the hand pushed on into it)
+        static double tl[2];
+        float dt = tl[h] > 0 ? (float)(t - tl[h]) : 0;
+        tl[h] = t;
+        // (not in a punch's first moments: its knockback is the push)
+        if (pb && c->on && t - c->last < 0.05 && t - c->punch_t > 0.3 && !(g_hold.state == HOLD_ON && (g_hold.hands >> h & 1))) {
+            const V3 *vv = &g_vel[h].v[g_vel[h].k];
+            float vin = t - g_vel[h].t[g_vel[h].k] < 0.1 ? -dot(*vv, c->normal) : 0;
+            float dp = dot(sub(add(pb->root, c->rel0), at3(pts[1])), c->n0);  // (the hand's middle past where the touch began)
+            shove_add(pb, c->n0, fmaxf(c->depth, fminf(dp, 0.4f)), vin, dt, t);
+        }
     }
     // petting: on a Pokémon's upper side, not shoving into it, still or moving across it gently - not just punched
     bool gentle = pb && t - c->last < 0.05 && c->kind == K_POKE && pb->species > 0 && c->normal.y > 0.35f && c->depth < 0.25f * sc &&
@@ -1217,6 +1322,8 @@ bool vr_collide_aim(float mid[3], float half[3]) {
         if (d < bd) bd = d, best = b;
     }
     if (best) for (int k = 0; k < 3; k++) mid[k] = 0.5f * ((&best->lo.x)[k] + (&best->hi.x)[k]), half[k] = 0.5f * ((&best->hi.x)[k] - (&best->lo.x)[k]);
+    if (best && g_hold.state != HOLD_NONE && best->sk == g_hold.sk)  // (held: where it was when taken - aimed where it is now, the
+        for (int k = 0; k < 3; k++) mid[k] += (&g_hold.root0.x)[k] - (&best->root.x)[k];  // hand and what it holds would chase each other up)
     static float trunk = -1;  // (LEGENDSVR_TEST_AIM_TRUNK=<height share>: its trunk there - the thickest of its shapes at that height,
     // near its middle: the middle of that shape's axis there, half its size the shape's radius (a wide dress, a tail, raised
     // arms make the bounds no use for where its sides are)
@@ -1784,6 +1891,142 @@ static void hold_step1(struct Cpu *c) {
         H->glads++, H->next_glad = t + GLAD_EVERY;
     }
 }
+// ---- shoving, the game side (vr_collide_game: once a present): each shoved body moved by what's waiting - swept against
+// the world first (its feet's sphere: stopped at the first surface, the rest along it), then by the movers picking up
+// uses: Arceus Warp on its physics character (a Pokemon's 0x700413ef88, a person's 0x700413cad8 - their own object found
+// by their animation as for petting), put on the ground under it; Z-A its character proxy's place, before its step (the
+// body hook: vr_collide_body), or a station Pokemon's node. The player pushed back the same way: swept here, its body's
+// place moved before its own step (vr_collide_player_push).
+#define PLA_NPC_CC_VT 0x700413cad8ull
+static void shove_step1(struct Cpu *c);
+static void shove_step(struct Cpu *c) {
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t last;
+    if (vr_present_count == last || pthread_mutex_trylock(&lk)) return;
+    if (vr_present_count != last) last = vr_present_count, shove_step1(c);
+    pthread_mutex_unlock(&lk);
+}
+static V3 world_slide(struct Cpu *c, V3 p0, V3 m, float r, float h, bool *met) {  // (a sphere r at height h over p0 moved by m: where the world lets it)
+    *met = false;
+    if (len(m) < 1e-6f) return p0;
+    float a[3] = {p0.x, p0.y + h, p0.z}, b[3] = {p0.x + m.x, p0.y + h + m.y, p0.z + m.z}, hp[3], hn[3], hf;
+    if (!vr_world_cast(c, a, b, r, hp, hn, &hf)) return add(p0, m);
+    V3 n = v3(hn[0], 0, hn[2]);
+    if (dot(m, n) >= 0) return add(p0, m);
+    *met = true;
+    V3 p1 = add(p0, mul(m, fmaxf(hf - 0.002f / fmaxf(len(m), 1e-3f), 0))), rest = mul(m, 1.0f - hf);
+    n = norm(n);
+    rest = sub(rest, mul(n, dot(rest, n)));
+    float a2[3] = {p1.x, p1.y + h, p1.z}, b2[3] = {p1.x + rest.x, p1.y + h, p1.z + rest.z};
+    if (len(rest) > 1e-5f && !vr_world_cast(c, a2, b2, r, hp, hn, &hf)) p1 = add(p1, rest);
+    return p1;
+}
+static void shove_step1(struct Cpu *c) {
+    double t = now_s();
+    static double tl;
+    float dt = tl > 0 ? (float)fmin(t - tl, 0.1) : 0;
+    tl = t;
+    for (int i = 0; i < NSHOVE; i++) {
+        Shove *s = &g_sh[i];
+        if (!s->sk) continue;
+        pthread_mutex_lock(&g_lock);
+        const Body *b = NULL;
+        for (int k = 0; k < NBODY; k++) if (g_bodies[k].sk == s->sk && vr_present_count - g_bodies[k].present < 30) b = &g_bodies[k];
+        V3 root = b ? b->root : s->at, fwd = b ? b->fwd : v3(0, 0, 1), m = s->pend;
+        s->pend = v3(0, 0, 0);
+        m = add(m, mul(s->knock, dt));
+        s->knock = mul(s->knock, expf(-8.0f * dt));
+        if (len(s->knock) < 0.01f) s->knock = v3(0, 0, 0);
+        bool can = b && shove_can(b);
+        pthread_mutex_unlock(&g_lock);
+        if (!b || (t - s->last > 3.0 && len(s->knock) < 0.01f && len(m) < 1e-6f)) {
+            if (s->total > 0) VLOG("shove: #%d done - moved %.2f m in all over %.1f s\n", s->species, s->total, s->last - s->t0);
+            pthread_mutex_lock(&g_lock);
+            if (len(s->zp) < 1e-6f || !b) memset(s, 0, sizeof *s);
+            pthread_mutex_unlock(&g_lock);
+            continue;
+        }
+        if (!can) { s->knock = v3(0, 0, 0); continue; }
+        if (len(m) < 1e-6f) continue;
+        if (!s->game_on) {  // (what moves it: found once)
+            if (!s->resolve_t0) s->resolve_t0 = t;
+            if (!g_za) {
+                uint64_t a = pla_anim_at(root, s->kind == K_HUMAN ? PLA_PERSON_ANIM_VT : PLA_ANIM_VT), x = a ? rd64(a + 0x1a8) : 0, o2 = x ? rd64(x + 0x18) - 0x50 : 0;
+                if (!a) scan_ask();
+                if (o2 && rd64(o2) == PLA_OWNER_VT) {
+                    s->cc = pla_comp(o2, PLA_POKE_CC_VT);
+                    if (!s->cc) s->cc = pla_comp(o2, PLA_NPC_CC_VT);
+                }
+                s->game_on = s->cc != 0;
+            } else {
+                if (!s->proxy && t - s->resolve_t0 > 0.3 && s->owner && rd64(s->owner) == 0x7003be0d28ull) s->node = s->owner;  // (none stepped: its node, as a station Pokemon's)
+                s->game_on = s->proxy || s->node;
+            }
+            if (s->game_on) VLOG("shove: #%d (%s, %.1f kg, mobility %.2f) moved by its %s %llx\n", s->species, s->kind == K_HUMAN ? "a person" : "a Pokemon", s->kg, s->mob,
+                                 s->cc ? "physics character" : s->proxy ? "character proxy" : "node", (unsigned long long)(s->cc ? s->cc : s->proxy ? s->proxy : s->node));
+            else {
+                if (t - s->resolve_t0 > 2.0) { VLOG("shove: #%d - nothing found to move it with\n", s->species); pthread_mutex_lock(&g_lock); memset(s, 0, sizeof *s); pthread_mutex_unlock(&g_lock); }
+                continue;
+            }
+        }
+        bool met;
+        V3 p1 = world_slide(c, root, m, s->rad, s->rad + 0.05f, &met), mv = sub(p1, root);
+        if (!g_za) {
+            if (rd64(s->cc) != PLA_POKE_CC_VT && rd64(s->cc) != PLA_NPC_CC_VT) { memset(s, 0, sizeof *s); continue; }
+            float up[3] = {p1.x, p1.y + 0.5f, p1.z}, dn[3] = {p1.x, p1.y - 0.8f, p1.z}, gp[3];
+            if (vr_world_cast(c, up, dn, 0.05f, gp, NULL, NULL) && fabsf(gp[1] - 0.05f - p1.y) < 0.4f) p1.y = gp[1] - 0.05f;
+            float yaw = atan2f(fwd.x, fwd.z);
+            g_warp[0] = p1.x, g_warp[1] = p1.y, g_warp[2] = p1.z, g_warp[3] = 0;
+            g_warp[4] = 0, g_warp[5] = sinf(yaw * 0.5f), g_warp[6] = 0, g_warp[7] = cosf(yaw * 0.5f);
+            gcall(c, PLA_CC_WARP, s->cc, (uint64_t)(uintptr_t)g_warp, (uint64_t)(uintptr_t)(g_warp + 4), 0, 0);
+            pthread_mutex_lock(&g_lock);
+            for (int k = 0; k < NBODY; k++) if (g_bodies[k].sk == s->sk) g_bodies[k].root = p1;  // (where it is now: the next shove from there)
+            pthread_mutex_unlock(&g_lock);
+        } else if (s->node) {
+            if (rd64(s->node) != 0x7003be0d28ull) { memset(s, 0, sizeof *s); continue; }
+            float *p = (float *)(uintptr_t)(s->node + 0xe0);
+            p[0] += mv.x, p[2] += mv.z;
+        } else {
+            pthread_mutex_lock(&g_lock);
+            s->zp = add(s->zp, v3(mv.x, 0, mv.z));
+            pthread_mutex_unlock(&g_lock);
+        }
+        s->total += len(mv), s->n++;
+        if (t - s->said > 1.0) {
+            s->said = t;
+            VLOG("shove: #%d (%s%.1f kg, mobility %.2f) pushed %.3f m this frame (%.2f m/s)%s - %.2f m in all\n", s->species, s->kind == K_HUMAN ? "a person, " : "",
+                 s->kg, s->mob, len(mv), dt > 0 ? len(mv) / dt : 0, met ? ", stopped by the world" : "", s->total);
+        }
+    }
+    // the player pushed back
+    pthread_mutex_lock(&g_lock);
+    V3 m = g_ppend, me = v3(g_player[0], g_player[1], g_player[2]);
+    g_ppend = v3(0, 0, 0);
+    pthread_mutex_unlock(&g_lock);
+    if (len(m) > 1e-6f && g_hold_can && g_shove) {
+        bool met;
+        V3 p1 = world_slide(c, me, m, 0.25f, 0.6f, &met), mv = sub(p1, me);
+        pthread_mutex_lock(&g_lock);
+        g_pz = add(g_pz, v3(mv.x, 0, mv.z));
+        pthread_mutex_unlock(&g_lock);
+        g_pback_total += len(mv);
+        if (t - g_pback_said > 1.0)
+            g_pback_said = t, VLOG("shove: the player pushed back %.3f m this frame (%.2f m/s)%s - %.2f m since the last line\n", len(mv), dt > 0 ? len(mv) / dt : 0,
+                                   met ? ", stopped by the world" : "", g_pback_total), g_pback_total = 0;
+    }
+}
+// camera.c's body hook, the player's body (both games: its place +0x90, before its step): pushed back by what's waiting
+void vr_collide_player_push(uint64_t o) {
+    if (!g_shove || o <= 0x10000) return;
+    pthread_mutex_lock(&g_lock);
+    V3 m = g_pz;
+    g_pz = v3(0, 0, 0);
+    pthread_mutex_unlock(&g_lock);
+    if (len(m) < 1e-6f || !g_hold_can) return;
+    float *p = (float *)(uintptr_t)(o + 0x90);
+    p[0] += m.x, p[2] += m.z;
+}
+
 // ---- Z-A's personal space, in first person. The game keeps the player a body's width from a Pokemon: the player's character
 // proxy (layer 3) is stopped by the Pokemon's physics presences (layers 4 / 5, as wide as it is - the AI doesn't step back:
 // a Gardevoir put 0.45 m away stood still while the player slid back to 1.01 m; its presences' filter None, the player
@@ -1935,6 +2178,26 @@ void vr_collide_body(uint64_t o) {
         }
         if (ok) g_prox[k].o = o, memcpy(g_prox[k].p, pp, 12), g_prox[k].present = vr_present_count;
     }
+    if (g_za && o > 0x10000 && o != vr_player_body()) {  // (shoving: a shoved body's proxy found by its place; its move before its step)
+        for (int i = 0; i < NSHOVE; i++) {
+            Shove *sv = &g_sh[i];
+            if (!sv->sk) continue;
+            if (sv->proxy == o) {
+                pthread_mutex_lock(&g_lock);
+                V3 m = sv->zp;
+                sv->zp = v3(0, 0, 0);
+                pthread_mutex_unlock(&g_lock);
+                if (len(m) > 1e-6f && rd64(o) == ZA_PROXY_VT) {
+                    float *p = (float *)(uintptr_t)(o + 0x90);
+                    p[0] += m.x, p[2] += m.z;
+                }
+            } else if (!sv->proxy && !sv->node && rd64(o) == ZA_PROXY_VT) {
+                float p[3];
+                if (rd(o + 0x90, p, 12) && (p[0] - sv->at.x) * (p[0] - sv->at.x) + (p[2] - sv->at.z) * (p[2] - sv->at.z) < 0.35f * 0.35f && fabsf(p[1] - sv->at.y) < 0.8f)
+                    sv->proxy = o;
+            }
+        }
+    }
     if (!g_za || H->state == HOLD_NONE || o <= 0x10000 || rd64(o) != ZA_PROXY_VT) return;
     if (o == H->proxy) {
         float *p = (float *)(uintptr_t)(o + 0x90);
@@ -1971,6 +2234,7 @@ static void collide_game(struct Cpu *c) {
     {
         double h0 = g_log ? now_s() : 0;
         hold_step(c);
+        shove_step(c);
         if (g_log && now_s() - h0 > g_hold_cost) g_hold_cost = now_s() - h0;
     }
     double t = now_s();
@@ -2052,6 +2316,7 @@ void vr_collide_install(uint64_t title_id, const int *human_slots) {
     g_wait_hash = vr_fnv64("wait_int", 8);
     if ((e = getenv("LEGENDSVR_PERSONAL_SPACE"))) g_personal = strcmp(e, "game") != 0;
     if ((e = getenv("LEGENDSVR_ZA_BATTLES"))) g_battles = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_SHOVE"))) g_shove = atoi(e) != 0;
     if (title_id == 0x0100F43008C44000ull && vr_api->register_fnhook) vr_api->register_fnhook(ZA_BB_SET_INT, bb_int_hook);  // (Z-A's battles)
     memcpy(g_hslot, human_slots, sizeof g_hslot);
     for (size_t i = 0; i < sizeof k_cgames / sizeof *k_cgames; i++)

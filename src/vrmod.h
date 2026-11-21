@@ -319,6 +319,10 @@ int vr_world_arm_planes(int arm, float (*p)[3], float (*n)[3], int max);
 // times wider along e (a torso)
 typedef struct { float a[3], b[3], e[3], r, k; uint64_t sk; } VrCapsule;
 int vr_collide_caps_near(const float c[3], float rad, VrCapsule *out, int max);
+// shoving (collide.c): an arm (body.c: as you hold it) into a body - that body pushed; the player's body pushed back by a
+// heavy one it leans on (camera.c's body hook, before the player's step: its place +0x90)
+void vr_collide_arm_push(int arm, uint64_t sk, const float n[3], float depth);
+void vr_collide_player_push(uint64_t body);
 // model.c: skinned meshes (collide.c): a .trmdl's first mesh's file name, a .trmsh's buffer's, every shape's
 // positions, joints (palette slots) and weights
 bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);

@@ -366,7 +366,10 @@ static int body_seen(struct Cpu *c, uint64_t addr) {
     static float best;
     uint64_t cam = g_main;
     if (!cam) return 0;
-    if (o == g_body) g_body_step = vr_present_count;
+    if (o == g_body) {
+        g_body_step = vr_present_count;
+        if (g_first) vr_collide_player_push(o);  // (leaning on a heavy body: pushed back - collide.c's shoving)
+    }
     else vr_collide_body(o);  // (a body held in the hands (collide.c): put where they hold it)
     if (frame != vr_present_count) frame = vr_present_count, body_choose(cam), best = 2.0f * 2.0f;  // (within 2 m)
     float d = target_dist2(o, cam);
