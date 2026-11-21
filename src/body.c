@@ -71,6 +71,7 @@ float vr_body_game_head(void) { return g_game_head; }
 // LEGENDSVR_BODY_FOLLOW=0: the body stays where the game has it when you lean or step (body = arms; the default
 // follows: the chest leans toward your head, up to 25 degrees, and the body steps under it for the rest)
 static bool g_follow = true;
+static bool g_ground = true;  // (LEGENDSVR_GROUND=0: the standing feet on the model's flat ground, as before - a test's A/B)
 
 void vr_body_set(const VrBody *b) {
     pthread_mutex_lock(&g_lock);
@@ -1031,13 +1032,14 @@ static void leg_ik(Pose *ps, const LegGeo *g, int h, V3 A, V3 pole, const M3 *rf
 
 // The foot as the stance has it (model space): its spot G on the ground, yaw, lift, heel lift beta - the ankle, the foot's
 // and toe's turns, where the knee points
-static V3 foot_place(Pose *ps, const LegGeo *g, int h, V3 G, float yaw, float lift, float beta, M3 *rf, M3 *rt, V3 *pole) {
+static V3 foot_place(Pose *ps, const LegGeo *g, int h, V3 G, float yaw, float lift, float beta, const M3 *tl, M3 *rf, M3 *rt, V3 *pole) {
     M3 Ry = yaw_m(yaw);
     V3 lf = m3v(&Ry, v3(1, 0, 0));
     M3 Rh = m3_axis(lf, beta), x = m3_mul(&Rh, &Ry), bf = bind_rot(ps, g->foot[h]), bo = bind_rot(ps, g->toe[h]);
-    *rf = m3_mul(&x, &bf), *rt = m3_mul(&Ry, &bo), *pole = m3v(&Ry, v3(0, 0, 1));
+    M3 xt = m3_mul(tl, &x), yt = m3_mul(tl, &Ry);  // (the ground's slope under it: the whole foot tipped about its spot)
+    *rf = m3_mul(&xt, &bf), *rt = m3_mul(&yt, &bo), *pole = m3v(&Ry, v3(0, 0, 1));
     V3 Af = add(G, v3(0, g->ankle_h[h] + lift, 0)), Ball = add(add(G, m3v(&Ry, g->ball[h])), v3(0, g->toe_h[h] + lift, 0));
-    return add(Ball, m3v(&Rh, sub(Af, Ball)));
+    return add(G, m3v(tl, sub(add(Ball, m3v(&Rh, sub(Af, Ball))), G)));
 }
 // the knee's bend and the ankle's dorsiflexion (degrees) with the hip at H and the foot so: whether the leg can stand so
 static bool foot_ok(Pose *ps, const LegGeo *g, int h, V3 H, V3 A, const M3 *rf, V3 pole) {
@@ -1174,12 +1176,58 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
             }
         }
     }
+    // the ground under each foot (world.c: the game's own collision, asked once per spot a foot plants or steps on - its
+    // height against the ground under the character's root, and its slope): the foot on it, tipped with it (30 degrees at
+    // most); the hips' clamp below then lowers them so the lower foot still reaches
+    M3 tilt[2] = {yaw_m(0), yaw_m(0)};
+    if (g_ground) {
+        // (the reference: the model's own ground (its root) plus how far the world's ground under it was from it on level
+        // ground - a model standing a little in or over its collision; on a step's edge the root's own spot is ambiguous)
+        static float cal;
+        float g0, n0[3], Tp[3] = {T.x, T.y, T.z};
+        if (vr_world_ground(Tp, &g0, n0) == 1 && n0[1] > 0.995f && fabsf(g0 - T.y) < 0.1f * vb->scale) {
+            // (level ground under the root and both feet alike: what the model's ground is to the world's)
+            float y[2], nn[3];
+            bool same = true;
+            for (int h = 0; h < 2; h++) {
+                float p[3] = {g_st.g[h].x, T.y, g_st.g[h].z};
+                same = same && vr_world_ground(p, &y[h], nn) == 1 && nn[1] > 0.995f && fabsf(y[h] - g0) < 0.01f * vb->scale;
+            }
+            if (same) cal = g0 - T.y;
+        }
+        g0 = T.y + cal;
+        // (each foot's ground and slope; all within 1.5 cm of the model's ground and under 4 degrees - the model stands on
+        // it as it is: nothing changed, a paving's unevenness isn't followed)
+        float dy[2] = {0, 0}, ang[2] = {0, 0};
+        V3 nm[2] = {v3(0, 1, 0), v3(0, 1, 0)};
+        bool known[2] = {false, false}, flat = true;
+        for (int h = 0; h < 2; h++) {
+            V3 w0 = g_st.g[h], w1 = w0;
+            float e = 0;
+            if (g_lg.stepping == h) w0 = g_st.sf, w1 = g_st.stt, e = smooth01(g_st.st);
+            float y0, y1, nn0[3], nn1[3], p0[3] = {w0.x, T.y, w0.z}, p1[3] = {w1.x, T.y, w1.z};
+            if (vr_world_ground(p0, &y0, nn0) != 1 || vr_world_ground(p1, &y1, nn1) != 1) continue;
+            float gy = y0 + (y1 - y0) * e;
+            known[h] = true, dy[h] = (gy - g0) * Y.y * isc;
+            nm[h] = DIR_MODEL(v3(nn1[0], nn1[1], nn1[2]));
+            ang[h] = acosf(fminf(fmaxf(nm[h].y, -1), 1));
+            if (fabsf(gy - g0) > 0.015f * vb->scale || ang[h] > 4 * DEG) flat = false;
+            if (getenv("LEGENDSVR_GROUND_LOG") && vr_present_count % 30 == 0)
+                VLOG("ground: %s foot %.3f m off the root's ground (world %.3f vs %.3f: the root %.3f + %.3f), slope %.1f deg\n", h ? "right" : "left",
+                     (gy - g0) / vb->scale, gy, g0, T.y, cal, ang[h] / DEG);
+        }
+        for (int h = 0; h < 2 && !flat; h++) {
+            if (!known[h]) continue;
+            G[h].y = dy[h];
+            if (ang[h] > 1e-3f && len(level(nm[h])) > 1e-4f) tilt[h] = m3_axis(norm(cross(v3(0, 1, 0), nm[h])), fminf(ang[h], 30 * DEG));
+        }
+    }
     // the hips' height: within the legs' reach of the feet (straight: lower; folded with the heel up: higher)
     float lo = 0, hi = 0;
     for (int h = 0; h < 2; h++) {
         M3 rf, rt;
         V3 pole, H = bpos(ps, g->thigh[h]);
-        V3 A0 = foot_place(ps, g, h, G[h], fyaw[h], lift[h], 0, &rf, &rt, &pole), A1 = foot_place(ps, g, h, G[h], fyaw[h], lift[h], 50 * DEG, &rf, &rt, &pole);
+        V3 A0 = foot_place(ps, g, h, G[h], fyaw[h], lift[h], 0, &tilt[h], &rf, &rt, &pole), A1 = foot_place(ps, g, h, G[h], fyaw[h], lift[h], 50 * DEG, &tilt[h], &rf, &rt, &pole);
         float a = g->a[h], b = g->b[h], mxr = 0.995f * (a + b), mnr = sqrtf(a * a + b * b + 2 * a * b * cosf(145 * DEG));
         float hq = len(level(sub(A0, H)));
         float top = A0.y + sqrtf(fmaxf(mxr * mxr - hq * hq, 0.01f * mxr * mxr)), bot = A1.y + sqrtf(fmaxf(mnr * mnr - hq * hq, 0));
@@ -1197,10 +1245,10 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
         V3 pole, As = v3(0, 0, 0);
         float beta = 0;
         for (; beta <= 50.5f * DEG; beta += 2.5f * DEG) {
-            As = foot_place(ps, g, h, G[h], fyaw[h], lift[h], beta, &rf, &rt, &pole);
+            As = foot_place(ps, g, h, G[h], fyaw[h], lift[h], beta, &tilt[h], &rf, &rt, &pole);
             if (foot_ok(ps, g, h, H, As, &rf, pole)) break;
         }
-        if (beta > 50.5f * DEG) beta = 50 * DEG, As = foot_place(ps, g, h, G[h], fyaw[h], lift[h], beta, &rf, &rt, &pole);
+        if (beta > 50.5f * DEG) beta = 50 * DEG, As = foot_place(ps, g, h, G[h], fyaw[h], lift[h], beta, &tilt[h], &rf, &rt, &pole);
         g_lg.heel[h] = beta;
         V3 A = lerp3(Ag, As, ws), pl = norm(add(mul(norm(pg), 1 - ws), mul(pole, ws)));
         M3 rfb = m3_toward(&Rfg, &rf, ws), tg = m3_mul(&rfb, &trel), rtb = m3_toward(&tg, &rt, ws);
@@ -2139,6 +2187,7 @@ void vr_body_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_PALM_OFFSET"))) g_palm = (float)atof(e);
     if ((e = getenv("LEGENDSVR_STILL_UPPER"))) g_still_upper = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_BODY_FOLLOW"))) g_follow = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_GROUND"))) g_ground = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_TEST_BALL_AT_GRIP"))) g_sock_on = atoi(e) == 0;
     for (size_t i = 0; i < sizeof k_games / sizeof *k_games; i++)
         if (k_games[i].title == title_id) g_game = &k_games[i];
