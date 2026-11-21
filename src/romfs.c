@@ -10,6 +10,12 @@
 // OodleLZ_Decompress (Z-A 2.0.2: 0x7001a9c9e0), called on a game thread from a hook (vr_romfs_pump) - Oodle can't be
 // shipped; the player's game does it.
 //
+// Legends: Arceus's files (collide.c's Pokemon meshes): a loose file of its RomFS, else one inside the archive its
+// folder is packed in - bin/pokemon/<pm>/<pm_ff_vv>/... in bin/archive/pokemon/<pm_ff_vv>.gfpak (GFLXPACK: u32 files at
+// +0x10, u64 the entries' offset at +0x18 {u16, u16 compression (0 stored, 3..7 Oodle), u32 size, u32 packed, u32, u64
+// offset}, u64 their path hashes' at +0x20 - FNV-1a 64 of the whole path; as Legends Studio's gfpak.cpp), decompressed by
+// its OodleLZ_Decompress (0x7000004fc0).
+//
 // Requests come from any thread (draw.c, the render thread): vr_romfs_get(path) - the file once it's read (NULL until
 // then; asked for the first time, it's queued); the camera hook reads one queued file a frame.
 #include <pthread.h>
@@ -23,7 +29,11 @@
 
 #include "vrmod.h"
 
-#define OODLE_FN 0x7001a9c9e0ull  // (Legends Z-A 2.0.2)
+#define OODLE_FN 0x7001a9c9e0ull      // (Legends Z-A 2.0.2)
+#define PLA_OODLE_FN 0x7000004fc0ull  // (Legends: Arceus 1.1.1)
+#define TITLE_ZA 0x0100F43008C44000ull
+#define TITLE_PLA 0x01001F5010DFA000ull
+static bool g_pla;
 
 typedef struct { const uint8_t *p; size_t n; } Fb;
 static uint32_t f32u(Fb b, size_t o) { uint32_t v = 0; if (o + 4 <= b.n) memcpy(&v, b.p + o, 4); return v; }
@@ -157,7 +167,7 @@ static int64_t oodle(struct Cpu *c, const uint8_t *in, uint64_t n, uint8_t *out,
     st[0] = 0, st[1] = 0, st[2] = 0, st[3] = (uint64_t)(uintptr_t)g_dec, st[4] = 0x80000, st[5] = 3;
     x[0] = (uint64_t)(uintptr_t)in, x[1] = n, x[2] = (uint64_t)(uintptr_t)out, x[3] = raw;
     x[4] = 1, x[5] = 0, x[6] = 0, x[7] = 0;
-    vr_api->guest_call(c, OODLE_FN);
+    vr_api->guest_call(c, g_pla ? PLA_OODLE_FN : OODLE_FN);
     int64_t r = (int64_t)x[0];
     memcpy(c, save, sizeof save);
     return r;
@@ -207,6 +217,60 @@ static uint8_t *read_file(struct Cpu *c, uint64_t hash, size_t *outn) {
     return out;
 }
 
+// Arceus: a file - loose, else out of its folder's archive (see the top)
+static Src g_pak;          // (the archive last opened, its entry table)
+static char g_pak_name[160];
+static uint8_t *g_pak_head;
+static uint64_t g_pak_n;
+static uint8_t *read_file_pla(struct Cpu *c, const char *path, size_t *outn) {
+    uint8_t *d = vr_game_file(path, outn);
+    if (d) return d;
+    char id[64], arc[160];
+    const char *s = !strncmp(path, "bin/pokemon/", 12) ? strchr(path + 12, '/') : NULL, *e = s ? strchr(s + 1, '/') : NULL;
+    if (!s || !e || e - s - 1 >= (long)sizeof id) return NULL;
+    snprintf(id, sizeof id, "%.*s", (int)(e - s - 1), s + 1);
+    snprintf(arc, sizeof arc, "bin/archive/pokemon/%s.gfpak", id);
+    if (strcmp(arc, g_pak_name)) {
+        free(g_pak_head), g_pak_head = NULL, g_pak_name[0] = 0;
+        if (!src_open(&g_pak, arc) || g_pak.size < 0x28) return NULL;
+        uint8_t *h = src_read(&g_pak, 0, 0x28);
+        if (!h || memcmp(h, "GFLXPACK", 8)) { free(h); return NULL; }
+        uint32_t nf;
+        uint64_t ft, hs;
+        memcpy(&nf, h + 0x10, 4), memcpy(&ft, h + 0x18, 8), memcpy(&hs, h + 0x20, 8);
+        free(h);
+        uint64_t end = ft + (uint64_t)nf * 0x18 > hs + (uint64_t)nf * 8 ? ft + (uint64_t)nf * 0x18 : hs + (uint64_t)nf * 8;
+        if (nf > 100000 || end > g_pak.size || !(g_pak_head = src_read(&g_pak, 0, end))) return NULL;
+        g_pak_n = end;
+        snprintf(g_pak_name, sizeof g_pak_name, "%s", arc);
+    }
+    uint32_t nf;
+    uint64_t ft, hs, want = vr_fnv64(path, strlen(path));
+    memcpy(&nf, g_pak_head + 0x10, 4), memcpy(&ft, g_pak_head + 0x18, 8), memcpy(&hs, g_pak_head + 0x20, 8);
+    for (uint32_t i = 0; i < nf; i++) {
+        uint64_t h;
+        memcpy(&h, g_pak_head + hs + 8 * (uint64_t)i, 8);
+        if (h != want) continue;
+        const uint8_t *r = g_pak_head + ft + 0x18 * (uint64_t)i;
+        uint16_t comp;
+        uint32_t raw, packed;
+        uint64_t off;
+        memcpy(&comp, r + 2, 2), memcpy(&raw, r + 4, 4), memcpy(&packed, r + 8, 4), memcpy(&off, r + 0x10, 8);
+        if (raw > (64u << 20) || packed > (64u << 20)) return NULL;
+        uint8_t *in = src_read(&g_pak, off, packed), *out = NULL;
+        if (!in) return NULL;
+        if (comp == 0 && packed == raw) out = in, in = NULL, *outn = raw;
+        else if (comp >= 3 && comp <= 7 && (out = malloc(raw ? raw : 1))) {
+            if (!g_dec) g_dec = calloc(1, 0x80000);
+            if (!g_dec || oodle(c, in, packed, out, raw) != (int64_t)raw) free(out), out = NULL;
+            else *outn = raw;
+        }
+        free(in);
+        return out;
+    }
+    return NULL;
+}
+
 // A file of Z-A's romfs: its bytes once read (kept; *n its size), NULL until then (queued when first asked) / if not there
 const uint8_t *vr_romfs_get(const char *path, size_t *n) {
     uint64_t h = vr_fnv64(path, strlen(path));
@@ -240,14 +304,17 @@ bool vr_romfs_failed(const char *path) {
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_nreq; i++) if (g_req[i].hash == h) f = g_req[i].state < 0;
     pthread_mutex_unlock(&g_lock);
-    return f || g_state < 0;
+    return f || (g_state < 0 && vr_api->title_id() != TITLE_PLA);
 }
 
 // The camera hook (a game thread, its guest context): one queued file read
 static pthread_mutex_t g_load = PTHREAD_MUTEX_INITIALIZER;  // (one game thread reads at a time; the others go on)
 static void pump(struct Cpu *c);
 void vr_romfs_pump(struct Cpu *c) {
-    if (!vr_api->guest_call || vr_api->abi < 4 || vr_api->title_id() != 0x0100F43008C44000ull) return;
+    if (!vr_api->guest_call || vr_api->abi < 4) return;
+    uint64_t t = vr_api->title_id();
+    if (t != TITLE_ZA && t != TITLE_PLA) return;
+    g_pla = t == TITLE_PLA;
     if (pthread_mutex_trylock(&g_load)) return;
     pump(c);
     pthread_mutex_unlock(&g_load);
@@ -263,7 +330,7 @@ static void pump(struct Cpu *c) {
     pthread_mutex_unlock(&g_lock);
     if (!any) return;
     size_t n = 0;
-    uint8_t *d = open_romfs() ? read_file(c, h, &n) : NULL;
+    uint8_t *d = g_pla ? read_file_pla(c, path, &n) : open_romfs() ? read_file(c, h, &n) : NULL;
     if (!d) VLOG("romfs: %s not read\n", path);
     pthread_mutex_lock(&g_lock);
     for (int k = 0; k < g_nreq; k++)
@@ -276,8 +343,11 @@ static void pump(struct Cpu *c) {
 // in folders of its own numbers (Fletchling 661: pm0753, Scatterbug 664: pm0706), as Legends Studio reads it.
 // *out: "ik_pokemon/data/pm0753/pm0753_00_00/pm0753_00_00" (the .trmdl's path, no extension). 1: there; 0: the catalog
 // not read yet (asked again later); -1: not catalogued / no catalog
-int vr_za_model_stem(int species, int form, char *out, size_t outn) {
-    static const char *const k_cat = "ik_pokemon/catalog/catalog/poke_resource_table.trpmcatalog";
+// Arceus' (bin/pokemon/table/poke_resource_table.trpmcatalog, the same table, its .trmdl paths whole: "bin/pokemon/pm0448/
+// pm0448_00_00/mdl/pm0448_00_00.trmdl"): vr_model_stem gives either game's.
+int vr_model_stem(int species, int form, char *out, size_t outn) {
+    bool pla = vr_api->title_id() == TITLE_PLA;
+    const char *const k_cat = pla ? "bin/pokemon/table/poke_resource_table.trpmcatalog" : "ik_pokemon/catalog/catalog/poke_resource_table.trpmcatalog";
     size_t n = 0;
     const uint8_t *d = vr_romfs_get(k_cat, &n);
     if (!d) return vr_romfs_failed(k_cat) ? -1 : 0;
@@ -298,6 +368,6 @@ int vr_za_model_stem(int species, int form, char *out, size_t outn) {
     size_t e = fderef(b, v + 4 * (size_t)best), s = fderef(b, ffield(b, e, 1));
     uint32_t len = s ? f32u(b, s) : 0;
     if (!s || s + 4 + len > n || len < 7 || memcmp(d + s + 4 + len - 6, ".trmdl", 6)) return -1;
-    snprintf(out, outn, "ik_pokemon/data/%.*s", (int)(len - 6), (const char *)d + s + 4);
+    snprintf(out, outn, "%s%.*s", pla ? "" : "ik_pokemon/data/", (int)(len - 6), (const char *)d + s + 4);
     return 1;
 }

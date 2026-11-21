@@ -232,11 +232,11 @@ bool vr_ball_mesh(const char *dir, const char *name, float **verts, uint32_t *nv
 bool vr_ball_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **verts, uint32_t *nv, uint32_t **idx, uint32_t *ni);
 bool vr_material_albedo(const uint8_t *mtr, size_t n, char *out, size_t outn);
 uint8_t *vr_game_file(const char *rel, size_t *n);  // (romfs.c: a file of the game's RomFS - romfs.bin or the loose folder; malloc'd)
-const uint8_t *vr_romfs_get(const char *path, size_t *n);  // (romfs.c: Z-A's files - NULL until read)
+const uint8_t *vr_romfs_get(const char *path, size_t *n);  // (romfs.c: Z-A's files, Arceus' Pokemon models - NULL until read)
 bool vr_romfs_failed(const char *path);
 void vr_romfs_drop(const char *path);  // (a file not needed any more: its bytes freed)
 void vr_romfs_pump(struct Cpu *c);
-int vr_za_model_stem(int species, int form, char *out, size_t outn);  // (romfs.c: 1 there, 0 not read yet, -1 not catalogued)
+int vr_model_stem(int species, int form, char *out, size_t outn);  // (romfs.c: a Pokemon's .trmdl, no extension: 1 there, 0 not read yet, -1 not catalogued)
 uint64_t vr_fnv64(const char *s, size_t n);
 void vr_bc7_block(const uint8_t *src, uint8_t out[64]);
 bool vr_icon_color(const uint8_t *blocks, uint32_t w, uint32_t h, float out[3]);  // (the color an icon shows most, sRGB)

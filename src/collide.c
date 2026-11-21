@@ -318,7 +318,7 @@ static void mesh_step(Info *in, const int16_t *slots) {
     size_t n = 0;
     if (in->mesh == 0) {
         char stem[140];
-        int st = vr_za_model_stem(in->species, in->form, stem, sizeof stem);
+        int st = vr_model_stem(in->species, in->form, stem, sizeof stem);
         if (st < 0) { in->mesh = -1; VLOG("collide: #%d form %d not in the catalog: shaped from the bones\n", in->species, in->form); return; }
         if (st == 0) return;
         snprintf(in->path[0], sizeof in->path[0], "%s.trmdl", stem);

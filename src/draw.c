@@ -315,7 +315,7 @@ static Icon *icon(VkCommandBuffer cb, int sp, int form, bool shiny) {
     uint32_t w = 4, h = 4;
     if (sp && vr_api->title_id() == 0x0100F43008C44000ull) {  // (Z-A: in its romfs, read on a game thread - later)
         char zp[260], stem[200];  // (its folder: the catalog's - pm0753/pm0753_00_00/ for Fletchling; its icon/<stem>_00_<shiny>)
-        int st = vr_za_model_stem(sp, form, stem, sizeof stem);
+        int st = vr_model_stem(sp, form, stem, sizeof stem);
         if (st == 0) { c->failed = false; return &g_icons[0]; }  // (the catalog not read yet)
         if (st < 0) snprintf(stem, sizeof stem, "ik_pokemon/data/pm%04d/pm%04d_%02d_00/pm%04d_%02d_00", sp, sp, form, sp, form);
         const char *base = strrchr(stem, '/');
