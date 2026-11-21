@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "vrmod.h"
 
@@ -556,6 +557,163 @@ static V3 hand_out(int h, V3 wrist, V3 fingers, float b) {
     return add(wrist, mul(v3(dot(sw, X), dot(sw, Y), dot(sw, Z)), 1.0f / (sc * sc)));
 }
 
+// The arm out of the world and other bodies: the elbow's swivel scores each candidate's upper arm and forearm (their
+// thickness) against the surfaces world.c met near that arm (planes, kept a moment: vr_world_arm_planes) and the shapes of
+// the bodies near (collide.c's capsules) - how far the deepest of a few points along them is inside, from 1 cm in (a
+// hand resting on a surface has its wrist near it). Everything model space here. Nothing near: nothing changes.
+#define NOP 8
+#define NOC 64
+typedef struct {
+    int np, nc;
+    V3 pp[NOP], pn[NOP];  // (planes: a point, the normal)
+    float pr;             // (... met within this of the point, across)
+    V3 ca[NOC], cb[NOC], ce[NOC];
+    float cr[NOC], ck[NOC];
+    uint64_t csk[NOC];
+} Obst;
+static VrArmPose g_armp[2];
+static pthread_mutex_t g_arm_lk = PTHREAD_MUTEX_INITIALIZER;
+static float g_mpu = 1.0f;     // (meters per model unit, as posed)
+static float g_arm_pen[2];     // (the posed arm's depth in the world / a body, m: the IK check)
+static int g_arm_near;         // (the last arm had planes or bodies near: the cost log)
+static int g_armobst = -1;     // (LEGENDSVR_ARM_WORLD=0: the arms pass through the world and bodies, as before - a test's A/B)
+bool vr_body_arm_pose(int arm, VrArmPose *out) {
+    if (arm < 0 || arm > 1) return false;
+    pthread_mutex_lock(&g_arm_lk);
+    *out = g_armp[arm];
+    pthread_mutex_unlock(&g_arm_lk);
+    return out->ok;
+}
+static V3 to_world(const float *wm, V3 p);
+static V3 to_model(const float *wm, V3 w) {
+    V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8), d = sub(w, at3(wm + 12));
+    float i = 1.0f / fmaxf(dot(X, X), 1e-8f);
+    return mul(v3(dot(d, X), dot(d, Y), dot(d, Z)), i);
+}
+static V3 dir_model(const float *wm, V3 w) { return norm(v3(dot(w, at3(wm)), dot(w, at3(wm + 4)), dot(w, at3(wm + 8)))); }
+static void obst_gather(Obst *o, int r, V3 S, float reach, float a, float b) {
+    o->np = o->nc = 0;
+    if (g_armobst < 0) g_armobst = !getenv("LEGENDSVR_ARM_WORLD") || atoi(getenv("LEGENDSVR_ARM_WORLD")) != 0;
+    const float *wm = g_pose_wm;
+    if (!wm) return;
+    float sw = len(at3(wm));
+    if (sw < 1e-4f) return;
+    float p[NOP][3], n[NOP][3];
+    int k = vr_world_arm_planes(r, p, n, NOP);
+    for (int i = 0; i < k; i++) {  // (only those the shoulder is out of)
+        o->pp[o->np] = to_model(wm, at3(p[i])), o->pn[o->np] = dir_model(wm, at3(n[i]));
+        if (dot(sub(S, o->pp[o->np]), o->pn[o->np]) > 0.02f / g_mpu) o->np++;
+    }
+    o->pr = 0.4f / g_mpu;
+    VrCapsule cp[NOC];
+    V3 Sw = to_world(wm, S);
+    float c[3] = {Sw.x, Sw.y, Sw.z};
+    int m = vr_collide_caps_near(c, (reach + 0.16f * a) * sw, cp, NOC);
+    for (int i = 0; i < m; i++) {
+        o->ca[o->nc] = to_model(wm, at3(cp[i].a)), o->cb[o->nc] = to_model(wm, at3(cp[i].b)), o->ce[o->nc] = dir_model(wm, at3(cp[i].e));
+        o->cr[o->nc] = cp[i].r / sw, o->ck[o->nc] = cp[i].k, o->csk[o->nc] = cp[i].sk, o->nc++;
+    }
+    (void)b;
+}
+// the closest points of segments p0..p1 and q0..q1: s along the first, t the second
+static void seg_seg(V3 p0, V3 p1, V3 q0, V3 q1, float *s, float *t) {
+    V3 d1 = sub(p1, p0), d2 = sub(q1, q0), r = sub(p0, q0);
+    float A = dot(d1, d1), E = dot(d2, d2), F = dot(d2, r), sc, tc;
+    if (A < 1e-12f && E < 1e-12f) { *s = *t = 0; return; }
+    if (A < 1e-12f) { *s = 0, *t = fminf(fmaxf(F / E, 0), 1); return; }
+    float C = dot(d1, r);
+    if (E < 1e-12f) { *t = 0, *s = fminf(fmaxf(-C / A, 0), 1); return; }
+    float B = dot(d1, d2), den = A * E - B * B;
+    sc = den > 1e-12f ? fminf(fmaxf((B * F - C * E) / den, 0), 1) : 0;
+    tc = (B * sc + F) / E;
+    if (tc < 0) tc = 0, sc = fminf(fmaxf(-C / A, 0), 1);
+    else if (tc > 1) tc = 1, sc = fminf(fmaxf((B - C) / A, 0), 1);
+    *s = sc, *t = tc;
+}
+// how deep a segment of radius rr is in the obstacles (model units) - planes too or bodies only; the deepest body's shape
+// (its index, the way out of it)
+static float obst_seg(const Obst *o, V3 p0, V3 p1, float rr, bool planes, int *ci, V3 *cn) {
+    float worst = 0, tol = 0.01f / g_mpu;
+    for (int i = 0; planes && i < o->np; i++) {  // (a plane: the segment's deeper end, within the plane's reach across)
+        for (int e = 0; e < 3; e++) {
+            V3 q = e == 0 ? p0 : e == 1 ? p1 : mul(add(p0, p1), 0.5f), dq = sub(q, o->pp[i]);
+            float h = dot(dq, o->pn[i]), lat2 = dot(dq, dq) - h * h, dep = rr - h - tol;
+            if (dep > worst && lat2 < o->pr * o->pr) worst = dep;
+        }
+    }
+    for (int i = 0; i < o->nc; i++) {
+        float s, t;
+        seg_seg(p0, p1, o->ca[i], o->cb[i], &s, &t);
+        V3 q = add(p0, mul(sub(p1, p0), s)), c = add(o->ca[i], mul(sub(o->cb[i], o->ca[i]), t)), dq = sub(q, c), d0 = dq;
+        if (o->ck[i] != 1) {  // (elliptic: squeezed along e)
+            float de = dot(dq, o->ce[i]);
+            dq = add(sub(dq, mul(o->ce[i], de)), mul(o->ce[i], de / o->ck[i]));
+        }
+        float dep = o->cr[i] + rr - len(dq) - tol;
+        if (dep > worst) {
+            worst = dep;
+            if (ci) *ci = i, *cn = norm(d0);
+        }
+    }
+    return worst;
+}
+typedef struct {
+    V3 S, E, H, W, u, e1, e2, hinge0, pref, prev, fw, out, bf, bp, tl, bu;
+    float a, b, ca, sa, pref_w;
+    M3 hw, hb, U0, Ub, F0, Fb, Pn, Pb;
+} Swv;
+// one swivel angle's cost (as the arm's limits score it - see above), and pen: how deep the arm is in the obstacles
+static float swivel_cost(const Swv *k, const Obst *ob, float phi, float *pen, float *base) {
+    V3 S = k->S, E = k->E, H = k->H, W = k->W, u = k->u, fw = k->fw, out = k->out, bf = k->bf, bp = k->bp, tl = k->tl, bu = k->bu;
+    float a = k->a, b = k->b, ca = k->ca, sa = k->sa;
+    V3 v = add(mul(k->e1, cosf(phi)), mul(k->e2, sinf(phi)));
+    V3 E2 = add(S, add(mul(u, a * ca), mul(v, a * sa)));
+    M3 r1 = m3_frames(sub(E, S), k->hinge0, sub(E2, S), cross(v, u));
+    V3 Hp = add(S, m3v(&r1, sub(H, S)));
+    M3 r2 = m3_between(sub(Hp, E2), sub(W, E2)), m = m3_mul(&r2, &r1), Fn = m3_mul(&m, &k->F0), Un = m3_mul(&r1, &k->U0);
+    V3 fa = norm(sub(W, E2));
+    float pro = twist_m(&k->hw, &k->hb, &Fn, &k->Fb, bf) / DEG, hum = twist_m(&Un, &k->Ub, &k->Pn, &k->Pb, bu) / DEG;
+    V3 fdh = wrist_seen(&k->hw, &k->hb, fa);
+    float x = dot(fdh, bf), wf = atan2f(-dot(fdh, bp), x) / DEG, wd = atan2f(-dot(fdh, tl), x) / DEG;
+    V3 ud = mul(sub(E2, S), 1.0f / a);  // (the upper arm: behind the chest's plane, across it - a shoulder's limits)
+    float ext = asinf(fminf(fmaxf(-dot(ud, fw), -1.0f), 1.0f)) / DEG, acr = asinf(fminf(fmaxf(-dot(ud, out), -1.0f), 1.0f)) / DEG;
+    // (the elbow on its own side of the chest's middle: the two elbows don't go into each other - hands at the face)
+    float xs = g_chest.ok ? dot(sub(E2, g_chest.sp), out) : 1.0f, hs = g_chest.rx / 0.85f;
+    float tpen = (torso_depth(&g_chest, E2, 0.15f * b) + torso_depth(&g_chest, mul(add(E2, W), 0.5f), 0.12f * b)) * 100;
+    float cost = sq(over(fabsf(pro), 60) / 25) + sq(over(wf, 55) / 20) + sq(over(-wf, 45) / 20) + sq(over(wd, 15) / 12) +
+                 sq(over(-wd, 25) / 12) + 0.5f * sq(over(fabsf(hum), 100) / 30) + k->pref_w * (1 - dot(v, k->pref)) + sq(tpen / 1.0f) + sq(over(ext, 50) / 10) + sq(over(acr, 50) / 10) + (g_both ? sq(over(0.9f * hs - xs, 0) / (0.12f * hs)) : 0) +
+                 0.4f * (1 - dot(v, k->prev));
+    *base = cost, *pen = 0;
+    if (ob->np || ob->nc) {  // (the upper arm, the forearm up to its last quarter - the wrist rests where the hand does)
+        float ru = 0.16f * a, rf = 0.14f * b;
+        float p1 = obst_seg(ob, add(S, mul(sub(E2, S), 0.3f)), E2, ru, true, NULL, NULL), p2 = obst_seg(ob, E2, add(E2, mul(sub(W, E2), 0.75f)), rf, true, NULL, NULL);
+        *pen = fmaxf(p1, p2);
+        cost += sq(*pen * g_mpu * 100);
+    }
+    return cost;
+}
+// the best swivel (three passes, each finer around the best so far): its cost, angle, depth in the obstacles - and the
+// best with nothing in the way (phi0, the first pass')
+static float swivel_best(const Swv *k, const Obst *ob, float *bphi_out, float *bpen_out, float *phi0) {
+    float best = 1e30f, bphi = 0, bpen = 0, best0 = 1e30f;
+    float lo = 0, step = 10 * DEG;
+    int nstep = 36;
+    *phi0 = 0;
+    for (int pass = 0; pass < 3; pass++) {
+        float c0 = bphi;
+        for (int i = 0; i < nstep; i++) {
+            float phi = pass == 0 ? lo + step * (float)i : c0 + step * (float)(i - nstep / 2), pen, base;
+            float cost = swivel_cost(k, ob, phi, &pen, &base);
+            if (cost < best) best = cost, bphi = phi, bpen = pen;
+            if (pass == 0 && base < best0) best0 = base, *phi0 = phi;
+        }
+        step *= pass == 0 ? 0.2f : 0.25f, nstep = 11;
+    }
+    if (!ob->np && !ob->nc) *phi0 = bphi;
+    *bphi_out = bphi, *bpen_out = bpen;
+    return best;
+}
+
 static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     int r = side > 0 ? 0 : 1;
     g_ikt[r].on = false;
@@ -618,37 +776,55 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     pref = norm(pref);
     V3 prev = g_prev_ok[r] ? norm(add(add(mul(g_chest.left, g_prev_v[r].x), mul(up, g_prev_v[r].y)), mul(fw, g_prev_v[r].z))) : pref;
     prev = norm(sub(prev, mul(u, dot(prev, u))));
-    float best = 1e30f, bphi = 0;
-    float lo = 0, step = 10 * DEG;
-    int nstep = 36;
-    for (int pass = 0; pass < 3; pass++) {
-        float c0 = bphi;
-        for (int k = 0; k < nstep; k++) {
-            float phi = pass == 0 ? lo + step * (float)k : c0 + step * (float)(k - nstep / 2);
-            V3 v = add(mul(e1, cosf(phi)), mul(e2, sinf(phi)));
-            V3 E2 = add(S, add(mul(u, a * ca), mul(v, a * sa)));
-            M3 r1 = m3_frames(sub(E, S), hinge0, sub(E2, S), cross(v, u));
-            V3 Hp = add(S, m3v(&r1, sub(H, S)));
-            M3 r2 = m3_between(sub(Hp, E2), sub(W, E2)), m = m3_mul(&r2, &r1), Fn = m3_mul(&m, &F0), Un = m3_mul(&r1, &U0);
-            V3 fa = norm(sub(W, E2));
-            float pro = twist_m(&hw, &hb, &Fn, &Fb, bf) / DEG, hum = twist_m(&Un, &Ub, &Pn, &Pb, bu) / DEG;
-            V3 fdh = wrist_seen(&hw, &hb, fa);
-            float x = dot(fdh, bf), wf = atan2f(-dot(fdh, bp), x) / DEG, wd = atan2f(-dot(fdh, tl), x) / DEG;
-            V3 ud = mul(sub(E2, S), 1.0f / a);  // (the upper arm: behind the chest's plane, across it - a shoulder's limits)
-            float ext = asinf(fminf(fmaxf(-dot(ud, fw), -1.0f), 1.0f)) / DEG, acr = asinf(fminf(fmaxf(-dot(ud, out), -1.0f), 1.0f)) / DEG;
-            // (the elbow on its own side of the chest's middle: the two elbows don't go into each other - hands at the face)
-            float xs = g_chest.ok ? dot(sub(E2, g_chest.sp), out) : 1.0f, hs = g_chest.rx / 0.85f;
-            float pen = (torso_depth(&g_chest, E2, 0.15f * b) + torso_depth(&g_chest, mul(add(E2, W), 0.5f), 0.12f * b)) * 100;
-            float cost = sq(over(fabsf(pro), 60) / 25) + sq(over(wf, 55) / 20) + sq(over(-wf, 45) / 20) + sq(over(wd, 15) / 12) +
-                         sq(over(-wd, 25) / 12) + 0.5f * sq(over(fabsf(hum), 100) / 30) + pref_w * (1 - dot(v, pref)) + sq(pen / 1.0f) + sq(over(ext, 50) / 10) + sq(over(acr, 50) / 10) + (g_both ? sq(over(0.9f * hs - xs, 0) / (0.12f * hs)) : 0) +
-                         0.4f * (1 - dot(v, prev));
-            if (cost < best) best = cost, bphi = phi;
-        }
-        step *= pass == 0 ? 0.2f : 0.25f, nstep = 11;
+    Swv k = {S, E, H, W, u, e1, e2, hinge0, pref, prev, fw, out, bf, bp, tl, bu, a, b, ca, sa, pref_w, hw, hb, U0, Ub, F0, Fb, Pn, Pb};
+    static Obst ob;
+    static const Obst none;
+    obst_gather(&ob, r, S, a + b, a, b);
+    g_arm_near = ob.np || ob.nc;
+    float bphi, bpen, bphi0;
+    float best = swivel_best(&k, g_armobst ? &ob : &none, &bphi, &bpen, &bphi0);
+    if (!g_armobst) {  // (LEGENDSVR_ARM_WORLD=0: the arm as before - how deep it goes measured all the same, for the A/B)
+        float base;
+        swivel_cost(&k, &ob, bphi, &bpen, &base);
+        bphi0 = bphi;
     }
+    // (the arm can't reach the hand without going into the world or a body: the hand stops short - as far back toward the
+    // shoulder as it takes, down to 0.6 of the way)
+    if (g_armobst && bpen * g_mpu > 0.015f) {
+        float pen0 = bpen, kk = 1.0f;
+        for (int it = 1; it <= 5; it++) {
+            float f = 1.0f - 0.08f * (float)it, d2 = fmaxf(d * f, dmin);
+            Swv k2 = k;
+            k2.ca = fminf(fmaxf((a * a + d2 * d2 - b * b) / (2 * a * d2), -1.0f), 1.0f), k2.sa = sqrtf(1 - k2.ca * k2.ca);
+            k2.W = add(S, mul(u, d2));
+            float p2, q2, p0;
+            float c2 = swivel_best(&k2, &ob, &p2, &q2, &p0);
+            if (q2 < bpen) k = k2, best = c2, bphi = p2, bpen = q2, kk = f;
+            if (q2 * g_mpu < 0.01f) break;
+        }
+        ca = k.ca, sa = k.sa, W = k.W;
+        if (kk < 1.0f) {
+            g_ikt[r].aim = W;
+            static double said;
+            double tn = (double)vr_present_count;
+            if (tn - said > 60) said = tn, VLOG("arms: %s arm - the hand stopped %.0f%% short: the arm would go %.1f cm into %s (now %.1f cm)\n",
+                                                 side > 0 ? "left" : "right", (1 - kk) * 100, pen0 * g_mpu * 100, ob.np ? "the world" : "a body", bpen * g_mpu * 100);
+        }
+    }
+    g_arm_pen[r] = bpen * g_mpu;
     V3 v = add(mul(e1, cosf(bphi)), mul(e2, sinf(bphi)));
     if (g_chest.ok) g_prev_v[r] = v3(dot(v, g_chest.left), dot(v, up), dot(v, fw)), g_prev_ok[r] = true;
     V3 E2 = add(S, add(mul(u, a * ca), mul(v, a * sa)));
+    if (g_pose_wm) {  // (the arm as posed - and its elbow with nothing in the way: world.c sweeps them)
+        V3 v0 = add(mul(e1, cosf(bphi0)), mul(e2, sinf(bphi0))), F2 = add(S, add(mul(u, a * ca), mul(v0, a * sa)));
+        float sw = len(at3(g_pose_wm));
+        VrArmPose ap = {true, vr_present_count, {0}, {0}, {0}, {0}, 0.16f * a * sw, 0.14f * b * sw};
+        V3 q[4] = {to_world(g_pose_wm, S), to_world(g_pose_wm, E2), to_world(g_pose_wm, W), to_world(g_pose_wm, F2)};
+        memcpy(ap.s, &q[0], 12), memcpy(ap.e, &q[1], 12), memcpy(ap.w, &q[2], 12), memcpy(ap.ef, &q[3], 12);
+        pthread_mutex_lock(&g_arm_lk);
+        g_armp[r] = ap;
+        pthread_mutex_unlock(&g_arm_lk);
+    }
     M3 r1 = m3_frames(sub(E, S), hinge0, sub(E2, S), cross(v, u));
     turn_tree(ps, bs, &r1, S);
     M3 r2 = m3_between(sub(bpos(ps, bh), E2), sub(W, E2));
@@ -1275,6 +1451,7 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     float sc = len(X);
     if (sc < 1e-4f) return;
     float isc = 1.0f / (sc * sc);
+    g_mpu = vb->scale > 1e-4f ? sc / vb->scale : sc;
 #define DIR_MODEL(w) norm(v3(dot((w), X), dot((w), Y), dot((w), Z)))
     int head = bone_at(ps, S_HEAD), spine = bone_at(ps, S_SPINE);
     // the chest toward the view (about the spine, upright): the arms reach from where you face
@@ -1358,7 +1535,26 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
             V3 off = sub(at3(vb->hand[h]), you);  // (world units)
             V3 grip = add(head_m, mul(DIR_MODEL(off), len(off) * as * isc * sc));
             V3 wrist = sub(grip, mul(fingers, g_wrist * vb->scale * as / sc));
-            arm_ik(ps, side, wrist, fingers, palm);
+            {   // (LEGENDSVR_ARM_LOG=<presents>: the arms' IK time - the swivel against the world and bodies in it)
+                static int alog = -1;
+                static double at, amax;
+                static int an, anear;
+                if (alog < 0) alog = getenv("LEGENDSVR_ARM_LOG") ? atoi(getenv("LEGENDSVR_ARM_LOG")) : 0;
+                struct timespec t0, t1;
+                if (alog > 0) clock_gettime(CLOCK_MONOTONIC, &t0);
+                arm_ik(ps, side, wrist, fingers, palm);
+                if (alog > 0) {
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    double d = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+                    at += d, an++, anear += g_arm_near;
+                    if (d > amax) amax = d;
+                    static uint64_t last;
+                    if (vr_present_count >= last + (uint64_t)alog) {
+                        VLOG("arms: IK %.1f us an arm (max %.1f), %d of %d with something near (world planes / bodies)\n", an ? at / an * 1e6 : 0, amax * 1e6, anear, an);
+                        last = vr_present_count, at = amax = 0, an = anear = 0;
+                    }
+                }
+            }
         }
     }
     // the fingers, as the hands are now (LEGENDSVR_FINGERS: hand tracking or the controllers' grip / trigger / touch)
@@ -1887,9 +2083,9 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
 #undef FLAG
         VLOG("ikcheck pose=%d name=%s side=%c reach=%.2f miss=%.1f out=%.1f rot=%.0f up=%+.1f fore=%+.1f stretch=%.1f@%d flex=%.0f "
              "bend=%.0f hum=%+.0f epoint=%.0f uroll=%+.0f esub=%.2f pro=%+.0f r2=%+.0f rh=%+.0f seg=%.0f wf=%+.0f wd=%+.0f ext=%.0f acr=%.0f elev=%.0f "
-             "elbow=%+.2f,%+.2f,%+.2f elat=%.1f torso=%.1f@%s gird=%.1f flags=%s\n", pi, name, sc, reach, miss, outcm, rot, ua * 100, fo * 100, worst[h] * 100,
+             "elbow=%+.2f,%+.2f,%+.2f elat=%.1f torso=%.1f@%s gird=%.1f apen=%.1f flags=%s\n", pi, name, sc, reach, miss, outcm, rot, ua * 100, fo * 100, worst[h] * 100,
              wb[h], flex, bside, hum, epoint, uroll, esub, pro, t2, th, seg, wf, wd, ext, acr, elev, dot(el, out), dot(el, up), dot(el, cf), elat, deep,
-             dk >= 0 ? pn[dk] : "-", g_ikt[h].gird, o ? fl : "-");
+             dk >= 0 ? pn[dk] : "-", g_ikt[h].gird, g_arm_pen[h] * 100, o ? fl : "-");
     }
     if (wother > 0.01f) VLOG("ikcheck pose=%d name=%s other stretch=%.1f@%d\n", pi, name, wother * 100, wob);
 }

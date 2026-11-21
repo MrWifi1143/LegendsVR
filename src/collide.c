@@ -1178,6 +1178,30 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
     return on || held;
 }
 
+// The shapes near a place (body.c's arms: the elbow and forearm kept out of them) - not the held body's: the hands hold it
+int vr_collide_caps_near(const float c[3], float rad, VrCapsule *out, int max) {
+    if (!g_on || max <= 0) return 0;
+    V3 p = at3(c);
+    int n = 0;
+    pthread_mutex_lock(&g_lock);
+    uint64_t pc = vr_present_count;
+    for (int bi = 0; bi < NBODY && n < max; bi++) {
+        const Body *b = &g_bodies[bi];
+        if (!b->sk || pc - b->present > 4 || !b->ncap || (g_hold.state != HOLD_NONE && b->sk == g_hold.sk)) continue;
+        if (p.x < b->lo.x - rad || p.y < b->lo.y - rad || p.z < b->lo.z - rad || p.x > b->hi.x + rad || p.y > b->hi.y + rad || p.z > b->hi.z + rad) continue;
+        for (int ci = 0; ci < b->ncap && n < max; ci++) {
+            const Cap *k = &b->cap[ci];
+            float r = k->r * fmaxf(k->k, 1) + rad;
+            if (seg_dist(p, k->a, k->b) > r) continue;
+            VrCapsule *o = &out[n++];
+            o->a[0] = k->a.x, o->a[1] = k->a.y, o->a[2] = k->a.z, o->b[0] = k->b.x, o->b[1] = k->b.y, o->b[2] = k->b.z;
+            o->e[0] = k->e.x, o->e[1] = k->e.y, o->e[2] = k->e.z, o->r = k->r, o->k = k->k, o->sk = b->sk;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
 // Tests (the pose sweep's at=): the nearest Pokemon's shapes' middle and half their size (world) - the made-up hands aim
 // at it where it is now, a wild one walking about included
 bool vr_collide_aim(float mid[3], float half[3]) {

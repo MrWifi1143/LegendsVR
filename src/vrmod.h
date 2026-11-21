@@ -308,6 +308,17 @@ bool vr_world_touch(int h, float n[3], float *depth);
 // the ground under a spot (world; body.c's planted feet): 1 known (its height, its normal), 0 asked (known in a frame or
 // two), -1 nothing there / off - asked once per spot, kept
 int vr_world_ground(const float p[3], float *gy, float n[3]);
+// The arms against the world and bodies: body.c's last posed arm (0 left, 1 right; world): its shoulder, elbow, wrist,
+// the elbow where it would be with nothing in the way (ef), the upper arm's and forearm's radii - world.c sweeps them
+// on the game thread and keeps the surfaces met near each arm (vr_world_arm_planes: a point on each and its normal,
+// world - body.c's swivel keeps the elbow and forearm out of them)
+typedef struct { bool ok; uint64_t present; float s[3], e[3], w[3], ef[3], ru, rf; } VrArmPose;
+bool vr_body_arm_pose(int arm, VrArmPose *out);
+int vr_world_arm_planes(int arm, float (*p)[3], float (*n)[3], int max);
+// collide.c: the shapes of the bodies near a place (world; not the one held) - capsules a..b, radius r, elliptic ones k
+// times wider along e (a torso)
+typedef struct { float a[3], b[3], e[3], r, k; uint64_t sk; } VrCapsule;
+int vr_collide_caps_near(const float c[3], float rad, VrCapsule *out, int max);
 // model.c: skinned meshes (collide.c): a .trmdl's first mesh's file name, a .trmsh's buffer's, every shape's
 // positions, joints (palette slots) and weights
 bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);

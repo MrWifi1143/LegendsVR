@@ -209,6 +209,23 @@ bool vr_world_cast(struct Cpu *c, const float a[3], const float b[3], float r, f
 static void probe(struct Cpu *c, V3 head, float sc, float yaw, V3 feet) {
     static int n;
     char line[1024];
+    if (g_probe == 4) {  // (a ring of rays at three heights over the feet, every 2 degrees, out to 20 m: what's around - a map; once)
+        for (int hi = 0; hi < 3; hi++) {
+            float hy = hi == 0 ? 0.4f : hi == 1 ? 0.9f : 1.6f;
+            V3 o = add(feet, v3(0, hy * sc, 0));
+            int k = snprintf(line, sizeof line, "world lidar %.1f m over %.2f %.2f %.2f:", hy, feet.x, feet.y, feet.z);
+            for (int d = 0; d < 180; d++) {
+                float an = (float)d * 0.0349066f;
+                Hit h;
+                if (cast(c, o, add(o, mul(v3(sinf(an), 0, cosf(an)), 20.0f * sc)), 0.001f * sc, g_mask, &h) != 1) continue;
+                k += snprintf(line + k, sizeof line - k, " %d:%.2f", d * 2, len(sub(h.p, o)) / sc);
+                if (k > (int)sizeof line - 40) { VLOG("%s\n", line); k = snprintf(line, sizeof line, "world lidar %.1f m (more):", hy); }
+            }
+            VLOG("%s\n", line);
+        }
+        g_probe = 0;
+        return;
+    }
     if (g_probe == 3) {  // (slopes and steps around: a test's spot to stand at)
         for (int i = -10; i <= 10; i++)
             for (int j = -10; j <= 10; j++) {
@@ -398,6 +415,103 @@ static void ground_service(struct Cpu *c, float sc) {
     }
 }
 
+// ---- the arms (body.c): the upper arm and the forearm as spheres swept along them - from the shoulder to the elbow
+// and from the wrist (both outside the world: the body, the hand's own stop) back to it - toward the elbow as drawn and
+// toward where it would be with nothing in the way (ef: so a surface that turned the elbow away is still met while it's
+// there - no flip-flop). What they meet is kept per arm as planes (a point, its normal: ARM_KEEP s since last met, while
+// the arm is near), which body.c's swivel keeps the elbow and forearm out of. Nothing near: a sphere ARM_CLEAR bigger over
+// each way once, then no query while the arm stays within ARM_CLEAR of it; an arm held still: none either.
+#define NPL 6
+#define ARM_CLEAR 0.06f  // (m)
+#define ARM_KEEP 0.6     // (s)
+typedef struct { V3 p, n; double t; } Plane;
+static struct {
+    Plane pl[NPL];
+    int n;
+    bool clr, last_ok;
+    V3 cs, ce, cw, cf;  // (the arm as it was found clear by ARM_CLEAR)
+    V3 ls, le, lw, lf;  // (... as last asked)
+} g_arm[2];
+static pthread_mutex_t g_plk = PTHREAD_MUTEX_INITIALIZER;
+static int g_arm_q, g_arm_hits;  // (queries for the arms, planes met - since the last log)
+static void add_plane(int a, V3 p, V3 n, double t, float sc) {
+    pthread_mutex_lock(&g_plk);
+    int k = -1, old = 0;
+    for (int i = 0; i < g_arm[a].n; i++) {
+        Plane *q = &g_arm[a].pl[i];
+        if (dot(q->n, n) > 0.95f && fabsf(dot(sub(p, q->p), n)) < 0.02f * sc && len(sub(p, q->p)) < 0.3f * sc) { k = i; break; }
+        if (q->t < g_arm[a].pl[old].t) old = i;
+    }
+    if (k < 0) k = g_arm[a].n < NPL ? g_arm[a].n++ : old;
+    g_arm[a].pl[k] = (Plane){p, n, t};
+    pthread_mutex_unlock(&g_plk);
+    g_arm_hits++;
+}
+int vr_world_arm_planes(int a, float (*p)[3], float (*n)[3], int max) {
+    if (a < 0 || a > 1 || !g_on || !g_ok) return 0;
+    pthread_mutex_lock(&g_plk);
+    int k = 0;
+    for (int i = 0; i < g_arm[a].n && k < max; i++, k++) {
+        const Plane *q = &g_arm[a].pl[i];
+        p[k][0] = q->p.x, p[k][1] = q->p.y, p[k][2] = q->p.z, n[k][0] = q->n.x, n[k][1] = q->n.y, n[k][2] = q->n.z;
+    }
+    pthread_mutex_unlock(&g_plk);
+    return k;
+}
+static bool near_all(V3 a, V3 b, V3 c, V3 d, V3 a0, V3 b0, V3 c0, V3 d0, float m) {
+    return len(sub(a, a0)) < m && len(sub(b, b0)) < m && len(sub(c, c0)) < m && len(sub(d, d0)) < m;
+}
+static void arm_service(struct Cpu *c, float sc, double t) {
+    for (int a = 0; a < 2; a++) {
+        VrArmPose ap;
+        bool ok = vr_body_arm_pose(a, &ap) && vr_present_count - ap.present < 4;
+        pthread_mutex_lock(&g_plk);
+        int k = 0;
+        for (int i = 0; i < g_arm[a].n; i++) {  // (old or far from the arm: dropped)
+            Plane *q = &g_arm[a].pl[i];
+            if (!ok || t - q->t > ARM_KEEP || len(sub(q->p, at3(ap.e))) > 0.8f * sc) continue;
+            g_arm[a].pl[k++] = *q;
+        }
+        g_arm[a].n = k;
+        pthread_mutex_unlock(&g_plk);
+        if (!ok) { g_arm[a].clr = g_arm[a].last_ok = false; continue; }
+        V3 S = at3(ap.s), E = at3(ap.e), W = at3(ap.w), F = at3(ap.ef);
+        if (g_arm[a].last_ok && near_all(S, E, W, F, g_arm[a].ls, g_arm[a].le, g_arm[a].lw, g_arm[a].lf, 0.01f * sc)) {
+            pthread_mutex_lock(&g_plk);  // (held still: what it met is still there)
+            for (int i = 0; i < g_arm[a].n; i++) g_arm[a].pl[i].t = t;
+            pthread_mutex_unlock(&g_plk);
+            continue;
+        }
+        if (g_arm[a].clr && near_all(S, E, W, F, g_arm[a].cs, g_arm[a].ce, g_arm[a].cw, g_arm[a].cf, ARM_CLEAR * sc)) continue;
+        Hit h;
+        bool two = len(sub(E, F)) > 0.03f * sc;
+        int r1 = cast(c, S, F, ap.ru + ARM_CLEAR * sc, g_mask, &h), r2 = r1 < 0 ? -1 : cast(c, W, F, ap.rf + ARM_CLEAR * sc, g_mask, &h);
+        int r3 = two && r2 >= 0 ? cast(c, S, E, ap.ru + ARM_CLEAR * sc, g_mask, &h) : 0, r4 = two && r3 >= 0 ? cast(c, W, E, ap.rf + ARM_CLEAR * sc, g_mask, &h) : 0;
+        g_arm_q += 2 + 2 * two;
+        if (r1 < 0 || r2 < 0 || r3 < 0 || r4 < 0) continue;  // (the world's step began: next frame)
+        if (g_trace) VLOG("world trace %llu arm %d: shoulder %.3f %.3f %.3f elbow %.3f %.3f %.3f wrist %.3f %.3f %.3f free elbow %.3f %.3f %.3f (r %.3f / %.3f): %d %d %d %d\n",
+                          (unsigned long long)vr_present_count, a, S.x, S.y, S.z, E.x, E.y, E.z, W.x, W.y, W.z, F.x, F.y, F.z, ap.ru, ap.rf, r1, r2, r3, r4);
+        g_arm[a].ls = S, g_arm[a].le = E, g_arm[a].lw = W, g_arm[a].lf = F, g_arm[a].last_ok = true;
+        if (!r1 && !r2 && !r3 && !r4) {
+            g_arm[a].clr = true, g_arm[a].cs = S, g_arm[a].ce = E, g_arm[a].cw = W, g_arm[a].cf = F;
+            continue;
+        }
+        g_arm[a].clr = false;
+        // (something within ARM_CLEAR: the arm's own spheres - what they meet kept)
+        const V3 from[4] = {S, W, S, W}, to[4] = {F, F, E, E};
+        const float rad[4] = {ap.ru, ap.rf, ap.ru, ap.rf};
+        for (int i = 0; i < (two ? 4 : 2); i++) {
+            int r = cast(c, from[i], to[i], rad[i], g_mask, &h);
+            g_arm_q++;
+            if (r < 0) break;
+            // (only a surface that faces the shoulder - the arm's root, always in the open: a ray started behind a wall (a
+            // wrist through it) meets its far side, facing away)
+            if (r == 1 && dot(sub(S, h.p), h.n) > 0.02f * sc) add_plane(a, h.p, h.n, t, sc);
+            if (g_trace && r == 1) VLOG("world trace arm %d sweep %d meets %.3f %.3f %.3f normal %+.2f %+.2f %+.2f (f %.2f)\n", a, i, h.p.x, h.p.y, h.p.z, h.n.x, h.n.y, h.n.z, h.f);
+        }
+    }
+}
+
 void vr_world_hands(struct Cpu *c, VrBody *b) {
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t last;
@@ -485,17 +599,20 @@ void vr_world_hands(struct Cpu *c, VrBody *b) {
             if (b->wrist_valid[hd]) for (int k = 0; k < 3; k++) b->wrist[hd][k] += (&s.x)[k];
         }
     }
+    if (!busy) arm_service(c, sc, t);
     double dt = now_s() - t0;
     g_hands_cost += dt, g_hands_n++;
     if (dt > g_hands_max) g_hands_max = dt;
     if (g_log && vr_present_count % (uint64_t)g_log == 0) {
         int n = g_hands_n ? g_hands_n : 1;
         VLOG("world: present %llu - hands %s / %s (%.3f / %.3f m in), %.1f queries a frame, %.1f us a frame (max %.1f; the longest query %.1f us, %d over "
-             "0.2 ms), %d frames in the world's step (no queries; %d queries not asked), %d for the feet, %d steps %.2f ms (max %.2f), %d let go\n",
+             "0.2 ms), %d frames in the world's step (no queries; %d queries not asked), %d for the feet, %d steps %.2f ms (max %.2f), %d let go; "
+             "arms: %d queries, %d surfaces met, planes kept %d / %d\n",
              (unsigned long long)vr_present_count, g_h[0].mode == W_TOUCH ? "touch" : g_h[0].mode == W_LOST ? "lost" : "free",
              g_h[1].mode == W_TOUCH ? "touch" : g_h[1].mode == W_LOST ? "lost" : "free", g_h[0].depth, g_h[1].depth,
              (double)g_ncast / n, g_hands_cost / n * 1e6, g_hands_max * 1e6, g_cast_max * 1e6, g_nslow, g_busy_frames, g_nbusy, g_gr_n,
-             g_nstep, g_nstep ? g_step_t / g_nstep * 1e3 : 0, g_step_max * 1e3, g_lost_n);
+             g_nstep, g_nstep ? g_step_t / g_nstep * 1e3 : 0, g_step_max * 1e3, g_lost_n, g_arm_q, g_arm_hits, g_arm[0].n, g_arm[1].n);
+        g_arm_q = g_arm_hits = 0;
         g_hands_cost = g_hands_max = 0, g_hands_n = 0, g_ncast = 0, g_cost = 0, g_cast_max = 0, g_nslow = 0, g_busy_frames = 0, g_nbusy = 0, g_gr_n = 0;
         g_step_t = g_step_max = 0, g_nstep = 0;
     }
