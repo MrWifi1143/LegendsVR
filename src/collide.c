@@ -807,7 +807,19 @@ static float lift_max(float kg) {  // (meters: 0.5 at 15 kg, 0.05 at 60, nothing
 #define GRIP_OFF 0.35f  // (held: let go only below this)
 #define DOWN_SPEED 1.0f  // (m/s: let go, it's lowered to its ground)
 #define GLAD_EVERY 2.6   // (held up with both hands: its glad motion again this often, the cry every other time)
-enum { HOLD_NONE, HOLD_ON, HOLD_DOWN };
+enum { HOLD_NONE, HOLD_ON, HOLD_DOWN, HOLD_TOSS };
+// Weight in the hands: the held body follows where the hands hold it through a critically damped spring - stiff for a light
+// one (6 kg: 40 rad/s, 25 ms behind, 6 mm of sag), softer the heavier (Gardevoir's 48 kg: 14 rad/s, 70 ms, 5 cm) - and the
+// drawn hands follow the body, not the controllers: they show its lag, its sag and where its weight or the world stops it.
+// Let go moving (faster than TOSS_MIN), it flies from the hands with their velocity (at most TOSS_SMALL / TOSS_MEDIUM)
+// on a short arc and lands where the world's ground is (world.c's queries: never through a wall or the ground), then the
+// game has it again; let go still, it's lowered to the ground under it.
+#define SPRING_W(kg) fminf(fmaxf(40.0f * sqrtf(6.0f / fmaxf((kg), 1.0f)), 8.0f), 45.0f)
+#define GRAVITY 9.8f
+#define TOSS_MIN 0.6f     // (m/s: let go slower - set down)
+#define TOSS_SMALL 3.0f   // (m/s: the fastest toss of a small one (one hand))
+#define TOSS_MEDIUM 1.5f  // (... of a medium one (both hands))
+#define TOSS_UP 2.0f      // (m/s: the most of it upward)
 typedef struct {
     volatile int state;
     int hands;              // (1 left, 2 right, 3 both)
@@ -819,6 +831,19 @@ typedef struct {
     V3 off, face;           // (its place from the hands and its facing, in the view's frame (yaw) as taken)
     volatile float tgt[3], fwd[3];  // (where it is to be now (world) and its facing - the game side reads them)
     float dy;               // (the hands held back by its weight / the ground this frame: world y)
+    V3 x, v;                // (the body's place (its root, world) and velocity: the spring after the hands' target)
+    double sp_t;
+    uint64_t sp_present;
+    float omega, sag;
+    V3 dv;                  // (the drawn hands moved by this (world): where the body is against where the controllers hold it)
+    V3 tv, toss0;           // (tossed: its velocity, where it was let go)
+    V3 vh[8]; double vt[8]; int vk;  // (its velocity the last few presents: a toss takes the fastest of the last 0.12 s - a
+                                     // hand opens as the swing ends)
+    float rad, hgt;         // (its size, m: the spheres the world's queries sweep - its width's half, its height)
+    V3 wprev;               // (its root where the world let it be last (the game side))
+    float gw;               // (the world's ground under it (the game side); gw_t: when found, 0 never)
+    double gw_t, toss_t;
+    int bumps;
     double t0, last, next_glad;
     int glads;
     // the game side (its thread)
@@ -897,15 +922,33 @@ uint64_t vr_collide_mask(uint64_t buttons) {
 }
 
 // the hold's target from the hands (g_lock held): where it's carried, as far up as its weight lets it
+static float hold_ground(const Hold *H) {  // (its ground: the world's under it when known, else as the player's feet moved)
+    return H->gw_t > 0 && now_s() - H->gw_t < 0.5 ? H->gw : H->ground0 + (g_player[1] - H->feet0);
+}
+// a critically damped spring, exactly over dt: x after target T at w rad/s, v its velocity
+static void spring(V3 *x, V3 *v, V3 T, float w, float dt) {
+    V3 y = sub(*x, T), k = add(*v, mul(y, w));
+    float e = expf(-w * dt);
+    *x = add(T, mul(add(y, mul(k, dt)), e));
+    *v = mul(sub(*v, mul(k, w * dt)), e);
+}
 static void hold_target(Hold *H) {
     V3 a = H->hands == 3 ? mul(add(g_hp[0], g_hp[1]), 0.5f) : g_hp[H->hands == 2];
     float yaw = g_pyaw;
-    V3 t = add(a, roty(H->off, yaw)), f = roty(H->face, yaw);
-    float ground = H->ground0 + (g_player[1] - H->feet0), want = t.y;
+    V3 t = add(a, roty(H->off, yaw)), f = roty(H->face, yaw), want = t;
+    float ground = hold_ground(H);
     if (t.y < ground) t.y = ground;
     if (H->lift >= 0 && t.y > ground + H->lift) t.y = ground + H->lift;
-    H->dy = t.y - want;
-    H->tgt[0] = t.x, H->tgt[1] = t.y, H->tgt[2] = t.z, H->fwd[0] = f.x, H->fwd[1] = 0, H->fwd[2] = f.z;
+    if (H->sp_present != vr_present_count) {  // (the body's spring, a step a present)
+        double now = now_s();
+        float dt = H->sp_t > 0 ? (float)fmin(now - H->sp_t, 0.05) : 0;
+        H->sp_t = now, H->sp_present = vr_present_count;
+        if (dt > 0) spring(&H->x, &H->v, sub(t, v3(0, H->sag, 0)), H->omega, dt);
+        H->vk = (H->vk + 1) % 8, H->vh[H->vk] = H->v, H->vt[H->vk] = now;
+        if (H->x.y < ground) H->x.y = ground, H->v.y = fmaxf(H->v.y, 0);
+    }
+    H->dv = sub(H->x, want), H->dy = H->dv.y;
+    H->tgt[0] = H->x.x, H->tgt[1] = H->x.y, H->tgt[2] = H->x.z, H->fwd[0] = f.x, H->fwd[1] = 0, H->fwd[2] = f.z;
 }
 // One posed hand (vr_collide_hand, both locks held): a squeeze on a body takes hold of it - or doesn't, too heavy; holding,
 // letting go lowers it to the ground; the hands holding it shifted by what its weight / the ground keeps them from
@@ -915,12 +958,24 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
     float gr = g_grip[h];
     if (H->state == HOLD_ON && (H->hands >> h & 1)) {
         if (gr < GRIP_OFF || !g_hold_can) {
-            H->state = HOLD_DOWN, H->last = t;
-            VLOG("hold: hand %d let go of #%d after %.1f s - lowered to its ground\n", h, H->species, t - H->t0);
+            // (let go moving: a toss, with the hands' velocity - capped; else set down)
+            V3 v = H->v;
+            for (int k = 0; k < 8; k++) if (t - H->vt[k] < 0.12 && len(H->vh[k]) > len(v)) v = H->vh[k];
+            float sp = len(v), cap = H->lift < 0 ? TOSS_SMALL : TOSS_MEDIUM;
+            if (g_hold_can && sp > TOSS_MIN) {
+                if (sp > cap) v = mul(v, cap / sp);
+                if (v.y > TOSS_UP) v.y = TOSS_UP;
+                H->tv = v, H->toss0 = H->x, H->state = HOLD_TOSS, H->toss_t = t, H->bumps = 0;
+                VLOG("hold: hand %d tosses #%d after %.1f s - %.2f m/s (%.2f %.2f %.2f; the hands' %.2f)\n", h, H->species, t - H->t0, len(v), v.x, v.y, v.z, sp);
+            } else {
+                H->state = HOLD_DOWN;
+                VLOG("hold: hand %d let go of #%d after %.1f s (%.2f m/s) - lowered to its ground\n", h, H->species, t - H->t0, sp);
+            }
+            H->last = t;
             return;
         }
         hold_target(H), H->last = t;
-        s->y += H->dy;
+        *s = add(*s, H->dv);  // (the hand where the body it holds is: its lag, its sag, its weight and the world)
         return;
     }
     weights_load();
@@ -971,6 +1026,13 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
     V3 a = both ? mul(add(g_hp[0], g_hp[1]), 0.5f) : g_hp[h];
     H->off = roty(sub(pb->root, a), -g_pyaw), H->face = roty(pb->fwd, -g_pyaw);
     H->t0 = H->last = t, H->next_glad = t + (both ? 0.6 : 0);
+    H->x = H->wprev = pb->root, H->v = v3(0, 0, 0), H->sp_t = 0, H->sp_present = 0;
+    memset(H->vh, 0, sizeof H->vh), memset(H->vt, 0, sizeof H->vt);
+    H->omega = SPRING_W(kg), H->sag = GRAVITY / (H->omega * H->omega);
+    {   // (its size for the world's queries: half its narrower width, its height - from its shapes' bounds)
+        V3 e = sub(pb->hi, pb->lo);
+        H->rad = fminf(fmaxf(0.5f * fminf(e.x, e.z), 0.08f), 0.35f), H->hgt = fmaxf(e.y, 2 * H->rad);
+    }
     hold_target(H);
     H->state = HOLD_ON, g_held_sk = H->sk;
     vr_haptic(h, 0.45f, 0.1f);
@@ -1131,6 +1193,24 @@ bool vr_collide_aim(float mid[3], float half[3]) {
         if (d < bd) bd = d, best = b;
     }
     if (best) for (int k = 0; k < 3; k++) mid[k] = 0.5f * ((&best->lo.x)[k] + (&best->hi.x)[k]), half[k] = 0.5f * ((&best->hi.x)[k] - (&best->lo.x)[k]);
+    static float trunk = -1;  // (LEGENDSVR_TEST_AIM_TRUNK=<height share>: its trunk there - the thickest of its shapes at that height,
+    // near its middle: the middle of that shape's axis there, half its size the shape's radius (a wide dress, a tail, raised
+    // arms make the bounds no use for where its sides are)
+    if (trunk < 0) trunk = getenv("LEGENDSVR_TEST_AIM_TRUNK") ? (float)atof(getenv("LEGENDSVR_TEST_AIM_TRUNK")) : 0;
+    if (best && trunk > 0) {
+        float y = best->lo.y + trunk * (best->hi.y - best->lo.y), br = 0;
+        V3 c = v3(mid[0], mid[1], mid[2]);
+        for (int i = 0; i < best->ncap; i++) {
+            const Cap *k = &best->cap[i];
+            float y0 = fminf(k->a.y, k->b.y), y1 = fmaxf(k->a.y, k->b.y);
+            if (y < y0 - k->r || y > y1 + k->r || k->r <= br) continue;
+            float u = fabsf(k->b.y - k->a.y) > 1e-4f ? fminf(fmaxf((y - k->a.y) / (k->b.y - k->a.y), 0), 1) : 0.5f;
+            V3 p = add(k->a, mul(sub(k->b, k->a), u));
+            if (len(v3(p.x - c.x, 0, p.z - c.z)) > 0.3f * (best->hi.y - best->lo.y)) continue;
+            br = k->r, mid[0] = p.x, mid[1] = y, mid[2] = p.z;
+        }
+        if (br > 0) half[0] = half[1] = half[2] = br;
+    }
     pthread_mutex_unlock(&g_lock);
     return best != NULL;
 }
@@ -1500,7 +1580,7 @@ static void pres_away(Hold *H, const uint64_t *recs, const uint64_t *ids, int n)
 static void hold_game_end(struct Cpu *c, Hold *H, const char *why) {  // (the Pokemon its own again)
     if (H->game_on) {
         if (!g_za && H->cc && rd64(H->cc) == PLA_POKE_CC_VT) {
-            float y = H->ground0 + (g_player[1] - H->feet0);
+            float y = hold_ground(H);
             g_warp[0] = H->tgt[0], g_warp[1] = fmaxf(fminf(H->tgt[1], y + 0.05f), y), g_warp[2] = H->tgt[2], g_warp[3] = 0;
             float yaw = atan2f(H->fwd[0], H->fwd[2]);
             g_warp[4] = 0, g_warp[5] = sinf(yaw * 0.5f), g_warp[6] = 0, g_warp[7] = cosf(yaw * 0.5f);
@@ -1530,15 +1610,74 @@ static void hold_step1(struct Cpu *c) {
     bool paused = H->game_t > 0 && t - H->game_t > 0.5;  // (the scene camera not updated for half a second: the game's menu, a load)
     H->game_t = t;
     if (paused) { hold_game_end(c, H, "the game was paused - a menu, a load"); return; }
+    // the world (world.c - the game's own queries, here on its thread): the ground under it, and its way from where the
+    // world let it be to where the hands want it - its spheres (its feet's and, for a tall one, its head's) stopped at the
+    // first surface; tossed, its flight
+    {
+        V3 at = v3(H->tgt[0], H->tgt[1], H->tgt[2]);
+        float up[3] = {at.x, at.y + 0.8f, at.z}, dn[3] = {at.x, at.y - 3.0f, at.z}, gp[3], gn[3];
+        if (vr_world_cast(c, up, dn, 0.05f, gp, gn, NULL)) H->gw = gp[1] - 0.05f, H->gw_t = t;
+        if (H->state == HOLD_TOSS) {
+            V3 p0 = H->wprev, p1 = add(p0, mul(H->tv, (float)dt));
+            H->tv.y -= GRAVITY * (float)dt;
+            bool land = false;
+            float a[3] = {p0.x, p0.y + H->rad, p0.z}, b2[3] = {p1.x, p1.y + H->rad, p1.z}, hp[3], hn[3], hf;
+            if (dt > 0 && vr_world_cast(c, a, b2, H->rad, hp, hn, &hf)) {
+                p1 = v3(hp[0], hp[1] - H->rad, hp[2]);
+                V3 n = v3(hn[0], hn[1], hn[2]);
+                if (n.y > 0.55f) land = true;  // (ground: it lands)
+                else H->tv = sub(H->tv, mul(n, 1.3f * dot(H->tv, n))), H->bumps++;  // (a wall: off it, slower)
+            }
+            float g = hold_ground(H);
+            if (p1.y <= g) p1.y = g, land = true;
+            if (t - H->toss_t > 3.0 || H->bumps > 4) land = true;
+            pthread_mutex_lock(&g_lock);
+            H->x = H->wprev = p1, H->v = H->tv;
+            H->tgt[0] = p1.x, H->tgt[1] = p1.y, H->tgt[2] = p1.z;
+            pthread_mutex_unlock(&g_lock);
+            if (land) {
+                VLOG("hold: #%d tossed - landed after %.2f s at %.2f %.2f %.2f (%.2f m from where it was let go, %d bumps)\n", H->species,
+                     t - H->toss_t, p1.x, p1.y, p1.z, len(sub(p1, H->toss0)), H->bumps);
+                H->state = HOLD_DOWN;  // (lowered the last bit to the ground under it, then the game's)
+            }
+        } else if (H->state == HOLD_ON) {
+            V3 p0 = H->wprev, d = sub(at, p0);
+            float best = 1.0f;
+            V3 bn = v3(0, 0, 0);
+            int ns = H->hgt > 3 * H->rad ? 2 : 1;
+            for (int k = 0; k < ns && len(d) > 1e-4f; k++) {
+                float off = k ? H->hgt - H->rad : H->rad, a[3] = {p0.x, p0.y + off, p0.z}, b2[3] = {at.x, at.y + off, at.z}, hp[3], hn[3], hf;
+                if (vr_world_cast(c, a, b2, H->rad, hp, hn, &hf) && dot(d, v3(hn[0], hn[1], hn[2])) < 0 && hf < best) best = hf, bn = v3(hn[0], hn[1], hn[2]);
+            }
+            V3 p1 = at;
+            if (best < 1.0f) {  // (stopped at the surface; the rest of the way along it)
+                V3 rest = mul(d, 1.0f - best);
+                p1 = add(add(p0, mul(d, fmaxf(best - 0.002f / fmaxf(len(d), 1e-3f), 0))), sub(rest, mul(bn, dot(rest, bn))));
+                static double said;
+                if (g_log && t - said > 1.0) said = t, VLOG("hold: #%d meets the world (normal %+.2f %+.2f %+.2f) - held %.3f m short of the hands\n",
+                                                          H->species, bn.x, bn.y, bn.z, len(sub(at, p1)));
+                pthread_mutex_lock(&g_lock);
+                H->x = p1, H->v = sub(H->v, mul(bn, fminf(dot(H->v, bn), 0)));
+                H->tgt[0] = p1.x, H->tgt[1] = p1.y, H->tgt[2] = p1.z;
+                pthread_mutex_unlock(&g_lock);
+            }
+            H->wprev = p1;
+        } else H->wprev = at;
+    }
     pthread_mutex_lock(&g_lock);
     const Body *b = NULL;
     for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == H->sk) b = &g_bodies[i];
-    bool gone = !b || vr_present_count - b->present > 30, battle = g_za && in_battle(b);
-    float ground = H->ground0 + (g_player[1] - H->feet0);
+    // (its skeleton not posed for 30 presents: gone - an area change; unless what moves it is still there: a held body out
+    // of the camera's view isn't drawn, so not posed - held behind the back, the outside views of a test)
+    bool mover = H->game_on && (g_za ? (H->proxy ? rd64(H->proxy) == ZA_PROXY_VT : H->node && rd64(H->node) == 0x7003be0d28ull)
+                                     : H->cc && rd64(H->cc) == PLA_POKE_CC_VT);
+    bool gone = mover ? b && vr_present_count - b->present > 600 : !b || vr_present_count - b->present > 30, battle = g_za && b && in_battle(b);
+    float ground = hold_ground(H);
     V3 me = v3(g_player[0], g_player[1], g_player[2]), at = v3(H->tgt[0], H->tgt[1], H->tgt[2]);
     if (H->state == HOLD_ON && t - H->last > 1.0) H->state = HOLD_DOWN, VLOG("hold: the hands not posed for %.2f s - #%d lowered\n", t - H->last, H->species);
     if (H->state == HOLD_DOWN) {
         H->tgt[1] = at.y = fmaxf(at.y - DOWN_SPEED * (float)dt, ground);
+        H->x = H->wprev = at;
         if (at.y <= ground + 0.02f) { pthread_mutex_unlock(&g_lock); hold_game_end(c, H, "on its ground"); return; }
     }
     pthread_mutex_unlock(&g_lock);
@@ -1853,10 +1992,10 @@ void vr_collide_frame(uint64_t present) {
     if (g_hold.state != HOLD_NONE) {
         const Body *hb = NULL;
         for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == g_hold.sk) hb = &g_bodies[i];
-        float ground = g_hold.ground0 + (g_player[1] - g_hold.feet0);
-        VLOG("hold: %s #%d (hands %d) - to %.3f %.3f %.3f (%.3f over its ground, the hands held back %.3f), its body at %.3f %.3f %.3f (%.3f off)\n",
-             g_hold.state == HOLD_ON ? "holding" : "lowering", g_hold.species, g_hold.hands, g_hold.tgt[0], g_hold.tgt[1], g_hold.tgt[2], g_hold.tgt[1] - ground,
-             g_hold.dy, hb ? hb->root.x : 0, hb ? hb->root.y : 0, hb ? hb->root.z : 0,
+        float ground = hold_ground(&g_hold);
+        VLOG("hold: %s #%d (hands %d) - to %.3f %.3f %.3f (%.3f over its ground, the hands moved %.3f %.3f %.3f by it), its body at %.3f %.3f %.3f (%.3f off)\n",
+             g_hold.state == HOLD_ON ? "holding" : g_hold.state == HOLD_TOSS ? "tossed" : "lowering", g_hold.species, g_hold.hands, g_hold.tgt[0], g_hold.tgt[1],
+             g_hold.tgt[2], g_hold.tgt[1] - ground, g_hold.dv.x, g_hold.dv.y, g_hold.dv.z, hb ? hb->root.x : 0, hb ? hb->root.y : 0, hb ? hb->root.z : 0,
              hb ? len(sub(hb->root, v3(g_hold.tgt[0], g_hold.tgt[1], g_hold.tgt[2]))) : -1);
     }
     if (g_za && g_pstep_n)
