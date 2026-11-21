@@ -367,6 +367,7 @@ static int body_seen(struct Cpu *c, uint64_t addr) {
     uint64_t cam = g_main;
     if (!cam) return 0;
     if (o == g_body) g_body_step = vr_present_count;
+    else vr_collide_body(o);  // (a body held in the hands (collide.c): put where they hold it)
     if (frame != vr_present_count) frame = vr_present_count, body_choose(cam), best = 2.0f * 2.0f;  // (within 2 m)
     float d = target_dist2(o, cam);
     if (d < best) best = d, g_cand = o;
@@ -426,7 +427,8 @@ static void cull_set(uint64_t self, V3 eye, V3 X, V3 Y, V3 Z) {
 // a hand "-" (no controller) or "x y z yaw pitch roll": the grip from your eyes (meters: +x right, +y up, -z ahead) and
 // its turn (degrees: yaw left, pitch up, roll about where it points - identity: pointing ahead, the palm facing in);
 // the head's turn in degrees (the roll: + tips it to the left), the lean and the crouch in meters, and optionally m=<n>:
-// the hands glide in a straight line from the pose before over its first n presents (a punch, a slow touch). Each pose is held LEGENDSVR_TEST_POSE_SETTLE presents
+// the hands glide in a straight line from the pose before over its first n presents (a punch, a slow touch), g=<l|r|lr>:
+// those hands' grips squeezed through it (picking up). Each pose is held LEGENDSVR_TEST_POSE_SETTLE presents
 // (default 24; body.c checks the posed skeleton at its end: LEGENDSVR_TEST_POSES's "ikcheck" lines), then shown from
 // each view of LEGENDSVR_TEST_POSE_VIEWS (default eye,front,left,right,back,above) LEGENDSVR_TEST_POSE_HOLD presents
 // each (default 16), the headset's eye 0 written in each to legendsvr_pose_<pose>_<view>.ppm (draw.c). The
@@ -440,6 +442,7 @@ typedef struct {
     float p[2][3], e[2][3];  // (the grips' places and turns: yaw, pitch, roll)
     float pitch, yaw, lean[2], crouch, roll;
     int move;  // (m=<presents> at the line's end: the hands glide there from the pose before over that many - its speed)
+    float grip[2];  // (g=<l|r|lr>: those hands' grips squeezed through the pose - collide.c's picking up)
 } SweepPose;
 static struct {
     int n, settle, hold, nview, view[SV_N];
@@ -478,8 +481,10 @@ static void sweep_load(const char *spec) {
         if (!ok || k + 5 > nt) { VLOG("pose sweep: line for %s not understood\n", t[0]); continue; }
         sp->pitch = (float)atof(t[k]), sp->yaw = (float)atof(t[k + 1]);
         sp->lean[0] = (float)atof(t[k + 2]), sp->lean[1] = (float)atof(t[k + 3]), sp->crouch = (float)atof(t[k + 4]);
-        sp->roll = k + 5 < nt && strncmp(t[k + 5], "m=", 2) ? (float)atof(t[k + 5]) : 0;
+        sp->roll = k + 5 < nt && strncmp(t[k + 5], "m=", 2) && strncmp(t[k + 5], "g=", 2) ? (float)atof(t[k + 5]) : 0;
         for (int j = k + 5; j < nt; j++) if (!strncmp(t[j], "m=", 2)) sp->move = atoi(t[j] + 2);
+        for (int j = k + 5; j < nt; j++)
+            if (!strncmp(t[j], "g=", 2)) sp->grip[0] = strchr(t[j] + 2, 'l') ? 1.0f : 0.0f, sp->grip[1] = strchr(t[j] + 2, 'r') ? 1.0f : 0.0f;
         g_sw.n++;
     }
     fclose(f);
@@ -806,6 +811,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     float u = sp->move > 0 && pp && pp->hand[h] && sw_off < sp->move ? (float)sw_off / (float)sp->move : 1.0f;
                     for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hp[i] + (u < 1 ? pp->p[h][i] + (sp->p[h][i] - pp->p[h][i]) * u : sp->p[h][i]);
                     euler_q(sp->e[h], hv.hand[h].q);
+                    hv.fingers[h].grip = sp->grip[h];
                 }
                 if (hv.fingers[h].wrist_valid) memcpy(hv.fingers[h].wrist.p, hv.hand[h].p, 12);  // (LEGENDSVR_TEST_TRACK: put there)
                 if (getenv("LEGENDSVR_TEST_ONEHAND") && atoi(getenv("LEGENDSVR_TEST_ONEHAND")) != h) hv.hand_valid[h] = false;  // (only that one)
@@ -925,6 +931,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             for (int k = 0; k < 3; k++) b.hand_rot[h][k * 3] = ax[k].x, b.hand_rot[h][k * 3 + 1] = ax[k].y, b.hand_rot[h][k * 3 + 2] = ax[k].z;
         }
         vr_body_set(&b);
+        {   // (the grips for picking up (collide.c): none while the menu has the controllers, in an event or a battle, or
+            // out of first person)
+            float g[2] = {hv.fingers[0].grip, hv.fingers[1].grip};
+            vr_collide_input(g, b.yaw, first && b.valid && !in_event() && !vr_menu_is_open());
+        }
         {   // the belt (throw.c): the hands, their velocity, the grips - world units
             static struct timespec last;
             struct timespec now;

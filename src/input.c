@@ -442,6 +442,7 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrViews *v
     }
     if (!(m & VR_MENU_TAKES)) {
         b &= ~vr_throw_mask();     // (a grip at the belt isn't the game's L / R)
+        b &= ~vr_collide_mask();   // (nor one on a body - taking hold of it, or holding it up)
         b |= vr_throw_buttons();  // (the belt's presses: the wheel, the throw)
     }
     for (int h = 0; h < 2; h++) {  // (buzzes asked for since the last poll)

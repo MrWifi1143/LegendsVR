@@ -289,6 +289,12 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
 bool vr_collide_contact(int h, VrContact *out);
 void vr_collide_frame(uint64_t present);
 void vr_collide_game(struct Cpu *c);  // (camera.c, a game thread: petting / punching reactions run)
+// picking up: the grips (0..1), the view's yaw (VrBody's) and whether a hold may begin / go on (first person, no menu,
+// no event or battle) - camera.c, each scene camera update; Z-A's character bodies as the physics steps them (camera.c's
+// body hook: a held one is put where the hands hold it); the game's L / R kept from it while a hand takes hold (input.c)
+void vr_collide_input(const float grip[2], float yaw, bool can);
+void vr_collide_body(uint64_t body);
+uint64_t vr_collide_mask(void);
 // model.c: skinned meshes (collide.c): a .trmdl's first mesh's file name, a .trmsh's buffer's, every shape's
 // positions, joints (palette slots) and weights
 bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);

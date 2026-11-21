@@ -44,6 +44,15 @@
 // - Arceus Pokémon: damage01_bool + damage01_trigger, the bool off 0.5 s later (damage/00500_damage01_start ..);
 // - Arceus people: their upper body's head shake (add_one_action_int 2 + add_one_action_trigger: npc_upperbody_add
 //   07002_no01 - the layer every person's set shares).
+// Picking up: a squeeze of the grip with the hand on a Pokemon takes hold of it - by its weight (the game's personal
+// tables, below): a small one (up to 15 kg: Pikachu) follows that hand, held where it was taken (its place from the hand
+// kept, turned as the view turns); a medium one (up to 70 kg: Gardevoir) only with both hands on either side of its trunk,
+// and only so high - the lighter the higher (lift_max: 0.5 m at 15 kg, 0.05 m at 60) - the hands held back where it
+// stops, its glad motion and cry now and then while it's up; heavier ones and people don't budge (a buzz, a Pokemon's
+// cry). While held the hands aren't pushed by it, it's moved where they hold it each frame by the game's own physics
+// (below: hold_step / vr_collide_body), its walking stopped; let go (or the hands lost, a menu, an event, a battle, out
+// of first person, the player far, its body gone), it's lowered to its ground at 1 m/s and left to the game again. The
+// game's L / R (the grips on Touch / Index) aren't sent while a hand is on a body or holding one.
 // Cries, the game's own calls: Z-A Title/PokeVoice/PlayPokeVoice3D's 0x7000ad029c(&position, species, form, voice type,
 // 0) - PLAY_PV_<species> with its FORM and PV switches (voice types, read from the game: 0 INDEX 1 SAD 2 ANGER 3 ATK 4 SPATK
 // 5..7 GLAD1..3 8..11 EX1..4 12 ENV) - a pet GLAD1, a punch ANGER; Arceus SoundCommand.PlayPokeVoice2d's 0x7000f91160(
@@ -174,8 +183,11 @@ typedef struct {
     double next_pet;       // (no petting reaction before then)
     double next_punch;     // (no punch reaction before then)
     int form;
+    V3 fwd;                // (world: which way it faces, level)
+    double next_heavy;     // (a grip on it too heavy to lift: its cry not again before then)
 } Body;
 static Body g_bodies[NBODY];
+static volatile uint64_t g_held_sk;  // (the body held in the hands (picking up, below): kept however close it comes)
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile float g_player[3];
 static volatile uint64_t g_player_present;
@@ -205,7 +217,7 @@ static Contact g_ct[2];
 static pthread_mutex_t g_ct_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // ---- reactions waiting for a game thread (vr_collide_game)
-enum { R_PET, R_PUNCH };
+enum { R_PET, R_PUNCH, R_GLAD, R_HEAVY };  // (glad: the motion without the cry; heavy: the cry only)
 typedef struct { uint64_t owner, sk; int species, form, what, kind; V3 at; double t; } React;
 static React g_rq[8];
 static int g_nrq;
@@ -543,7 +555,7 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
     int bi = -1;
     for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == sk) bi = i;
     // (out of arm's reach - or at the player's own place: the ride Pokémon, something carried)
-    if (in->kind == K_NONE || dh - reach > 1.6f || dh < 0.35f) {
+    if (in->kind == K_NONE || dh - reach > 1.6f || (dh < 0.35f && sk != g_held_sk)) {
         if (bi >= 0) g_bodies[bi].sk = 0;
         pthread_mutex_unlock(&g_lock);
         return;
@@ -552,6 +564,7 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
     if (fresh) bi = body_slot(sk, present), memset(&g_bodies[bi], 0, sizeof g_bodies[bi]);
     Body *b = &g_bodies[bi];
     b->sk = sk, b->present = present, b->info = ii, b->root = root, b->scale = sc, b->ncap = 0;
+    b->fwd = norm(v3(wm[8], 0, wm[10]));
     if (owner && owner != b->checked) b->owner = owner, owner_read(b, in);
     if (b->name[0] && !strcmp(b->name, "Player")) { b->sk = 0; pthread_mutex_unlock(&g_lock); return; }
     if (!g_za && b->owner && !b->species && in->kind != K_HUMAN) {  // (Arceus: its species, once the game has said)
@@ -652,6 +665,200 @@ static float cap_out(const Cap *c, V3 p, float pr, V3 *out, V3 *nrm) {
     return r - l;
 }
 
+// ---- picking up (see the top): what a species weighs - the game's own personal tables, read once
+// Z-A: avalon/data/personal_array.bin (a FlatBuffer: the root's field 0 a vector of tables whose field 0 is a struct
+// {u16 species, u16 form, u16, u8, u8, u16 height cm, u16 weight hg}); Arceus: bin/pml/personal/personal_data_total.perbin
+// (fields 0 species, 1 form, 20 height cm, 21 weight hg). Checked against the Pokedex: Pikachu 6.0 kg, Gardevoir 48.4,
+// Lucario 54.0, Snorlax 460.0 in both.
+#define ZA_PERSONAL "avalon/data/personal_array.bin"
+#define PLA_PERSONAL "bin/pml/personal/personal_data_total.perbin"
+#define NSPECIES 1100
+#define NFORM 32
+static uint16_t g_wt[NSPECIES][NFORM];  // (hectograms; 0 not known)
+static volatile int g_wt_state;         // (0 not read yet, 1 read, -1 not to be had)
+static size_t fb_at(const uint8_t *b, size_t n, size_t t, int f) {  // (a table's field f: where it is, 0 absent)
+    if (t + 4 > n) return 0;
+    int32_t so;
+    memcpy(&so, b + t, 4);
+    size_t vt = (size_t)((int64_t)t - so);
+    uint16_t vs = 0, fo = 0;
+    if (vt + 4 > n) return 0;
+    memcpy(&vs, b + vt, 2);
+    if ((size_t)(4 + 2 * f + 2) > vs || vt + 4 + 2 * (size_t)f + 2 > n) return 0;
+    memcpy(&fo, b + vt + 4 + 2 * f, 2);
+    return fo && t + fo < n ? t + fo : 0;
+}
+static uint32_t fb_u(const uint8_t *b, size_t n, size_t at, int sz) {
+    uint32_t v = 0;
+    if (at && at + (size_t)sz <= n) memcpy(&v, b + at, (size_t)sz);
+    return v;
+}
+static void weights_load(void) {  // (any thread; Z-A's file comes through romfs.c - read on a game thread, a frame or more later)
+    if (g_wt_state) return;
+    size_t n = 0;
+    uint8_t *own = NULL;
+    const uint8_t *b = g_za ? vr_romfs_get(ZA_PERSONAL, &n) : (own = vr_game_file(PLA_PERSONAL, &n));
+    if (!b) {
+        if (!g_za || vr_romfs_failed(ZA_PERSONAL)) g_wt_state = -1, VLOG("hold: no %s - nothing is lifted\n", g_za ? ZA_PERSONAL : PLA_PERSONAL);
+        return;
+    }
+    size_t root = n >= 4 ? (size_t)(b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24) : 0, vf = fb_at(b, n, root, 0), v = vf ? vf + fb_u(b, n, vf, 4) : 0;
+    uint32_t cnt = v ? fb_u(b, n, v, 4) : 0, got = 0;
+    for (uint32_t i = 0; i < cnt && v + 8 + (size_t)i * 4 <= n; i++) {
+        size_t e = v + 4 + (size_t)i * 4 + fb_u(b, n, v + 4 + (size_t)i * 4, 4);
+        uint32_t sp, fm, w;
+        if (g_za) {
+            size_t st = fb_at(b, n, e, 0);
+            sp = fb_u(b, n, st, 2), fm = fb_u(b, n, st ? st + 2 : 0, 2), w = fb_u(b, n, st ? st + 10 : 0, 2);
+        } else sp = fb_u(b, n, fb_at(b, n, e, 0), 2), fm = fb_u(b, n, fb_at(b, n, e, 1), 2), w = fb_u(b, n, fb_at(b, n, e, 21), 2);
+        if (sp > 0 && sp < NSPECIES && fm < NFORM && w) g_wt[sp][fm] = (uint16_t)w, got++;
+    }
+    if (g_za) vr_romfs_drop(ZA_PERSONAL);
+    free(own);
+    g_wt_state = got ? 1 : -1;
+    VLOG("hold: %u species' weights from %s (Pikachu %.1f kg, Gardevoir %.1f, Lucario %.1f)\n", got, g_za ? ZA_PERSONAL : PLA_PERSONAL,
+         g_wt[25][0] * 0.1f, g_wt[282][0] * 0.1f, g_wt[448][0] * 0.1f);
+}
+static float weight_kg(int sp, int form) {  // (-1: not known)
+    if (g_wt_state <= 0 || sp <= 0 || sp >= NSPECIES) return -1;
+    int f = form >= 0 && form < NFORM && g_wt[sp][form] ? form : 0;
+    return g_wt[sp][f] ? g_wt[sp][f] * 0.1f : -1;
+}
+
+// What can be lifted, by weight (kg): up to SMALL_KG with one hand (Pikachu 6, Eevee 6.5, Bulbasaur 6.9, Jigglypuff 5.5)
+// - held anywhere the hand goes; up to MEDIUM_KG with both hands on either side of its trunk (under the arms, at the sides:
+// Kirlia 20.2, Gardevoir 48.4, Lucario 54), the lighter the higher - lift_max over its ground; heavier (Charizard 90.5,
+// Snorlax 460) and people: it doesn't come off the ground - the grip only buzzes, a Pokemon cries.
+#define SMALL_KG 15.0f
+#define MEDIUM_KG 70.0f
+static float lift_max(float kg) {  // (meters: 0.5 at 15 kg, 0.05 at 60, nothing at 70)
+    if (kg <= SMALL_KG) return 0.5f;
+    if (kg <= 60.0f) return 0.5f - 0.45f * (kg - SMALL_KG) / (60.0f - SMALL_KG);
+    return kg < MEDIUM_KG ? 0.05f * (MEDIUM_KG - kg) / (MEDIUM_KG - 60.0f) : 0;
+}
+#define GRIP_ON 0.6f    // (a squeeze: the grip past this)
+#define GRIP_OFF 0.35f  // (held: let go only below this)
+#define DOWN_SPEED 1.0f  // (m/s: let go, it's lowered to its ground)
+#define GLAD_EVERY 2.6   // (held up with both hands: its glad motion again this often, the cry every other time)
+enum { HOLD_NONE, HOLD_ON, HOLD_DOWN };
+typedef struct {
+    volatile int state;
+    int hands;              // (1 left, 2 right, 3 both)
+    uint64_t sk, owner;
+    int species, form, kind;
+    float kg, lift;         // (lift: how far over its ground it may go, m; < 0 as far as the hand goes)
+    V3 root0;               // (where it stood when taken)
+    float ground0, feet0;   // (its ground then, the player's feet then: its ground now follows the player's)
+    V3 off, face;           // (its place from the hands and its facing, in the view's frame (yaw) as taken)
+    volatile float tgt[3], fwd[3];  // (where it is to be now (world) and its facing - the game side reads them)
+    float dy;               // (the hands held back by its weight / the ground this frame: world y)
+    double t0, last, next_glad;
+    int glads;
+    // the game side (its thread)
+    bool game_on;
+    uint64_t cc, ctrl, nav, proxy, pres_rec, pres_id;
+    uint8_t ctrl_was;
+    uint32_t pres_was;
+    double game_t, resolve_t0;
+} Hold;
+static Hold g_hold;
+static volatile float g_grip[2];
+static volatile double g_grip_on[2];  // (its last squeeze, seconds)
+static double g_grip_used[2];         // (... the squeeze already acted on)
+static volatile float g_pyaw;
+static volatile bool g_hold_can;
+static V3 g_hp[2];                    // (each hand's middle, world, as last posed)
+static double g_hp_t[2];
+static int g_holdtest = -1;           // (LEGENDSVR_HOLD=0: no picking up - a test's A/B)
+static V3 roty(V3 v, float a) { float c = cosf(a), s = sinf(a); return v3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z); }
+
+void vr_collide_input(const float grip[2], float yaw, bool can) {
+    double t = now_s();
+    for (int h = 0; h < 2; h++) {
+        if (grip[h] > GRIP_ON && g_grip[h] <= GRIP_ON) g_grip_on[h] = t;
+        g_grip[h] = grip[h];
+    }
+    g_pyaw = yaw, g_hold_can = can;
+}
+uint64_t vr_collide_mask(void) {  // (a hand on a body or holding one: its grip isn't the game's L / R)
+    uint64_t m = 0;
+    double t = now_s();
+    for (int h = 0; h < 2; h++)
+        if ((g_hold.state == HOLD_ON && (g_hold.hands >> h & 1)) || (g_ct[h].on && t - g_ct[h].last < 0.2)) m |= 1ull << (6 + h);
+    return m;
+}
+
+// the hold's target from the hands (g_lock held): where it's carried, as far up as its weight lets it
+static void hold_target(Hold *H) {
+    V3 a = H->hands == 3 ? mul(add(g_hp[0], g_hp[1]), 0.5f) : g_hp[H->hands == 2];
+    float yaw = g_pyaw;
+    V3 t = add(a, roty(H->off, yaw)), f = roty(H->face, yaw);
+    float ground = H->ground0 + (g_player[1] - H->feet0), want = t.y;
+    if (t.y < ground) t.y = ground;
+    if (H->lift >= 0 && t.y > ground + H->lift) t.y = ground + H->lift;
+    H->dy = t.y - want;
+    H->tgt[0] = t.x, H->tgt[1] = t.y, H->tgt[2] = t.z, H->fwd[0] = f.x, H->fwd[1] = 0, H->fwd[2] = f.z;
+}
+// One posed hand (vr_collide_hand, both locks held): a squeeze on a body takes hold of it - or doesn't, too heavy; holding,
+// letting go lowers it to the ground; the hands holding it shifted by what its weight / the ground keeps them from
+static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], double t, V3 *s) {
+    Hold *H = &g_hold;
+    g_hp[h] = at3(pts[1]), g_hp_t[h] = t;
+    float gr = g_grip[h];
+    if (H->state == HOLD_ON && (H->hands >> h & 1)) {
+        if (gr < GRIP_OFF || !g_hold_can) {
+            H->state = HOLD_DOWN, H->last = t;
+            VLOG("hold: hand %d let go of #%d after %.1f s - lowered to its ground\n", h, H->species, t - H->t0);
+            return;
+        }
+        hold_target(H), H->last = t;
+        s->y += H->dy;
+        return;
+    }
+    weights_load();
+    if (H->state != HOLD_NONE || !g_hold_can || !g_holdtest || gr <= GRIP_ON || g_grip_on[h] <= g_grip_used[h] || t - g_grip_on[h] > 0.25) return;
+    if (!pb || !c->on || c->sk != pb->sk || t - c->last > 0.05) return;  // (a squeeze in the air: nothing)
+    g_grip_used[h] = g_grip_on[h];
+    if (vr_throw_holding(h)) return;  // (a ball in that hand)
+    float kg = pb->kind == K_POKE && pb->species > 0 ? weight_kg(pb->species, pb->form) : -1;
+    if (pb->kind == K_POKE && pb->species > 0 && kg < 0) kg = 50.0f;  // (its weight not known: as a medium one)
+    if (kg < 0 || kg >= MEDIUM_KG) {  // (a person, or too heavy: it doesn't budge)
+        vr_haptic(h, 0.7f, 0.18f);
+        VLOG("hold: hand %d grips %s%s (#%d, %.1f kg) - too heavy, it doesn't budge\n", h, pb->kind == K_HUMAN ? "a person " : "", pb->name,
+             pb->species, kg);
+        if (pb->species > 0 && t >= pb->next_heavy && g_nrq < 8)
+            pb->next_heavy = t + 3.0, g_rq[g_nrq++] = (React){pb->owner, pb->sk, pb->species, pb->form, R_HEAVY, pb->kind, pb->root, t};
+        return;
+    }
+    int o = 1 - h;
+    const Contact *co = &g_ct[o];
+    float top = pb->hi.y - pb->root.y, ph = c->point.y - pb->root.y, po = co->point.y - pb->root.y;
+    bool both = co->on && co->sk == pb->sk && t - co->last < 0.1 && g_grip[o] > GRIP_ON && dot(c->normal, co->normal) < -0.2f &&
+                fabsf(c->normal.y) < 0.75f && fabsf(co->normal.y) < 0.75f && ph > 0.2f * top && po > 0.2f * top;
+    if (kg > SMALL_KG && !both) {  // (one hand on a medium one: a hint - both hands, either side)
+        vr_haptic(h, 0.3f, 0.05f);
+        VLOG("hold: hand %d grips #%d (%.1f kg) - too heavy for one hand (the other %s)\n", h, pb->species, kg,
+             !co->on || co->sk != pb->sk ? "isn't on it" : g_grip[o] <= GRIP_ON ? "doesn't grip" : "isn't on its other side");
+        return;
+    }
+    memset((void *)H, 0, sizeof *H);
+    H->hands = both ? 3 : 1 << h;
+    if (both) g_grip_used[o] = g_grip_on[o];
+    H->sk = pb->sk, H->owner = pb->owner, H->species = pb->species, H->form = pb->form, H->kind = pb->kind;
+    H->kg = kg, H->lift = kg <= SMALL_KG ? -1.0f : lift_max(kg);
+    H->root0 = pb->root, H->ground0 = pb->root.y, H->feet0 = g_player[1];
+    V3 a = both ? mul(add(g_hp[0], g_hp[1]), 0.5f) : g_hp[h];
+    H->off = roty(sub(pb->root, a), -g_pyaw), H->face = roty(pb->fwd, -g_pyaw);
+    H->t0 = H->last = t, H->next_glad = t + (both ? 0.6 : 0);
+    hold_target(H);
+    H->state = HOLD_ON, g_held_sk = H->sk;
+    vr_haptic(h, 0.45f, 0.1f);
+    if (both) vr_haptic(o, 0.45f, 0.1f);
+    VLOG("hold: %s %s (#%d form %d, %.1f kg, skeleton %llx) - up to %.2f m over its ground (-1: where the hand goes); normals %+.2f %+.2f %+.2f"
+         " / %+.2f %+.2f %+.2f\n", both ? "both hands lift" : h ? "the right hand picks up" : "the left hand picks up", pb->name[0] ? pb->name : "a Pokemon",
+         pb->species, pb->form, kg, (unsigned long long)pb->sk, H->lift, c->normal.x, c->normal.y, c->normal.z, co->normal.x, co->normal.y, co->normal.z);
+}
+
 // One hand (0 left, 1 right): its sample points (world: n of them, each with a radius) - the shift (world) that takes
 // them all out of every body near, and the contact noted (touching: pushed out, or resting within TOUCH of a surface)
 #define TOUCH 0.012f  // (world units: a hand this near a surface touches it - held still on it, it's resting there)
@@ -696,6 +903,7 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
         for (int bi = 0; bi < NBODY; bi++) {
             const Body *b = &g_bodies[bi];
             if (!b->sk || pc - b->present > 4 || !b->ncap) continue;
+            if (g_hold.state != HOLD_NONE && b->sk == g_hold.sk) continue;  // (held: the hands holding it aren't pushed by it)
             for (int k = 0; k < npts; k++) {
                 V3 p = add(at3(pts[k]), s);
                 float m = rads[k] + TOUCH;
@@ -716,7 +924,6 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
         if (best <= 1e-5f) break;
         s = add(s, bmove);
     }
-    shift[0] = s.x, shift[1] = s.y, shift[2] = s.z;
     double t = now_s();
     pthread_mutex_lock(&g_ct_lock);
     Contact *c = &g_ct[h];
@@ -774,10 +981,13 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
             vr_haptic(h, 0.35f, 0.08f);
         }
     }
+    hold_hand(h, c, pb, pts, t, &s);  // (picking up)
+    shift[0] = s.x, shift[1] = s.y, shift[2] = s.z;
+    bool held = g_hold.state == HOLD_ON && (g_hold.hands >> h & 1);
     pthread_mutex_unlock(&g_ct_lock);
     pthread_mutex_unlock(&g_lock);
     if (g_log) g_t_push += now_s() - t0, g_n_calls++;
-    return on;
+    return on || held;
 }
 
 bool vr_collide_contact(int h, VrContact *out) {
@@ -1017,16 +1227,21 @@ static uint64_t pla_anim(uint64_t owner, uint64_t vt, V3 at) {
 }
 static bool react(struct Cpu *c, const React *r) {  // (false: to be tried again - Arceus' scan not done yet)
     bool poke = r->species > 0;
-    const char *what = r->what == R_PET ? "pet" : "punch";
+    const char *what = r->what == R_PET ? "pet" : r->what == R_PUNCH ? "punch" : r->what == R_GLAD ? "glad" : "heavy";
+    if (r->what == R_HEAVY) {  // (gripped, too heavy to lift: its cry only)
+        if (poke) cry(c, r->species, r->form, g_za ? 0 : 0, r->at);
+        return true;
+    }
+    bool glad = r->what == R_PET || r->what == R_GLAD;
     if (g_za) {
         uint64_t bb = r->owner ? za_blackboard(r->owner) : 0;
         uint32_t ii, it;
         if (!bb) VLOG("%s: #%d - no blackboard of its own found to react with\n", what, r->species);
-        else if (r->what == R_PET) {  // (its own glad motion: once-action 7)
+        else if (glad) {  // (its own glad motion: once-action 7)
             if (bb_index(bb, 0x68, vr_fnv64("once_action_int", 15), &ii) && bb_index(bb, 0xc8, vr_fnv64("once_action_trigger", 19), &it)) {
                 bb_set(c, ZA_BB_SET_INT, bb, ii, 7);
                 bb_set(c, ZA_BB_SET_TRIGGER, bb, it, 1);
-                VLOG("pet: #%d's glad motion played (once_action 7, blackboard %llx)\n", r->species, (unsigned long long)bb);
+                VLOG("%s: #%d's glad motion played (once_action 7, blackboard %llx)\n", what, r->species, (unsigned long long)bb);
             }
         } else {  // (its own flinch - a Pokémon's or a townsperson's: damage 1; else a person's stumble when walked into)
             if (bb_index(bb, 0x68, vr_fnv64("damage_int", 10), &ii) && bb_index(bb, 0xc8, vr_fnv64("damage_trigger", 14), &it)) {
@@ -1045,11 +1260,11 @@ static bool react(struct Cpu *c, const React *r) {  // (false: to be tried again
         if (!a && !poke) a = pla_anim(r->owner, PLA_PERSON_ANIM_VT, r->at);
         if (!a && now_s() - r->t < 1.5) { scan_ask(); return false; }
         if (!a) VLOG("%s: #%d - no animation of its own found to react with (the buzz only)\n", what, r->species);
-        else if (r->what == R_PET) {  // (its own emotion: glad - see pla_emote_step)
+        else if (glad) {  // (its own emotion: glad - see pla_emote_step)
             bool done = false;
             for (int k = 0; k < 4 && !done; k++)
                 if (!g_em[k].actl) g_em[k] = (Emote){a, 0, now_s(), r->species}, done = true;
-            VLOG("pet: its animation %llx: %s\n", (unsigned long long)a, g_pla_mode == 3 ? "notice (idle_emotion 1)" : "glad (one_emotion 1)");
+            VLOG("%s: its animation %llx: %s\n", what, (unsigned long long)a, g_pla_mode == 3 ? "notice (idle_emotion 1)" : "glad (one_emotion 1)");
         } else if (rd64(a) == PLA_ANIM_VT) {  // (a Pokémon's flinch: damage01)
             anim_set(c, PLA_SET_BOOL, a, "damage01_bool", 1);
             anim_set(c, PLA_SET_TRIGGER, a, "damage01_trigger", 1);
@@ -1061,12 +1276,156 @@ static bool react(struct Cpu *c, const React *r) {  // (false: to be tried again
             VLOG("punch: the person's head shake (add_one_action 2, its animation %llx)\n", (unsigned long long)a);
         }
     }
-    if (poke) cry(c, r->species, r->form, r->what == R_PET ? (g_za ? CRY_GLAD : 0) : CRY_ANGER, r->at);
+    if (poke && r->what != R_GLAD) cry(c, r->species, r->form, r->what == R_PET ? (g_za ? CRY_GLAD : 0) : CRY_ANGER, r->at);
     return true;
 }
+// ---- the held body moved, on the game's side (vr_collide_game: a game thread; Z-A's bodies: vr_collide_body)
+// Legends: Arceus: the Pokemon's own scene object (its animation's, as for petting) has its physics character (vtable
+// 0x700413ef88): Warp 0x7001983770(cc, &pos, &quat) puts it there each frame and SetForwardDirection 0x70019853a8 turns
+// it - as the runtime moves the Pokemon people ride (pla_npc.c). Its character controller's "stands at its spot" byte
+// (+0x240, vtable 0x700413c888) is set while held and its navigator's path stopped (StopPathfinding 0x700171b198), the way
+// the runtime keeps a mount from walking off; both put back after.
+// Legends Z-A: its character proxy (vtable 0x7003be6218, the one at its place) is written where it's held (+0x90) as the
+// physics steps it (camera.c's body hook, before the step - as the runtime's warp moves the player), and its physics
+// presence's filter is None while held (it doesn't shove the player: runtime warp.c's stand-ins), put back after.
+#define PLA_POKE_CC_VT 0x700413ef88ull
+#define PLA_CTRL_VT 0x700413c888ull
+#define PLA_NAV_VT 0x7004127458ull
+#define PLA_CC_WARP 0x7001983770ull
+#define PLA_CC_FORWARD 0x70019853a8ull
+#define PLA_NAV_STOP 0x700171b198ull
+#define ZA_PROXY_VT 0x7003be6218ull
+static float g_warp[8] __attribute__((aligned(16))), g_fwdv[4] __attribute__((aligned(16)));
+static double g_hold_cost;  // (LEGENDSVR_COLLIDE_LOG: the longest hold step)
+static uint64_t za_presence(uint64_t proxy, uint64_t *idp) {  // (Z-A: a proxy's body record in the hknp world - runtime warp.c)
+    uint64_t id = rd64(proxy + 0x38), w = rd64(proxy + 0x50), hw = w ? rd64(w + 0x10) : 0, arr = hw ? rd64(hw + 0x38) : 0;
+    if (!(id >> 63) || !arr) return 0;
+    uint64_t r = arr + (id & 0xffffff) * 0xc0;
+    uint32_t i1 = 0, i2 = 0;
+    if (rd64(r + 0xb0) != id || !rd(r + 0x50, &i1, 4) || i1 != (uint32_t)id || !rd(r + 0x84, &i2, 4) || i2 != (uint32_t)id) return 0;
+    *idp = id;
+    return r;
+}
+static void hold_game_end(struct Cpu *c, Hold *H, const char *why) {  // (the Pokemon its own again)
+    if (H->game_on) {
+        if (!g_za && H->cc && rd64(H->cc) == PLA_POKE_CC_VT) {
+            float y = H->ground0 + (g_player[1] - H->feet0);
+            g_warp[0] = H->tgt[0], g_warp[1] = fmaxf(fminf(H->tgt[1], y + 0.05f), y), g_warp[2] = H->tgt[2], g_warp[3] = 0;
+            float yaw = atan2f(H->fwd[0], H->fwd[2]);
+            g_warp[4] = 0, g_warp[5] = sinf(yaw * 0.5f), g_warp[6] = 0, g_warp[7] = cosf(yaw * 0.5f);
+            gcall(c, PLA_CC_WARP, H->cc, (uint64_t)(uintptr_t)g_warp, (uint64_t)(uintptr_t)(g_warp + 4), 0, 0);
+        }
+        if (!g_za && H->ctrl && rd64(H->ctrl) == PLA_CTRL_VT) *(volatile uint8_t *)(uintptr_t)(H->ctrl + 0x240) = H->ctrl_was;
+        if (g_za && H->pres_rec && rd64(H->pres_rec + 0xb0) == H->pres_id && *(volatile uint32_t *)(uintptr_t)(H->pres_rec + 0x8c) == 0x1f)
+            *(volatile uint32_t *)(uintptr_t)(H->pres_rec + 0x8c) = H->pres_was;
+    }
+    VLOG("hold: #%d let go (%s) after %.1f s, at %.2f %.2f %.2f\n", H->species, why, now_s() - H->t0, H->tgt[0], H->tgt[1], H->tgt[2]);
+    H->game_on = false, H->state = HOLD_NONE, g_held_sk = 0;
+}
+static void hold_step(struct Cpu *c) {
+    Hold *H = &g_hold;
+    if (H->state == HOLD_NONE) return;
+    double t = now_s(), dt = H->game_t > 0 ? fmin(t - H->game_t, 0.1) : 0;
+    H->game_t = t;
+    pthread_mutex_lock(&g_lock);
+    const Body *b = NULL;
+    for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == H->sk) b = &g_bodies[i];
+    bool gone = !b || vr_present_count - b->present > 30;
+    float ground = H->ground0 + (g_player[1] - H->feet0);
+    V3 me = v3(g_player[0], g_player[1], g_player[2]), at = v3(H->tgt[0], H->tgt[1], H->tgt[2]);
+    if (H->state == HOLD_ON && t - H->last > 1.0) H->state = HOLD_DOWN, VLOG("hold: the hands not posed for %.2f s - #%d lowered\n", t - H->last, H->species);
+    if (H->state == HOLD_DOWN) {
+        H->tgt[1] = at.y = fmaxf(at.y - DOWN_SPEED * (float)dt, ground);
+        if (at.y <= ground + 0.02f) { pthread_mutex_unlock(&g_lock); hold_game_end(c, H, "on its ground"); return; }
+    }
+    pthread_mutex_unlock(&g_lock);
+    const char *why = gone ? "its body gone - an area change?" : !g_hold_can ? "a menu, an event or a battle - or not first person" :
+                      len(sub(at, me)) > 3.0f ? "the player far from it" : NULL;
+    if (why) { hold_game_end(c, H, why); return; }
+    if (!H->game_on) {  // (what moves it: found once)
+        if (!H->resolve_t0) H->resolve_t0 = t;
+        if (!g_za) {
+            uint64_t a = pla_anim_at(H->root0, PLA_ANIM_VT), x = a ? rd64(a + 0x1a8) : 0, o2 = x ? rd64(x + 0x18) - 0x50 : 0;
+            if (o2 && rd64(o2) == PLA_OWNER_VT) {
+                H->cc = pla_comp(o2, PLA_POKE_CC_VT), H->ctrl = pla_comp(o2, PLA_CTRL_VT), H->nav = pla_comp(o2, PLA_NAV_VT);
+                uint64_t be[2], list[64];
+                if (rd(o2 + 0x1d8, be, 16) && be[1] > be[0] && be[1] - be[0] <= sizeof list && rd(be[0], list, be[1] - be[0])) {
+                    char buf[1024];
+                    int k = 0;
+                    for (size_t i = 0; i < (be[1] - be[0]) / 8 && k < 1000; i++) k += snprintf(buf + k, sizeof buf - k, " %llx", (unsigned long long)rd64(list[i] - 0x48));
+                    VLOG("hold: #%d's own object %llx (animation %llx): components%s\n", H->species, (unsigned long long)o2, (unsigned long long)a, buf);
+                }
+            } else if (!a) scan_ask();
+            if (H->cc) {
+                if (H->ctrl) H->ctrl_was = *(volatile uint8_t *)(uintptr_t)(H->ctrl + 0x240);
+                H->game_on = true;
+                VLOG("hold: #%d moved by its physics character %llx (controller %llx, was %d; navigator %llx)\n", H->species,
+                     (unsigned long long)H->cc, (unsigned long long)H->ctrl, H->ctrl_was, (unsigned long long)H->nav);
+            }
+        } else H->game_on = H->proxy != 0;
+        if (!H->game_on) {
+            if (t - H->resolve_t0 > 1.5) { VLOG("hold: #%d - nothing found to move it with\n", H->species); hold_game_end(c, H, "not movable"); }
+            return;
+        }
+    }
+    if (!g_za) {
+        if (rd64(H->cc) != PLA_POKE_CC_VT) { hold_game_end(c, H, "its physics character gone"); return; }
+        if (H->ctrl && rd64(H->ctrl) == PLA_CTRL_VT) *(volatile uint8_t *)(uintptr_t)(H->ctrl + 0x240) = 1;
+        if (H->nav && rd64(H->nav) == PLA_NAV_VT && *(volatile uint8_t *)(uintptr_t)(H->nav + 0x240)) gcall(c, PLA_NAV_STOP, H->nav, 0, 0, 0, 0);
+        float yaw = atan2f(H->fwd[0], H->fwd[2]);
+        g_warp[0] = H->tgt[0], g_warp[1] = H->tgt[1], g_warp[2] = H->tgt[2], g_warp[3] = 0;
+        g_warp[4] = 0, g_warp[5] = sinf(yaw * 0.5f), g_warp[6] = 0, g_warp[7] = cosf(yaw * 0.5f);
+        gcall(c, PLA_CC_WARP, H->cc, (uint64_t)(uintptr_t)g_warp, (uint64_t)(uintptr_t)(g_warp + 4), 0, 0);
+        g_fwdv[0] = H->fwd[0], g_fwdv[1] = 0, g_fwdv[2] = H->fwd[2], g_fwdv[3] = 0;
+        gcall(c, PLA_CC_FORWARD, H->cc, (uint64_t)(uintptr_t)g_fwdv, 0, 0, 0);
+    } else if (!H->pres_rec && H->proxy) {
+        uint64_t id = 0, r = za_presence(H->proxy, &id);
+        uint32_t f = r ? *(volatile uint32_t *)(uintptr_t)(r + 0x8c) : 0;
+        if (r && f != 0x1f) H->pres_rec = r, H->pres_id = id, H->pres_was = f, *(volatile uint32_t *)(uintptr_t)(r + 0x8c) = 0x1f;
+        VLOG("hold: #%d's proxy %llx - its presence %llx %s (filter %u)\n", H->species, (unsigned long long)H->proxy, (unsigned long long)r,
+             H->pres_rec ? "no longer blocks" : "not found", f);
+        if (!H->pres_rec) H->pres_rec = 1;  // (not asked again)
+    }
+    // held up: glad - small ones once, taken; medium ones over their ground now and then, the cry every other time
+    bool up = H->state == HOLD_ON && H->tgt[1] > ground + 0.04f;
+    if (H->state == HOLD_ON && t >= H->next_glad && (H->lift < 0 ? H->glads == 0 : up) && g_nrq < 8) {
+        pthread_mutex_lock(&g_lock);
+        bool cry_now = H->glads % 2 == 0;
+        g_rq[g_nrq++] = (React){H->owner, H->sk, H->species, H->form, cry_now ? R_PET : R_GLAD, H->kind, at, t};
+        pthread_mutex_unlock(&g_lock);
+        H->glads++, H->next_glad = t + GLAD_EVERY;
+    }
+}
+// Z-A: each character body as the physics steps it (camera.c's body hook, before the step): the held one put there
+void vr_collide_body(uint64_t o) {
+    Hold *H = &g_hold;
+    if (!g_za || H->state == HOLD_NONE || o <= 0x10000 || rd64(o) != ZA_PROXY_VT) return;
+    if (o == H->proxy) {
+        float *p = (float *)(uintptr_t)(o + 0x90);
+        p[0] = H->tgt[0], p[1] = H->tgt[1], p[2] = H->tgt[2];
+        memset((void *)(uintptr_t)(o + 0xc0), 0, 0x30);  // (its velocity (+0xc0: gravity's pull grew there, 2.45 m/s a quarter second -
+        // left, it sank a little more each frame between the writes), and the two after it: still where it's held)
+        return;
+    }
+    if (H->proxy || o == vr_player_body()) return;
+    float p[3];  // (its proxy: the one stepped at where it stood when taken)
+    if (!rd(o + 0x90, p, 12)) return;
+    float dx = p[0] - H->root0.x, dz = p[2] - H->root0.z;
+    if (dx * dx + dz * dz < 0.3f * 0.3f && fabsf(p[1] - H->root0.y) < 0.8f) {
+        H->proxy = o;
+        VLOG("hold: #%d's character proxy %llx (%.2f m from where it stood, layer %u)\n", H->species, (unsigned long long)o, sqrtf(dx * dx + dz * dz),
+             (unsigned)(rd64(o + 0x40) & 0x1f));
+    }
+}
+
 static void collide_game(struct Cpu *c) {
     if (!vr_api->guest_call || vr_api->abi < 4) return;
     if (!g_za) pla_emote_step(c), spc_step(c);
+    {
+        double h0 = g_log ? now_s() : 0;
+        hold_step(c);
+        if (g_log && now_s() - h0 > g_hold_cost) g_hold_cost = now_s() - h0;
+    }
     double t = now_s();
     for (int i = 0; i < 8; i++) {
         Later *l = &g_later[i];
@@ -1104,9 +1463,19 @@ void vr_collide_frame(uint64_t present) {
              b->kind == K_HUMAN ? "person" : b->species ? "pokemon" : "creature", b->name[0] ? b->name : "-", b->species, b->ncap,
              in->kind == K_HUMAN ? "rig" : in->mesh == 4 ? "mesh" : "bones", in->mesh, len(d), d.x, d.y, d.z, b->lo.x, b->lo.y, b->lo.z, b->hi.x, b->hi.y, b->hi.z);
     }
-    VLOG("collide: %d bodies near; cost: record %.1f us a frame (%d records), push %.1f us (%d calls), reactions at most %.1f us; the nearest other body %.1f m away\n", nb,
-         g_t_rec * 1e6 / g_log, g_n_rec, g_t_push * 1e6 / g_log, g_n_calls, g_game_max * 1e6, g_nearest);
-    g_t_rec = g_t_push = g_game_max = 0, g_n_rec = g_n_calls = 0, g_nearest = 99;
+    VLOG("collide: %d bodies near; cost: record %.1f us a frame (%d records), push %.1f us (%d calls), reactions at most %.1f us (the hold's step %.1f); "
+         "the nearest other body %.1f m away\n", nb, g_t_rec * 1e6 / g_log, g_n_rec, g_t_push * 1e6 / g_log, g_n_calls, g_game_max * 1e6, g_hold_cost * 1e6,
+         g_nearest);
+    if (g_hold.state != HOLD_NONE) {
+        const Body *hb = NULL;
+        for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == g_hold.sk) hb = &g_bodies[i];
+        float ground = g_hold.ground0 + (g_player[1] - g_hold.feet0);
+        VLOG("hold: %s #%d (hands %d) - to %.3f %.3f %.3f (%.3f over its ground, the hands held back %.3f), its body at %.3f %.3f %.3f (%.3f off)\n",
+             g_hold.state == HOLD_ON ? "holding" : "lowering", g_hold.species, g_hold.hands, g_hold.tgt[0], g_hold.tgt[1], g_hold.tgt[2], g_hold.tgt[1] - ground,
+             g_hold.dy, hb ? hb->root.x : 0, hb ? hb->root.y : 0, hb ? hb->root.z : 0,
+             hb ? len(sub(hb->root, v3(g_hold.tgt[0], g_hold.tgt[1], g_hold.tgt[2]))) : -1);
+    }
+    g_t_rec = g_t_push = g_game_max = g_hold_cost = 0, g_n_rec = g_n_calls = 0, g_nearest = 99;
     pthread_mutex_unlock(&g_lock);
     for (int h = 0; h < 2; h++) {
         VrContact c;
@@ -1127,6 +1496,7 @@ void vr_collide_install(uint64_t title_id, const int *human_slots) {
     if ((e = getenv("LEGENDSVR_CRY"))) g_cry = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_PET_PLA"))) g_pla_mode = atoi(e) >= 1 && atoi(e) <= 3 ? atoi(e) : 1;
     if ((e = getenv("LEGENDSVR_COLLIDE_LOG"))) g_log = atoi(e) > 0 ? atoi(e) : 0;
+    g_holdtest = !(e = getenv("LEGENDSVR_HOLD")) || atoi(e) != 0;
     memcpy(g_hslot, human_slots, sizeof g_hslot);
     for (size_t i = 0; i < sizeof k_cgames / sizeof *k_cgames; i++)
         if (k_cgames[i].title == title_id) g_cg = &k_cgames[i];
