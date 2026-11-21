@@ -1172,8 +1172,11 @@ static void spc_step(struct Cpu *c) {
         V3 at = v3(0, 0, 0);
         uint64_t owner = 0;
         pthread_mutex_lock(&g_spc_lock);
-        for (int i = 0; i < g_nspc && k < 0; i++)
+        for (int i = 0; i < g_nspc && k < 0; i++) {
+            // (one found no Pokemon at its place asked again after 5 s: a wild one on the move outran the scan's cache)
+            if (g_spc[i].state < 0 && t - g_spc[i].tried > 5.0) g_spc[i].state = 0, g_spc[i].t0 = t;
             if (g_spc[i].state == 0 && t - g_spc[i].tried > 0.25) k = i, at = g_spc[i].at, owner = g_spc[i].owner, g_spc[i].tried = t;
+        }
         bool late = k >= 0 && t - g_spc[k].t0 > 6.0;
         pthread_mutex_unlock(&g_spc_lock);
         if (k < 0) return;
@@ -1190,7 +1193,19 @@ static void spc_step(struct Cpu *c) {
         pthread_mutex_unlock(&g_spc_lock);
         if (sp) VLOG("collide: owner %llx is #%d form %d (its Pokemon's owner %llx, PokemonParam %llx)\n", (unsigned long long)owner, sp, fm,
                      (unsigned long long)o2, (unsigned long long)pp);
-        else VLOG("collide: owner %llx - no Pokemon at its place (animation %llx): not one\n", (unsigned long long)owner, (unsigned long long)a);
+        else {
+            float nd = 1e9f, np[3] = {0, 0, 0};  // (the nearest Pokemon animation's owner: how far)
+            pthread_mutex_lock(&g_scan_lock);
+            for (int i = 0; i < g_nanim; i++) {
+                float p[3];
+                if (rd64(g_anim[i].actl) != PLA_ANIM_VT || !rd(g_anim[i].owner + 0xa0, p, 12)) continue;
+                float d = (p[0] - at.x) * (p[0] - at.x) + (p[2] - at.z) * (p[2] - at.z);
+                if (d < nd) nd = d, memcpy(np, p, 12);
+            }
+            pthread_mutex_unlock(&g_scan_lock);
+            VLOG("collide: owner %llx at %.2f %.2f %.2f - no Pokemon at its place (animation %llx; the nearest %.2f m off, at %.2f %.2f %.2f): not one "
+                 "for now\n", (unsigned long long)owner, at.x, at.y, at.z, (unsigned long long)a, sqrtf(nd), np[0], np[1], np[2]);
+        }
     }
 }
 
@@ -1378,7 +1393,9 @@ static void hold_step1(struct Cpu *c) {
     Hold *H = &g_hold;
     if (H->state == HOLD_NONE) return;
     double t = now_s(), dt = H->game_t > 0 ? fmin(t - H->game_t, 0.1) : 0;
+    bool paused = H->game_t > 0 && t - H->game_t > 0.5;  // (the scene camera not updated for half a second: the game's menu, a load)
     H->game_t = t;
+    if (paused) { hold_game_end(c, H, "the game was paused - a menu, a load"); return; }
     pthread_mutex_lock(&g_lock);
     const Body *b = NULL;
     for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == H->sk) b = &g_bodies[i];
