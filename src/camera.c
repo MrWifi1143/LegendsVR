@@ -965,6 +965,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                         TO_WORLD(qrot(hv.hand[h].q, v3(0, 0, 1)))};
             for (int k = 0; k < 3; k++) b.hand_rot[h][k * 3] = ax[k].x, b.hand_rot[h][k * 3 + 1] = ax[k].y, b.hand_rot[h][k * 3 + 2] = ax[k].z;
         }
+        vr_world_hands(c, &b);  // (the hands stopped at the world - walls, rocks, the ground: world.c, the game's own queries)
         vr_body_set(&b);
         {   // (the grips for picking up (collide.c): none while the menu has the controllers, in an event or a battle, or
             // out of first person)

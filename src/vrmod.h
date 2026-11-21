@@ -298,6 +298,16 @@ float vr_collide_grip(int h);  // (the grip as last given to vr_collide_input: t
 void vr_collide_body(uint64_t body);
 bool vr_collide_player_step(struct Cpu *c, uint64_t addr, uint64_t body);  // (camera.c, Z-A: the player's step run there - true: it ran)
 uint64_t vr_collide_mask(uint64_t buttons);  // (input.c: the game's L / R kept from it - a grip taking hold of a Pokemon or holding one)
+// world.c: the hands meet the world's static geometry (the game's own queries, on a game thread: camera.c's scene camera
+// update) - vr_world_hands moves the hands' places in b where they'd go into it; vr_world_cast: a sphere of radius r from a
+// to b (world) - where its middle stops, the surface's normal there, the fraction of the way (true: it met something)
+void vr_world_install(uint64_t title_id);
+void vr_world_hands(struct Cpu *c, VrBody *b);
+bool vr_world_cast(struct Cpu *c, const float a[3], const float b[3], float r, float p[3], float n[3], float *f);
+bool vr_world_touch(int h, float n[3], float *depth);
+// the ground under a spot (world; body.c's planted feet): 1 known (its height, its normal), 0 asked (known in a frame or
+// two), -1 nothing there / off - asked once per spot, kept
+int vr_world_ground(const float p[3], float *gy, float n[3]);
 // model.c: skinned meshes (collide.c): a .trmdl's first mesh's file name, a .trmsh's buffer's, every shape's
 // positions, joints (palette slots) and weights
 bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);

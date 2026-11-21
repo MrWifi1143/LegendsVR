@@ -1,0 +1,524 @@
+// The hands meet the world: walls, rocks, trees, fences, tables, the ground. In first person the drawn hands (and so
+// the arms' IK target) stop at the world's static, solid geometry instead of passing into it - the game's own collision
+// asked through its own queries, near the player only, once a frame on the scene camera's update (a game thread, where
+// the game's own camera asks the same world):
+// - each hand is a sphere at the grip's middle and a small one at the fingers' tips; the big one is swept from where the
+//   hand was drawn last frame to where the controller now puts it - stopped at the first surface, the rest of the move
+//   slid along it (twice: a corner) - then the tips swept from there: pushed back as far as they'd go in;
+// - the hand rests on the surface: the sweep starts from the drawn hand, which is outside, so a hand held still against
+//   a wall finds the same surface each frame - no jitter;
+// - a controller far inside (more than LOSE m behind the surface the hand rests on): the hand lets go - it snaps to the
+//   controller (through the wall, as Boneworks' hands do) and meets the world again only once the way from your head to
+//   it is clear;
+// - a touch is felt: a buzz as the hand meets a surface, stronger the faster it came;
+// - what counts as the world: the static layers only - not the player, other characters (collide.c has them), triggers,
+//   water or grass:
+//   - Legends: Arceus: FieldPhysics (the singleton's +0x230 - what the field scripts' FieldPhysics.CastSphereToLayerMask
+//     reaches: 0x7002af6354(physics, sphere, &from, &to, layer mask, &result, 1)), under its own lock (+0x128), with the
+//     ground layers (FieldPhysics.GetGroundLayersBitField's 0x2e000: 13, 14, 15, 17) - what the player stands on (the
+//     terrain and the boulders met in the tests are layer 13; the many layers that a query at the player's place starts
+//     inside - 1, 2, 8, 9, 20, 21, 23: areas, triggers - are left out);
+//   - Legends Z-A: the physics manager's ray (0x700003a5ac(manager, layer mask, &result, 1 the closest, &flags, q0 from,
+//     q1 to) - what the game's own ground and wall rays go through: it builds the query, a filter that meets only those
+//     layers, and casts it in the hknp world under the manager's lock (+0x30, the one the world's step holds), with
+//     Ground, FieldGimmick and ClimbableWall (1, 6, 26 of system/physics/CollisionLayer/collision_layer_main.trhcl -
+//     Lumiose's streets and building walls are Ground; Water 2, NPC 4, SymbolPokemon 5, Spawner 22, the invisible walls
+//     (EventWall 13, BattleWall 17, PlayerNpcWall 25) left out): a sphere's sweep is the ray of its middle stopped its
+//     radius off the surface it meets.
+// Thread safety: both games' query paths take the physics lock the world's step holds (Arceus FieldPhysics +0x128 locked
+// by its step 0x7002af25b4 throughout; Z-A the manager's reader-writer lock +0x30: read by the queries, written around
+// stepCollide / stepSolve in 0x70011ca7e0) - and the steps are hooked: while one runs no query is asked at all (the
+// hands keep last frame's surface), so a query never waits for a step, nor runs on a step's own thread.
+// The held Pokémon (collide.c) is kept out of the world the same way (vr_world_cast).
+#define _GNU_SOURCE
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include "vrmod.h"
+
+typedef struct { float x, y, z; } V3;
+static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
+static V3 add(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+static V3 sub(V3 a, V3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
+static V3 mul(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
+static float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static float len(V3 a) { return sqrtf(dot(a, a)); }
+static V3 norm(V3 a) { float l = len(a); return l > 1e-6f ? mul(a, 1.0f / l) : a; }
+static V3 at3(const float *f) { return v3(f[0], f[1], f[2]); }
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+static bool rd(uint64_t a, void *o, size_t n) {
+    if (a < 0x10000) return false;
+    struct iovec l = {o, n}, r = {(void *)(uintptr_t)a, n};
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+static uint64_t rd64(uint64_t a) { uint64_t v = 0; return rd(a, &v, 8) ? v : 0; }
+
+// ---- the game's queries
+#define PLA_TITLE 0x01001F5010DFA000ull
+#define PLA_PHYS_GOT 0x700427a650ull     // (-> the field singleton; its +0x230 the FieldPhysics)
+#define PLA_SPHERE_CAST 0x7002af6354ull  // (x0 physics, x1 the sphere (+0x10 its middle, +0x20 its radius), x2 / x3 -> from / to,
+                                         // w4 the layers, x5 the result, w6 1: true on a hit)
+#define PLA_GROUND_LAYERS 0x2e000u
+#define ZA_PHYS 0x700610a190ull          // (-> the physics manager; ready once the u32 at ZA_PHYS_READY isn't 0)
+#define ZA_PHYS_READY 0x700610a400ull
+#define ZA_RAY 0x700003a5acull           // (x0 the manager, w1 the layers to meet, x2 the result (0x40), w3 1: the closest, x4 -> 4 flag
+                                         // bytes, q0 / q1 from / to: true on a hit)
+#define ZA_LAYERS ((1u << 1) | (1u << 6) | (1u << 26))  // (Ground, FieldGimmick, ClimbableWall)
+static bool g_za, g_ok;
+static int g_on = 1;        // (LEGENDSVR_WORLD=0: the hands pass into the world, as before - a test's A/B)
+static int g_log;           // (LEGENDSVR_WORLD_LOG=<presents>: the hands' contacts and the cost, every that many)
+static uint32_t g_mask;     // (LEGENDSVR_WORLD_MASK=<hex>: the layers asked - tests)
+static int g_probe;         // (LEGENDSVR_WORLD_PROBE=1|2|3: research - what's around now and then: 1 the walls ahead, the ground,
+                            // each layer alone once; 2 each layer alone around; 3 slopes and steps around, once)
+static int g_trace;         // (LEGENDSVR_WORLD_TRACE=1: each hand, each frame - tests)
+
+static float g_sph[12] __attribute__((aligned(16)));
+static float g_q[8] __attribute__((aligned(16)));
+static uint8_t g_res[0x200] __attribute__((aligned(16)));
+static uint64_t gcall(struct Cpu *c, uint64_t fn, const uint64_t *a, int n) {
+    uint8_t save[1024];
+    memcpy(save, c, sizeof save);
+    uint64_t *x = (uint64_t *)c;
+    for (int i = 0; i < n; i++) x[i] = a[i];
+    vr_api->guest_call(c, fn);
+    uint64_t r = x[0];
+    memcpy(c, save, sizeof save);
+    return r;
+}
+static uint64_t gcallv(struct Cpu *c, uint64_t fn, const uint64_t *a, int n, const float *q, int nq) {  // (... and q0.. as vec4s)
+    uint8_t save[1024];
+    memcpy(save, c, sizeof save);
+    uint64_t *x = (uint64_t *)c;
+    for (int i = 0; i < n; i++) x[i] = a[i];
+    memcpy((uint8_t *)c + 512, q, (size_t)nq * 16);  // (v0.. after x0..x30, sp, pc and the flags: as collide.c's setters)
+    vr_api->guest_call(c, fn);
+    uint64_t r = x[0];
+    memcpy(c, save, sizeof save);
+    return r;
+}
+static uint64_t pla_physics(void) {
+    uint64_t g = rd64(PLA_PHYS_GOT), s = g ? rd64(g) : 0;
+    return s ? rd64(s + 0x230) : 0;
+}
+
+typedef struct { V3 p, n, c; float f; } Hit;  // (p the surface's point, n its normal, c the sphere's middle there, f the fraction of the way)
+static double g_cost, g_cast_max;  // (the queries' time since the last log; the longest one - a wait for the world's lock in it)
+static int g_ncast, g_nslow, g_nbusy;  // (g_nbusy: queries not asked - the step under way)
+static int g_dumped;
+// The world's step holds the lock the queries take (Arceus: FieldPhysics +0x128 for its whole step 0x7002af25b4; Z-A: the
+// manager's +0x30 around stepCollide / stepSolve in 0x70011ca7e0): a query asked while it runs would wait for the whole step
+// - or, on the step's own thread, never return. The step is hooked: while one runs, nothing is asked (the hands keep the
+// surface they rested on last); a query only ever waits for another query.
+#define PLA_STEP 0x7002af25b4ull
+#define ZA_STEP 0x70011ca7e0ull
+static volatile int g_in_step;
+static double g_step_t, g_step_max;
+static int g_nstep;
+static int step_hook(struct Cpu *c, uint64_t addr) {
+    __atomic_add_fetch(&g_in_step, 1, __ATOMIC_SEQ_CST);
+    double t0 = now_s();
+    vr_api->call_original(c, addr);
+    double d = now_s() - t0;
+    __atomic_sub_fetch(&g_in_step, 1, __ATOMIC_SEQ_CST);
+    g_step_t += d, g_nstep++;
+    if (d > g_step_max) g_step_max = d;
+    return 1;
+}
+static pthread_mutex_t g_qlk = PTHREAD_MUTEX_INITIALIZER;  // (the buffers below: one query at a time - Z-A's cameras run on several threads)
+// a sphere of radius r swept from a to b against the world: 1 it met a surface (h: the first), 0 it didn't, -1 not asked
+// (the world's step under way)
+static int cast(struct Cpu *c, V3 a, V3 b, float r, uint32_t mask, Hit *h) {
+    if (!g_ok) return 0;
+    if (__atomic_load_n(&g_in_step, __ATOMIC_SEQ_CST)) { g_nbusy++; return -1; }
+    V3 d = sub(b, a);
+    float dl = len(d);
+    if (dl < 1e-6f) return 0;
+    V3 u = mul(d, 1.0f / dl);
+    pthread_mutex_lock(&g_qlk);
+    double t0 = now_s();
+    bool hit = false;
+    if (!g_za) {
+        uint64_t ph = pla_physics();
+        if (!ph) { pthread_mutex_unlock(&g_qlk); return 0; }
+        memset(g_sph, 0, sizeof g_sph);
+        g_sph[8] = r;
+        g_q[0] = a.x, g_q[1] = a.y, g_q[2] = a.z, g_q[3] = 0, g_q[4] = b.x, g_q[5] = b.y, g_q[6] = b.z, g_q[7] = 0;
+        memset(g_res, 0, sizeof g_res);
+        uint64_t args[7] = {ph, (uint64_t)(uintptr_t)g_sph, (uint64_t)(uintptr_t)g_q, (uint64_t)(uintptr_t)(g_q + 4), mask,
+                            (uint64_t)(uintptr_t)g_res, 1};
+        hit = gcall(c, PLA_SPHERE_CAST, args, 7) & 1;
+        if (hit) {  // (the result: the surface's point +0x00, its normal +0x10, the distance the sphere went +0x20)
+            const float *f = (const float *)g_res;
+            h->p = v3(f[0], f[1], f[2]), h->n = norm(v3(f[4], f[5], f[6])), h->f = fminf(fmaxf(f[8] / dl, 0), 1);
+            if (dot(h->n, h->n) < 0.5f) h->n = mul(u, -1.0f);
+        }
+    } else {
+        uint32_t ready = 0;
+        uint64_t pm = rd(ZA_PHYS_READY, &ready, 4) && ready ? rd64(ZA_PHYS) : 0;
+        if (!pm) { pthread_mutex_unlock(&g_qlk); return 0; }
+        V3 e = add(b, mul(u, r));  // (the middle's ray, on past the end by the radius)
+        float q[8] = {a.x, a.y, a.z, 0, e.x, e.y, e.z, 0};
+        static uint8_t flags[8] __attribute__((aligned(8)));
+        memset(g_res, 0, sizeof g_res), memset(flags, 0, sizeof flags);
+        uint64_t args[5] = {pm, mask, (uint64_t)(uintptr_t)g_res, 1, (uint64_t)(uintptr_t)flags};
+        hit = gcallv(c, ZA_RAY, args, 5, q, 2) & 1;
+        if (hit) {
+            const float *f = (const float *)g_res;
+            h->p = v3(f[0], f[1], f[2]), h->n = norm(v3(f[4], f[5], f[6]));
+            if (g_dumped < 8 && g_log) {
+                g_dumped++;
+                VLOG("world: ray %.3f %.3f %.3f -> %.3f %.3f %.3f: result %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.4f %.4f %08x %08x | %016llx %016llx\n",
+                     a.x, a.y, a.z, e.x, e.y, e.z, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], ((uint32_t *)g_res)[10],
+                     ((uint32_t *)g_res)[11], (unsigned long long)((uint64_t *)g_res)[6], (unsigned long long)((uint64_t *)g_res)[7]);
+            }
+            if (dot(h->n, h->n) < 0.5f) h->n = mul(u, -1.0f);
+            // (the sphere stops its radius off the plane it met, along the way it came - never before the start)
+            float hd = dot(sub(h->p, a), u), cs = fmaxf(-dot(u, h->n), 0.05f), t = fmaxf(hd - r / cs, 0);
+            h->f = fminf(t / dl, 1.0f);
+            if (t >= dl) hit = false;  // (met only past where the sphere ends: a miss)
+        }
+    }
+    if (hit) h->c = add(a, mul(d, h->f));
+    double dt = now_s() - t0;
+    g_cost += dt, g_ncast++;
+    if (dt > g_cast_max) g_cast_max = dt;
+    if (dt > 0.0002) g_nslow++;
+    pthread_mutex_unlock(&g_qlk);
+    return hit;
+}
+bool vr_world_cast(struct Cpu *c, const float a[3], const float b[3], float r, float p[3], float n[3], float *f) {
+    Hit h;
+    if (!g_on || cast(c, at3(a), at3(b), r, g_mask, &h) != 1) return false;
+    if (p) p[0] = h.c.x, p[1] = h.c.y, p[2] = h.c.z;
+    if (n) n[0] = h.n.x, n[1] = h.n.y, n[2] = h.n.z;
+    if (f) *f = h.f;
+    return true;
+}
+
+// ---- research: which layers are where (LEGENDSVR_WORLD_PROBE)
+static void probe(struct Cpu *c, V3 head, float sc, float yaw, V3 feet) {
+    static int n;
+    char line[1024];
+    if (g_probe == 3) {  // (slopes and steps around: a test's spot to stand at)
+        for (int i = -10; i <= 10; i++)
+            for (int j = -10; j <= 10; j++) {
+                V3 o = add(feet, v3((float)i * sc, 1.5f * sc, (float)j * sc));
+                Hit h;
+                if (cast(c, o, sub(o, v3(0, 4.0f * sc, 0)), 0.03f * sc, g_mask, &h) != 1) continue;
+                float a = acosf(fminf(h.n.y, 1)) * 57.29578f;
+                Hit h2;
+                V3 o2 = add(o, v3(0.3f * sc, 0, 0));
+                float step = cast(c, o2, sub(o2, v3(0, 4.0f * sc, 0)), 0.03f * sc, g_mask, &h2) == 1 ? h2.p.y - h.p.y : 0;
+                if ((a > 12 && a < 32) || fabsf(step) > 0.08f * sc)
+                    VLOG("world probe ground at %.2f %.2f %.2f: slope %.1f deg (n %+.2f %+.2f %+.2f), %+.2f m 0.3 m along x\n", h.p.x, h.p.y, h.p.z, a, h.n.x, h.n.y, h.n.z, step);
+            }
+        g_probe = 1;
+        return;
+    }
+    {   // (walls ahead: rays along where the view faces, from beside the feet - a test's spot to stand at)
+        V3 f = v3(sinf(yaw), 0, cosf(yaw)), side = v3(f.z, 0, -f.x);
+        for (int i = -2; i <= 2; i++) {
+            V3 o = add(add(feet, mul(side, 2.0f * (float)i * sc)), v3(0, 1.0f * sc, 0));
+            Hit h;
+            if (g_probe == 2) {  // (each layer alone, around: what the walls are)
+                for (int d = 0; d < 8; d++) {
+                    float a = yaw + (float)d * 0.785398f;
+                    V3 f2 = v3(sinf(a), 0, cosf(a));
+                    char ln[600];
+                    int k = snprintf(ln, sizeof ln, "world probe layers %+d m aside, heading +%d:", 2 * i, d * 45);
+                    for (int l = 0; l < 32; l++)
+                        if (cast(c, o, add(o, mul(f2, 30.0f * sc)), 0.03f * sc, 1u << l, &h) == 1)
+                            k += snprintf(ln + k, sizeof ln - k, " L%d %.1fm(%.1f %.1f %.1f n%+.1f%+.1f%+.1f)", l, len(sub(h.c, o)) / sc, h.c.x, h.c.y, h.c.z, h.n.x, h.n.y, h.n.z);
+                    VLOG("%s\n", ln);
+                }
+                continue;
+            }
+            if (cast(c, o, add(o, mul(f, 40.0f * sc)), 0.03f * sc, g_mask, &h) == 1) {
+                V3 st = sub(h.c, mul(f, 0.6f * sc));
+                Hit g;
+                float gy = cast(c, add(st, v3(0, 1.0f * sc, 0)), sub(st, v3(0, 3.0f * sc, 0)), 0.03f * sc, g_mask, &g) == 1 ? g.c.y - 0.03f * sc : -999;
+                VLOG("world probe ahead (yaw %.1f) %+d m aside: a wall %.2f m ahead at %.2f %.2f %.2f, normal %+.2f %+.2f %+.2f - stand at %.2f %.2f %.2f\n",
+                     yaw * 57.29578f, 2 * i, len(sub(h.c, o)) / sc, h.c.x, h.c.y, h.c.z, h.n.x, h.n.y, h.n.z, st.x, gy, st.z);
+            }
+        }
+    }
+    V3 o = sub(head, v3(0, 0.5f * sc, 0));
+    int k = snprintf(line, sizeof line, "world probe from %.2f %.2f %.2f (layers %x), m by heading:", o.x, o.y, o.z, g_mask);
+    for (int d = 0; d < 8; d++) {
+        Hit h;
+        float a = (float)d * 0.785398f;
+        int r = cast(c, o, add(o, mul(v3(sinf(a), 0, cosf(a)), 6.0f * sc)), 0.03f * sc, g_mask, &h);
+        k += snprintf(line + k, sizeof line - k, " %d:%s", d * 45, r == 1 ? "" : "-");
+        if (r == 1) k += snprintf(line + k, sizeof line - k, "%.2f", len(sub(h.c, o)) / sc);
+    }
+    Hit h;
+    if (cast(c, head, sub(head, v3(0, 4 * sc, 0)), 0.03f * sc, g_mask, &h) == 1) k += snprintf(line + k, sizeof line - k, " down:%.2f", len(sub(h.c, head)) / sc);
+    VLOG("%s\n", line);
+    {   // (a sphere starting in a surface: does the query see it?)
+        Hit g;
+        if (cast(c, head, sub(head, v3(0, 4 * sc, 0)), 0.001f * sc, g_mask, &g) == 1) {
+            float gy = g.c.y;
+            for (int i = 0; i < 6; i++) {
+                float st = (float)(i - 1) * 0.02f, r = 0.05f;  // (its bottom st under the surface .. over it)
+                V3 a = v3(head.x, gy + (r - st) * sc, head.z);
+                Hit q;
+                int k = cast(c, a, sub(a, v3(0, 0.3f * sc, 0)), r * sc, g_mask, &q);
+                VLOG("world probe overlap: a %.2f m sphere starting %+.3f m into the ground, swept 0.3 m down: %s (f %.3f, n %+.2f %+.2f %+.2f)\n", r, st,
+                     k == 1 ? "met" : "missed", k == 1 ? q.f : 0, q.n.x, q.n.y, q.n.z);
+            }
+        }
+    }
+    if (n++) return;
+    static const V3 dirs[3] = {{0, -1, 0}, {0, 0, -1}, {1, 0, 0}};
+    for (int dd = 0; dd < 3; dd++) {
+        k = snprintf(line, sizeof line, "world probe: layer by layer, dir %+.0f %+.0f %+.0f:", dirs[dd].x, dirs[dd].y, dirs[dd].z);
+        for (int l = 0; l < 32; l++)
+            if (cast(c, head, add(head, mul(dirs[dd], 8.0f * sc)), 0.05f * sc, 1u << l, &h) == 1)
+                k += snprintf(line + k, sizeof line - k, " L%d %.2fm", l, len(sub(h.c, head)) / sc);
+        VLOG("%s\n", line);
+    }
+}
+
+// ---- the hands
+#define R_MID 0.035f   // (m: the grip's sphere - the palm and the closed fingers)
+#define R_TIP 0.015f   // (m: the fingers' tips)
+#define TIP 0.075f     // (m: the tips from the grip's middle, where the controller points)
+#define R_ALL (R_MID + 0.5f * TIP)  // (m: one sphere around both, from the middle of the two)
+#define CLEAR 0.06f    // (m: ... asked this much bigger: nothing within it, the hand moves that far without another query)
+#define SKIN 0.002f    // (m: kept off a surface)
+#define LOSE 0.35f     // (m: a controller this far behind the surface the hand rests on - the hand lets go)
+#define JUMP 0.6f      // (m: the hand moved this far in a frame - a snap turn, a teleport: taken anew)
+enum { W_FREE, W_TOUCH, W_LOST };
+typedef struct {
+    int mode;
+    bool have;
+    V3 r;          // (the grip's middle as drawn last frame, world)
+    V3 tip;        // (... the tips from it then)
+    V3 clr;        // (free: the whole hand's sphere was clear of the world by CLEAR around here - no query while it stays within)
+    bool clr_ok;
+    V3 want_prev;  // (... where the controller put it then)
+    V3 n;          // (touching: the surface's normal)
+    double t, since;
+    float depth;   // (how far the controller is behind the surface, m)
+    int touches;
+} WHand;
+static WHand g_h[2];
+static double g_hands_cost, g_hands_max;
+static int g_hands_n, g_lost_n, g_busy_frames;
+
+// the sphere from r toward w: stopped at the surface, the rest slid along it (up to 3 surfaces: a corner); the normal of
+// the last surface met. Each sweep starts BACK off the surface the sphere rests on (n0 / the one just met): a query
+// starting at the surface itself doesn't see it (the game's queries leave out what a shape starts touching). A query not
+// asked (the step began): it stays where it was
+#define BACK 0.02f
+static V3 sweep(struct Cpu *c, V3 r, V3 w, float rad, float sc, const V3 *n0, V3 *nrm, bool *met) {
+    *met = false;
+    V3 bo = n0 ? *n0 : v3(0, 0, 0);
+    for (int it = 0; it < 3; it++) {
+        if (len(sub(w, r)) < 1e-5f) break;
+        Hit h;
+        V3 a = add(r, mul(bo, BACK * sc)), d = sub(w, a);
+        float dl = len(d);
+        int k = cast(c, a, w, rad, g_mask, &h);
+        if (k < 0) break;
+        if (!k) { r = w; break; }
+        *met = true, *nrm = h.n, bo = h.n;
+        V3 dir = mul(d, 1.0f / dl);
+        float back = SKIN * sc / fmaxf(-dot(dir, h.n), 0.05f);  // (kept SKIN off the surface along the way it came)
+        r = add(a, mul(dir, fmaxf(h.f * dl - back, 0)));
+        V3 rest = sub(w, r);
+        w = add(r, sub(rest, mul(h.n, dot(rest, h.n))));  // (what's left of the move, along the surface)
+    }
+    return r;
+}
+
+// ---- the ground under the feet (body.c's standing stance): asked once per spot a foot plants or steps on, kept
+// (the world doesn't move) - a sphere from KNEE over the spot down to KNEE under it; the surface's height right under
+// the spot (its plane through the point met) and its normal. body.c asks from its own thread (vr_world_ground: what's known,
+// else the spot queued); the queries run here, on the game thread, a few a frame.
+#define NGR 16
+#define KNEE 0.6f
+typedef struct { float x, z, y0, gy, n[3]; int state; uint64_t used; } GSpot;  // (state 0 free, 1 queued, 2 found, 3 nothing there)
+static GSpot g_gr[NGR];
+static pthread_mutex_t g_grlk = PTHREAD_MUTEX_INITIALIZER;
+static int g_gr_n;  // (queries asked for the feet since the last log)
+int vr_world_ground(const float p[3], float *gy, float n[3]) {
+    if (!g_ok || !g_on) return -1;
+    pthread_mutex_lock(&g_grlk);
+    int k = -1, lru = 0;
+    for (int i = 0; i < NGR; i++) {
+        GSpot *s = &g_gr[i];
+        if (s->state && fabsf(s->x - p[0]) < 0.01f && fabsf(s->z - p[2]) < 0.01f && fabsf(s->y0 - p[1]) < 0.3f) { k = i; break; }
+        if (g_gr[i].used < g_gr[lru].used || (g_gr[lru].state && !g_gr[i].state)) lru = i;
+    }
+    int r = 0;
+    if (k < 0) g_gr[lru] = (GSpot){p[0], p[2], p[1], 0, {0, 1, 0}, 1, vr_present_count};
+    else {
+        GSpot *s = &g_gr[k];
+        s->used = vr_present_count;
+        if (s->state == 2) *gy = s->gy, memcpy(n, s->n, 12), r = 1;
+        else if (s->state == 3) r = -1;
+    }
+    pthread_mutex_unlock(&g_grlk);
+    return r;
+}
+static void ground_service(struct Cpu *c, float sc) {
+    GSpot q[4];
+    int idx[4], nq = 0;
+    pthread_mutex_lock(&g_grlk);
+    for (int i = 0; i < NGR && nq < 4; i++) if (g_gr[i].state == 1) q[nq] = g_gr[i], idx[nq++] = i;
+    pthread_mutex_unlock(&g_grlk);
+    for (int k = 0; k < nq; k++) {
+        Hit h;
+        V3 a = v3(q[k].x, q[k].y0 + KNEE * sc, q[k].z), b = v3(q[k].x, q[k].y0 - KNEE * sc, q[k].z);
+        int r = cast(c, a, b, 0.005f * sc, g_mask, &h);  // (thin: right under the spot - a step's edge isn't the surface beside it)
+        if (r < 0) continue;
+        g_gr_n++;
+        float gy = 0;
+        V3 n = v3(0, 1, 0);
+        if (r == 1 && h.n.y > 0.2f) {  // (the plane met, right under the spot)
+            gy = h.p.y;
+            if (h.n.y > 0.866f) n = h.n, gy = h.p.y - (n.x * (q[k].x - h.p.x) + n.z * (q[k].z - h.p.z)) / n.y;  // (a slope a foot stands on)
+            if (fabsf(gy - h.p.y) > 0.05f * sc) gy = h.p.y;  // (an edge, a steep face: level, at the point met)
+        }
+        pthread_mutex_lock(&g_grlk);
+        GSpot *s = &g_gr[idx[k]];
+        if (s->state == 1 && s->x == q[k].x && s->z == q[k].z) s->gy = gy, s->n[0] = n.x, s->n[1] = n.y, s->n[2] = n.z, s->state = r == 1 && h.n.y > 0.2f ? 2 : 3;
+        pthread_mutex_unlock(&g_grlk);
+    }
+}
+
+void vr_world_hands(struct Cpu *c, VrBody *b) {
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t last;
+    if (!g_ok || !g_on || !b->valid || !b->first || vr_in_event()) { g_h[0].have = g_h[1].have = false; return; }
+    if (vr_present_count == last || pthread_mutex_trylock(&lk)) return;
+    last = vr_present_count;
+    double t0 = now_s(), t = t0;
+    float sc = b->scale > 1e-4f ? b->scale : 1.0f, as = vr_arm_scale_now() > 0.1f ? vr_arm_scale_now() : 1.0f;
+    V3 you = at3(b->head_joint);
+    if (dot(you, you) == 0) you = sub(at3(b->head), at3(b->lean));
+    V3 head = at3(b->head);
+    bool busy = __atomic_load_n(&g_in_step, __ATOMIC_SEQ_CST) != 0;  // (the world's step under way: last frame's surfaces)
+    if (busy) g_busy_frames++;
+    if (g_probe && !busy && vr_present_count % 300 == 0) probe(c, head, sc, b->yaw, at3(b->feet));
+    if (!busy) ground_service(c, sc);
+    for (int hd = 0; hd < 2; hd++) {
+        WHand *H = &g_h[hd];
+        if (!b->hand_valid[hd]) { H->have = false; continue; }
+        V3 hand = at3(b->hand[hd]), fz = at3(b->hand_rot[hd] + 6);
+        V3 want = add(you, mul(sub(hand, you), as));  // (the drawn grip: body.c reaches for it there - the arms' scale)
+        V3 tipd = mul(norm(fz), -TIP * sc);           // (the fingers: where the controller points)
+        float dt = H->have ? (float)(t - H->t) : 0;
+        V3 got = want, n = v3(0, 1, 0);
+        bool met = false;
+        if (busy) {  // (no queries: kept out of the surface it rests on)
+            if (H->have && H->mode == W_TOUCH) {
+                float in = dot(sub(H->r, want), H->n);
+                if (in > 0) got = add(want, mul(H->n, in)), met = true, n = H->n;
+            }
+        } else {
+            Hit h;
+            if (!H->have || len(sub(want, H->want_prev)) > JUMP * sc) {  // (taken anew: in the world if the way from the head is clear)
+                H->have = true, H->r = want, H->tip = tipd, H->clr_ok = false;
+                H->mode = cast(c, head, want, R_MID * sc, g_mask, &h) == 1 ? W_LOST : W_FREE;
+            }
+            if (H->mode == W_LOST) {  // (let go: through the world, until the way from the head is clear)
+                if (cast(c, head, want, R_MID * sc, g_mask, &h) == 0) H->mode = W_FREE, VLOG("world: hand %d back out of the world\n", hd);
+            } else if (H->mode == W_TOUCH && len(sub(want, H->want_prev)) < 0.002f * sc && len(sub(tipd, H->tip)) < 0.002f * sc) {
+                got = H->r, n = H->n, met = true;  // (resting, the controller still: where it rests - no query)
+            } else if (H->mode == W_FREE && H->clr_ok && len(sub(add(want, mul(tipd, 0.5f)), H->clr)) < CLEAR * sc) {
+                // (still within the space found clear: no query)
+            } else if (H->mode == W_FREE && cast(c, H->clr_ok ? H->clr : add(H->r, mul(H->tip, 0.5f)), add(want, mul(tipd, 0.5f)),
+                                                 (R_ALL + CLEAR) * sc, g_mask, &h) == 0) {
+                H->clr = add(want, mul(tipd, 0.5f)), H->clr_ok = true;  // (nothing near the whole hand's way, by CLEAR: as the controller has it)
+            } else {
+                H->clr_ok = false;
+                got = sweep(c, H->r, want, R_MID * sc, sc, H->mode == W_TOUCH ? &H->n : NULL, &n, &met);
+                // (the fingers' tips, from the grip's middle as it now is: pushed back as far as they'd go in)
+                V3 nt;
+                bool mt = false;
+                V3 tw = add(got, tipd), tg = sweep(c, got, tw, R_TIP * sc, sc, met ? &n : NULL, &nt, &mt);
+                if (mt) {
+                    float in = dot(sub(tg, tw), nt);
+                    if (in > 0) got = add(got, mul(nt, in)), met = true, n = nt;
+                }
+            }
+            if (H->mode == W_LOST) got = want, met = false;
+        }
+        float depth = met ? dot(sub(got, want), n) / sc : 0;
+        if (H->mode != W_FREE || met) H->clr_ok = false;
+        if (met && depth > LOSE) {  // (too far in: the hand lets go and snaps to the controller)
+            H->mode = W_LOST, got = want, met = false, g_lost_n++;
+            VLOG("world: hand %d let go - the controller %.2f m behind the surface (normal %+.2f %+.2f %+.2f): snapped to it\n", hd, depth, n.x, n.y, n.z);
+            vr_haptic(hd, 0.25f, 0.04f);
+        } else if (H->mode != W_LOST) {
+            if (met && H->mode != W_TOUCH) {  // (a touch: felt, by how fast it came)
+                float sp = dt > 1e-4f && dt < 0.2f ? len(sub(want, H->want_prev)) / (dt * sc) : 0;
+                float amp = fminf(0.12f + 0.22f * sp, 0.9f), sec = fminf(0.015f + 0.012f * sp, 0.06f);
+                vr_haptic(hd, amp, sec);
+                H->since = t, H->touches++;
+                if (g_log) VLOG("world: hand %d touches at %.3f %.3f %.3f, normal %+.2f %+.2f %+.2f, %.2f m/s - a buzz %.2f for %.0f ms\n", hd,
+                                got.x, got.y, got.z, n.x, n.y, n.z, sp, amp, sec * 1000);
+            }
+            H->mode = met ? W_TOUCH : W_FREE;
+            H->depth = depth;
+            if (met) H->n = n;
+        }
+        if (g_trace) VLOG("world trace %llu hand %d: %s want %.3f %.3f %.3f (controller %.3f %.3f %.3f) from %.3f %.3f %.3f -> %.3f %.3f %.3f, met %d n %+.2f %+.2f %+.2f\n",
+                          (unsigned long long)vr_present_count, hd, H->mode == W_TOUCH ? "touch" : H->mode == W_LOST ? "lost" : "free", want.x, want.y, want.z,
+                          hand.x, hand.y, hand.z, H->r.x, H->r.y, H->r.z, got.x, got.y, got.z, met, n.x, n.y, n.z);
+        H->r = got, H->tip = tipd, H->want_prev = want, H->t = t, H->have = true;
+        V3 s = mul(sub(got, want), 1.0f / as);  // (the controller's place moved so the drawn grip is where it stopped)
+        if (len(s) > 1e-6f) {
+            for (int k = 0; k < 3; k++) b->hand[hd][k] += (&s.x)[k];
+            if (b->wrist_valid[hd]) for (int k = 0; k < 3; k++) b->wrist[hd][k] += (&s.x)[k];
+        }
+    }
+    double dt = now_s() - t0;
+    g_hands_cost += dt, g_hands_n++;
+    if (dt > g_hands_max) g_hands_max = dt;
+    if (g_log && vr_present_count % (uint64_t)g_log == 0) {
+        int n = g_hands_n ? g_hands_n : 1;
+        VLOG("world: present %llu - hands %s / %s (%.3f / %.3f m in), %.1f queries a frame, %.1f us a frame (max %.1f; the longest query %.1f us, %d over "
+             "0.2 ms), %d frames in the world's step (no queries; %d queries not asked), %d for the feet, %d steps %.2f ms (max %.2f), %d let go\n",
+             (unsigned long long)vr_present_count, g_h[0].mode == W_TOUCH ? "touch" : g_h[0].mode == W_LOST ? "lost" : "free",
+             g_h[1].mode == W_TOUCH ? "touch" : g_h[1].mode == W_LOST ? "lost" : "free", g_h[0].depth, g_h[1].depth,
+             (double)g_ncast / n, g_hands_cost / n * 1e6, g_hands_max * 1e6, g_cast_max * 1e6, g_nslow, g_busy_frames, g_nbusy, g_gr_n,
+             g_nstep, g_nstep ? g_step_t / g_nstep * 1e3 : 0, g_step_max * 1e3, g_lost_n);
+        g_hands_cost = g_hands_max = 0, g_hands_n = 0, g_ncast = 0, g_cost = 0, g_cast_max = 0, g_nslow = 0, g_busy_frames = 0, g_nbusy = 0, g_gr_n = 0;
+        g_step_t = g_step_max = 0, g_nstep = 0;
+    }
+    pthread_mutex_unlock(&lk);
+}
+bool vr_world_touch(int h, float n[3], float *depth) {  // (that hand rests on the world: its normal, how far the controller is in)
+    if (h < 0 || h > 1 || g_h[h].mode != W_TOUCH || !g_h[h].have) return false;
+    if (n) n[0] = g_h[h].n.x, n[1] = g_h[h].n.y, n[2] = g_h[h].n.z;
+    if (depth) *depth = g_h[h].depth;
+    return true;
+}
+
+void vr_world_install(uint64_t title_id) {
+    const char *e;
+    g_za = title_id != PLA_TITLE;
+    if ((e = getenv("LEGENDSVR_WORLD"))) g_on = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_WORLD_LOG"))) g_log = atoi(e);
+    if ((e = getenv("LEGENDSVR_WORLD_PROBE"))) g_probe = atoi(e);
+    if ((e = getenv("LEGENDSVR_WORLD_TRACE"))) g_trace = atoi(e);
+    g_mask = g_za ? ZA_LAYERS : PLA_GROUND_LAYERS;
+    if ((e = getenv("LEGENDSVR_WORLD_MASK"))) g_mask = (uint32_t)strtoul(e, NULL, 16);
+    g_ok = true;
+    if (vr_api->register_fnhook && vr_api->call_original) vr_api->register_fnhook(g_za ? ZA_STEP : PLA_STEP, step_hook);
+    else g_ok = false;
+    VLOG("world: the hands meet the world%s (layers %x)\n", !g_on ? " - off (LEGENDSVR_WORLD=0)" : !g_ok ? " - not in this game yet" : "", g_mask);
+}
