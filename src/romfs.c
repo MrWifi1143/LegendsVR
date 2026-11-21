@@ -121,22 +121,24 @@ uint8_t *vr_game_file(const char *rel, size_t *n) {
 
 static Src g_trpfs;
 
+// (g_state stays 0 while it's being opened - reading data.trpfd takes a while: other threads asking whether a file
+// failed meanwhile were told yes, and gave up on it - collide.c's meshes, 2026-11-21)
 static bool open_romfs(void) {
     if (g_state) return g_state > 0;
-    g_state = -1;
     Src fd;
     if (!src_open(&fd, "arc/data.trpfd") || !src_open(&g_trpfs, "arc/data.trpfs")) {
         VLOG("romfs: no arc/data.trpfd / data.trpfs (the belt's Z-A models and icons not drawn)\n");
+        g_state = -1;
         return false;
     }
     g_fd = src_read(&fd, 0, fd.size);
     uint8_t *head = src_read(&g_trpfs, 0, 16);
-    if (!g_fd || !head || memcmp(head, "ONEPACK", 7)) { free(head); VLOG("romfs: data.trpfd / data.trpfs not readable\n"); return false; }
+    if (!g_fd || !head || memcmp(head, "ONEPACK", 7)) { free(head); VLOG("romfs: data.trpfd / data.trpfs not readable\n"); g_state = -1; return false; }
     memcpy(&g_toff, head + 8, 8);
     free(head);
     uint64_t total = g_trpfs.size;
     g_tab = g_toff < total ? src_read(&g_trpfs, g_toff, total - g_toff) : NULL;
-    if (!g_tab) return false;
+    if (!g_tab) { g_state = -1; return false; }
     g_fdb = (Fb){g_fd, (size_t)fd.size}, g_tb = (Fb){g_tab, (size_t)(total - g_toff)};
     g_dec = calloc(1, 0x80000);
     g_state = 1;

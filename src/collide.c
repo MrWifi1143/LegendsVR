@@ -215,10 +215,14 @@ static void shape_mesh(Info *in, const float *pos, const uint8_t *jnt, const flo
         dom[v] = jnt[4 * v + k], cnt[dom[v]]++;
         ylo = fminf(ylo, pos[3 * v + 1]), yhi = fmaxf(yhi, pos[3 * v + 1]);
     }
-    // (the right model? its mesh about as tall as its skeleton - a mesh rises past its top joints, not under most of them)
+    // (the right model? about as tall as its skeleton - between half and three times its joints' height - and its
+    // vertices' joints all the skeleton's)
     float mh = yhi - ylo;
-    if (in->height > 1e-3f && (mh < 0.8f * in->height || mh > 3.0f * in->height + 0.05f)) {
-        VLOG("collide: #%d's mesh (%.2f high) doesn't fit its skeleton (%.2f): shaped from the bones\n", in->species, mh, in->height);
+    uint32_t lost = 0;
+    for (int j = 0; j < 256; j++) if (sbone[j] < 0) lost += (uint32_t)cnt[j];
+    if ((in->height > 1e-3f && (mh < 0.5f * in->height || mh > 3.0f * in->height + 0.05f)) || lost > nv / 20) {
+        VLOG("collide: #%d's mesh (%.2f high, %u of %u vertices on joints it hasn't) doesn't fit its skeleton (%.2f high): shaped from the bones\n",
+             in->species, mh, lost, nv, in->height);
         free(dom), in->mesh = -1;
         return;
     }
@@ -281,7 +285,7 @@ static void mesh_step(Info *in, const int16_t *slots) {
     if (in->mesh == 0) {
         char stem[140];
         int st = vr_za_model_stem(in->species, in->form, stem, sizeof stem);
-        if (st < 0) { in->mesh = -1; return; }
+        if (st < 0) { in->mesh = -1; VLOG("collide: #%d form %d not in the catalog: shaped from the bones\n", in->species, in->form); return; }
         if (st == 0) return;
         snprintf(in->path[0], sizeof in->path[0], "%s.trmdl", stem);
         in->mesh = 1;
@@ -289,21 +293,21 @@ static void mesh_step(Info *in, const int16_t *slots) {
     if (in->mesh == 1) {
         const uint8_t *d = vr_romfs_get(in->path[0], &n);
         char nm[96];
-        if (!d) { if (vr_romfs_failed(in->path[0])) in->mesh = -1; return; }
+        if (!d) { if (vr_romfs_failed(in->path[0])) in->mesh = -1, VLOG("collide: %s not read\n", in->path[0]); return; }
         bool ok = vr_trmdl_mesh(d, n, nm, sizeof nm);
         const char *sl = strrchr(in->path[0], '/');
         char dir[160];
         snprintf(dir, sizeof dir, "%.*s", sl ? (int)(sl - in->path[0] + 1) : 0, in->path[0]);
         if (ok) snprintf(in->path[1], sizeof in->path[1], "%s%s", dir, nm);
         vr_romfs_drop(in->path[0]);
-        if (!ok) { in->mesh = -1; return; }
+        if (!ok) { in->mesh = -1; VLOG("collide: %s has no mesh named\n", in->path[0]); return; }
         in->mesh = 2;
     }
     if (in->mesh == 2) {
         const uint8_t *d = vr_romfs_get(in->path[1], &n);
         char nm[96];
-        if (!d) { if (vr_romfs_failed(in->path[1])) in->mesh = -1; return; }
-        if (!vr_trmsh_buffer(d, n, nm, sizeof nm)) { in->mesh = -1; vr_romfs_drop(in->path[1]); return; }
+        if (!d) { if (vr_romfs_failed(in->path[1])) in->mesh = -1, VLOG("collide: %s not read\n", in->path[1]); return; }
+        if (!vr_trmsh_buffer(d, n, nm, sizeof nm)) { in->mesh = -1, VLOG("collide: %s has no buffer named\n", in->path[1]); vr_romfs_drop(in->path[1]); return; }
         const char *sl = strrchr(in->path[1], '/');
         char dir[160];
         snprintf(dir, sizeof dir, "%.*s", sl ? (int)(sl - in->path[1] + 1) : 0, in->path[1]);
@@ -313,7 +317,10 @@ static void mesh_step(Info *in, const int16_t *slots) {
     if (in->mesh == 3) {
         size_t mn = 0;
         const uint8_t *m = vr_romfs_get(in->path[1], &mn), *b = vr_romfs_get(in->path[2], &n);
-        if (!m || !b) { if (vr_romfs_failed(in->path[1]) || vr_romfs_failed(in->path[2])) in->mesh = -1; return; }
+        if (!m || !b) {
+            if (vr_romfs_failed(in->path[1]) || vr_romfs_failed(in->path[2])) in->mesh = -1, VLOG("collide: %s / its buffer not read\n", in->path[1]);
+            return;
+        }
         float *pos, *wt;
         uint8_t *jnt;
         uint32_t nv;
@@ -618,9 +625,9 @@ void vr_collide_frame(uint64_t present) {
         nb++;
         const Info *in = &g_info[b->info];
         V3 d = sub(b->root, v3(g_player[0], g_player[1], g_player[2]));
-        VLOG("collide: body %llx %s %s #%d, %d shapes (%s), at %.2f m (%+.2f %+.2f %+.2f)\n", (unsigned long long)b->sk,
+        VLOG("collide: body %llx %s %s #%d, %d shapes (%s %d), at %.2f m (%+.2f %+.2f %+.2f)\n", (unsigned long long)b->sk,
              b->kind == K_HUMAN ? "person" : b->species ? "pokemon" : "creature", b->name[0] ? b->name : "-", b->species, b->ncap,
-             in->kind == K_HUMAN ? "rig" : in->mesh == 4 ? "mesh" : "bones", len(d), d.x, d.y, d.z);
+             in->kind == K_HUMAN ? "rig" : in->mesh == 4 ? "mesh" : "bones", in->mesh, len(d), d.x, d.y, d.z);
     }
     VLOG("collide: %d bodies near; cost: record %.1f us a frame (%d records), push %.1f us (%d calls); the nearest other body %.1f m away\n", nb,
          g_t_rec * 1e6 / g_log, g_n_rec, g_t_push * 1e6 / g_log, g_n_calls, g_nearest);
