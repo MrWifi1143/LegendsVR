@@ -2042,7 +2042,7 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
         g_copy = sk, g_copy_seen = vr_present_count;
     } else {
         g_sig = skel_sig(par, n);
-        vr_collide_player(bp, vr_present_count);
+        vr_collide_player(bp, vr_present_count, t_owner);
         if (g_copy && vr_present_count - g_copy_seen < 30 && vr_in_event()) return 0;  // (a copy acts: the field body as the game has it)
     }
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;  // (one copy: the player's is posed once at a time)

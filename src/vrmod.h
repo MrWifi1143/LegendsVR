@@ -282,7 +282,7 @@ typedef struct {
 } VrContact;
 void vr_collide_install(uint64_t title_id, const int *human_slots);
 uint64_t vr_collide_owner(struct Cpu *c);
-void vr_collide_player(const float pos[3], uint64_t present);
+void vr_collide_player(const float pos[3], uint64_t present, uint64_t owner);  // (owner: its game object, as vr_collide_owner found it; 0 not known)
 void vr_collide_record(uint64_t sk, uint64_t skinning, int n, const float *bones, const int16_t *par, const float *inv,
                        const int16_t *slots, const float *wm, uint64_t present);
 bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, float shift[3]);

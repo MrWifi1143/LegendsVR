@@ -185,6 +185,7 @@ typedef struct {
     int form;
     V3 fwd;                // (world: which way it faces, level)
     double next_heavy;     // (a grip on it too heavy to lift: its cry not again before then)
+    uint64_t bb;           // (Z-A: its animation's blackboard - its wait_int: in a battle?)
     uint64_t pres[4], pres_id[4];  // (Z-A: its physics presences (the NPC / Pokemon layers): out of the player's step in first person)
     int npres;
     uint64_t pres_tried;   // (the present they were last looked for)
@@ -515,6 +516,7 @@ static uint64_t pla_comp(uint64_t owner, uint64_t vt) {
 }
 static void spc_step(struct Cpu *c);
 
+static uint64_t za_blackboard(uint64_t node);
 static void owner_read(Body *b, Info *in) {
     b->checked = b->owner, b->species = 0, b->name[0] = 0;
     if (!b->owner || rd64(b->owner) != g_cg->owner_vt) { b->owner = 0; return; }
@@ -530,14 +532,75 @@ static void owner_read(Body *b, Info *in) {
                 b->species = (int)sp, rd(comps[i] + 0x114, &form, 2);
         }
     b->form = form < 64 ? form : 0;
+    b->bb = b->species > 0 ? za_blackboard(b->owner) : 0;
     if (b->species > 0 && in->rad) {
         in->kind = K_POKE;
         if (in->species != b->species) in->species = b->species, in->form = form < 64 ? form : 0, in->mesh = 0;
     }
 }
 
-void vr_collide_player(const float pos[3], uint64_t present) {  // (body.c: where the player's body is - its feet; each pose)
+// ---- Z-A's battles (the field's: no screen of their own, the player walks on): every character's animation blackboard has
+// wait_int - 3 is "battle wait" (its motion set's #0_battlewait#_loop: the wait between moves) for the trainer and both
+// Pokemon in a battle, set as it starts and put back (1 / 2) as it ends - the player's own 3 means the player is in one.
+// Its value isn't kept in the blackboard (only who listens to it), so each set is caught on its way in: the int setter
+// 0x700010aad4 (x0 the blackboard, x1 -> {u8 1, u32 index}, w2 the value), the index's name hash checked.
+// (Lua-traced 2026-11-21, a wild Gastly fought in Lumiose's cemetery: the partner, the player, the Gastly to 3 as Totodile
+// attacked.) No Pokemon is picked up, petted or punched while the player battles, nor one in a battle of its own; one
+// held is let go when a battle starts. (Arceus' battles have their own screen: vr_in_event.)
+#define NWAIT 128
+static struct { uint64_t bb; int val; } g_wait[NWAIT];
+static int g_nwait;
+static uint64_t g_wait_hash;
+static volatile uint64_t g_player_owner, g_player_bb;
+static volatile bool g_za_battle;
+static pthread_mutex_t g_wait_lock = PTHREAD_MUTEX_INITIALIZER;  // (after g_lock when both)
+static int bb_int_hook(struct Cpu *c, uint64_t addr) {
+    (void)addr;
+    const uint64_t *x = (const uint64_t *)c;
+    uint64_t bb = x[0], key = x[1];
+    if (bb < 0x10000 || key < 0x10000 || *(const uint64_t *)(uintptr_t)bb != ZA_BB_VT) return 0;
+    uint32_t idx = *(const uint32_t *)(uintptr_t)(key + 4);
+    uint64_t tb = *(const uint64_t *)(uintptr_t)(bb + 0x68), te = *(const uint64_t *)(uintptr_t)(bb + 0x70);
+    if (!tb || (uint64_t)idx * 0x40 + 8 > te - tb || *(const uint64_t *)(uintptr_t)(tb + (uint64_t)idx * 0x40) != g_wait_hash) return 0;
+    int v = (int)(uint32_t)x[2];
+    pthread_mutex_lock(&g_wait_lock);
+    int k = -1;
+    for (int i = 0; i < g_nwait; i++) if (g_wait[i].bb == bb) k = i;
+    if (k < 0) k = g_nwait < NWAIT ? g_nwait++ : (int)((bb >> 6) % NWAIT);
+    int was = g_wait[k].bb == bb ? g_wait[k].val : 0;
+    g_wait[k].bb = bb, g_wait[k].val = v;
+    pthread_mutex_unlock(&g_wait_lock);
+    if (bb == g_player_bb && (v == 3) != g_za_battle) {
+        g_za_battle = v == 3;
+        VLOG("battle: %s (the player's wait_int %d, present %llu)\n", v == 3 ? "the player is in one - no Pokemon picked up, petted or punched" :
+             "over", v, (unsigned long long)vr_present_count);
+    } else if ((v == 3) != (was == 3)) VLOG("battle: blackboard %llx's wait_int %d%s\n", (unsigned long long)bb, v, v == 3 ? " - in a battle" : "");
+    return 0;
+}
+static int wait_of(uint64_t bb) {  // (0 not known)
+    int v = 0;
+    pthread_mutex_lock(&g_wait_lock);
+    for (int i = 0; bb && i < g_nwait; i++) if (g_wait[i].bb == bb) v = g_wait[i].val;
+    pthread_mutex_unlock(&g_wait_lock);
+    return v;
+}
+static bool g_battles = true;  // (LEGENDSVR_ZA_BATTLES=0: battles not looked at - the old way, a test's A/B)
+static bool in_battle(const Body *b) {  // (no taking hold, petting or punching: the player's battle, or its own)
+    return g_za && g_battles && (g_za_battle || (b && b->species > 0 && wait_of(b->bb) == 3));
+}
+
+void vr_collide_player(const float pos[3], uint64_t present, uint64_t owner) {  // (body.c: where the player's body is - its feet; each pose)
     g_player[0] = pos[0], g_player[1] = pos[1], g_player[2] = pos[2], g_player_present = present;
+    static uint64_t tried;
+    if (g_za && owner && owner != g_player_owner && present >= tried + 60) {  // (Z-A: the player's node - its blackboard: battles)
+        tried = present;
+        // (the player's node by its name - whatever stands at the player's place (one held, the ride) comes here too)
+        char nm[8] = {0};
+        uint64_t np = rd64(owner + 0x2b8), nl = rd64(owner + 0x2c0);
+        if (nl != 6 || !rd(np, nm, 6) || memcmp(nm, "Player", 6)) return;
+        uint64_t bb = za_blackboard(owner);
+        if (bb) g_player_owner = owner, g_player_bb = bb, VLOG("battle: the player's blackboard %llx (node %llx)\n", (unsigned long long)bb, (unsigned long long)owner);
+    }
 }
 
 // A skeleton other than the player's being made a palette (body.c palette_maker): kept with its shape if near
@@ -825,6 +888,11 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
     if (H->state != HOLD_NONE || !g_hold_can || !g_holdtest || gr <= GRIP_ON || g_grip_on[h] <= g_grip_used[h] || t - g_grip_on[h] > 0.4) return;
     if (!pb || !c->on || c->sk != pb->sk || t - c->last > 0.15) return;  // (a squeeze in the air: nothing)
     g_grip_used[h] = g_grip_on[h];
+    if (pb->kind == K_POKE && in_battle(pb)) {  // (Z-A: a battle on - the player's, or its own)
+        vr_haptic(h, 0.3f, 0.05f);
+        VLOG("hold: hand %d grips #%d - %s: not taken\n", h, pb->species, g_za_battle ? "the player is in a battle" : "it's in a battle");
+        return;
+    }
     if (vr_throw_holding(h)) return;  // (a ball in that hand)
     float kg = pb->kind == K_POKE && pb->species > 0 ? weight_kg(pb->species, pb->form) : -1;
     if (pb->kind == K_POKE && pb->species > 0 && kg < 0) kg = 50.0f;  // (its weight not known: as a medium one)
@@ -971,7 +1039,12 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
     if (g_log && c->on && !coming && !c->punched && t - c->since >= PUNCH_WINDOW && c->vin > 0)
         VLOG("collide: hand %d came in at %.2f m/s into the surface (%.2f m/s), bone %d, normal %+.2f %+.2f %+.2f\n", h, c->vin, c->vmax, c->bone,
              c->normal.x, c->normal.y, c->normal.z), c->punched = true;
-    if (g_punch && coming && pb && c->vin >= PUNCH_SPEED && t >= pb->next_punch && (pb->owner || pb->species)) {
+    bool battle = pb && pb->kind == K_POKE && in_battle(pb);  // (Z-A: no petting or punching a Pokemon while a battle is on)
+    if (battle && coming && c->vin >= PUNCH_SPEED && t >= pb->next_punch) {
+        pb->next_punch = t + PUNCH_EVERY, c->punched = true;
+        VLOG("punch: hand %d hits #%d at %.2f m/s - a battle is on: no reaction\n", h, pb->species, c->vin);
+    }
+    if (g_punch && !battle && coming && pb && c->vin >= PUNCH_SPEED && t >= pb->next_punch && (pb->owner || pb->species)) {
         pb->next_punch = t + PUNCH_EVERY, c->punch_t = t, c->punched = true;
         if (pb->next_pet < t + PUNCH_NO_PET) pb->next_pet = t + PUNCH_NO_PET;
         VLOG("punch: hand %d punches %s%s%s(#%d, skeleton %llx) at %.2f m/s into it, bone %d, normal %+.2f %+.2f %+.2f\n", h,
@@ -982,7 +1055,7 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
     }
     // petting: on a Pokémon's upper side, not shoving into it, still or moving across it gently - not just punched
     bool gentle = pb && t - c->last < 0.05 && c->kind == K_POKE && pb->species > 0 && c->normal.y > 0.35f && c->depth < 0.25f * sc &&
-                  c->speed < 0.8f * sc && t - c->punch_t > PUNCH_NO_PET;
+                  c->speed < 0.8f * sc && t - c->punch_t > PUNCH_NO_PET && !battle;
     if (g_pet && gentle) {
         if (!c->pet_since || t - c->pet_last > 0.25) c->pet_since = t;
         c->pet_last = t;
@@ -1421,7 +1494,7 @@ static void hold_step1(struct Cpu *c) {
     pthread_mutex_lock(&g_lock);
     const Body *b = NULL;
     for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == H->sk) b = &g_bodies[i];
-    bool gone = !b || vr_present_count - b->present > 30;
+    bool gone = !b || vr_present_count - b->present > 30, battle = g_za && in_battle(b);
     float ground = H->ground0 + (g_player[1] - H->feet0);
     V3 me = v3(g_player[0], g_player[1], g_player[2]), at = v3(H->tgt[0], H->tgt[1], H->tgt[2]);
     if (H->state == HOLD_ON && t - H->last > 1.0) H->state = HOLD_DOWN, VLOG("hold: the hands not posed for %.2f s - #%d lowered\n", t - H->last, H->species);
@@ -1430,7 +1503,7 @@ static void hold_step1(struct Cpu *c) {
         if (at.y <= ground + 0.02f) { pthread_mutex_unlock(&g_lock); hold_game_end(c, H, "on its ground"); return; }
     }
     pthread_mutex_unlock(&g_lock);
-    const char *why = gone ? "its body gone - an area change?" : !g_hold_can ? "a menu, an event or a battle - or not first person" :
+    const char *why = battle ? "a battle started" : gone ? "its body gone - an area change?" : !g_hold_can ? "a menu, an event or a battle - or not first person" :
                       len(sub(at, me)) > 3.0f ? "the player far from it" : NULL;
     if (why) { hold_game_end(c, H, why); return; }
     if (!H->game_on) {  // (what moves it: found once)
@@ -1681,6 +1754,17 @@ void vr_collide_body(uint64_t o) {
 
 static void collide_game(struct Cpu *c) {
     if (!vr_api->guest_call || vr_api->abi < 4) return;
+    {   // (LEGENDSVR_TEST_WAIT3=<present>,<present>: the player's wait_int set to 3 (battle wait) at the first, back to 1 at
+        // the second, through the game's own setter - as a battle's start and end set it (tests: a battle's rules without one)
+        static long on = -1, off;
+        if (on < 0) { const char *e = getenv("LEGENDSVR_TEST_WAIT3"); on = 0; if (e) on = atol(e), off = strchr(e, ',') ? atol(strchr(e, ',') + 1) : 0; }
+        uint32_t ix;
+        long pc = (long)vr_present_count;
+        if (on && g_za && g_player_bb && (pc == on || pc == off) && bb_index(g_player_bb, 0x68, g_wait_hash, &ix)) {
+            static long done;
+            if (done != pc) done = pc, bb_set(c, ZA_BB_SET_INT, g_player_bb, ix, pc == on ? 3 : 1), VLOG("test: the player's wait_int set to %d\n", pc == on ? 3 : 1);
+        }
+    }
     if (!g_za) pla_emote_step(c), spc_step(c);
     {
         double h0 = g_log ? now_s() : 0;
@@ -1763,7 +1847,10 @@ void vr_collide_install(uint64_t title_id, const int *human_slots) {
     if ((e = getenv("LEGENDSVR_PET_PLA"))) g_pla_mode = atoi(e) >= 1 && atoi(e) <= 3 ? atoi(e) : 1;
     if ((e = getenv("LEGENDSVR_COLLIDE_LOG"))) g_log = atoi(e) > 0 ? atoi(e) : 0;
     g_holdtest = !(e = getenv("LEGENDSVR_HOLD")) || atoi(e) != 0;
+    g_wait_hash = vr_fnv64("wait_int", 8);
     if ((e = getenv("LEGENDSVR_PERSONAL_SPACE"))) g_personal = strcmp(e, "game") != 0;
+    if ((e = getenv("LEGENDSVR_ZA_BATTLES"))) g_battles = atoi(e) != 0;
+    if (title_id == 0x0100F43008C44000ull && vr_api->register_fnhook) vr_api->register_fnhook(ZA_BB_SET_INT, bb_int_hook);  // (Z-A's battles)
     memcpy(g_hslot, human_slots, sizeof g_hslot);
     for (size_t i = 0; i < sizeof k_cgames / sizeof *k_cgames; i++)
         if (k_cgames[i].title == title_id) g_cg = &k_cgames[i];
