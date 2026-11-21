@@ -288,6 +288,7 @@ void vr_collide_record(uint64_t sk, uint64_t skinning, int n, const float *bones
 bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, float shift[3]);
 bool vr_collide_contact(int h, VrContact *out);
 void vr_collide_frame(uint64_t present);
+void vr_collide_game(struct Cpu *c);  // (camera.c, a game thread: petting reactions run)
 // model.c: skinned meshes (collide.c): a .trmdl's first mesh's file name, a .trmsh's buffer's, every shape's
 // positions, joints (palette slots) and weights
 bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);
