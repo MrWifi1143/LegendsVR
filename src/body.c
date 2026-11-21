@@ -302,12 +302,15 @@ typedef struct {
     int slot[S_COUNT];
     int attach[2];  // (the hands' attach joints' palette slots, left, right: what the character holds sits there)
     int uroll[2];   // (the upper arms' twist joints, arm_01_roll, left, right)
+    int esub[2];    // (the elbows' helper joints, arm_02_sub, left, right: at the elbow, on the forearm)
+    float uroll_k;  // (how much of the upper arm's twist (relative to the shoulder) its roll joint takes: arm_helpers)
     int leg[G_COUNT];
 } Game;
 static const Game k_games[] = {
     // Legends: Arceus: spine_02, neck, head; arm_01, arm_02, hand, hand_roll, arm_02_roll (left, right) - the trskl's
     {0x01001F5010DFA000ull, 0x7002a6ba60ull, 0x70029c983cull, 0x100, 0x2a8, 0x410,
      {3, 5, 7, 10, 36, 11, 37, 12, 38, 30, 56, 32, 58}, {29, 55}, {33, 59},  // (left/right_attach_on; _off 28 / 54 at the same place)
+     {31, 57}, 0.40f,  // (the game's own walk: the roll joint's twist 0.40 x the upper arm's + 1.5 degrees, within 0.7)
      // (the legs: the waist 1 (the spine 2, 3 and the hips 62, 63 hang from it), thigh 64 / 69, knee 65 / 70, foot 66 / 71,
      // toe 67 / 72 - by where each sits in the bind pose; 68 / 73 sit on the knees, children of them)
      {1, 2, 64, 69, 65, 70, 66, 71, 67, 72}},
@@ -316,6 +319,7 @@ static const Game k_games[] = {
     // as upper arm, forearm, hand)
     {0x0100F43008C44000ull, 0x700188e920ull, 0x7000e79680ull, 0xb0, 0x1b0, 0x280,
      {2, 4, 6, 8, 36, 9, 37, 10, 38, 31, 59, 30, 58}, {28, 56}, {34, 61},  // (left/right_attach)
+     {29, 57}, 0.0f,  // (the game's own walk: the roll joint's twist stays within 9 degrees while the upper arm's goes -10..46)
      // (the legs: the waist 0 (the spine 1, 2 and the hips 62 hang from it), thigh 63 / 69, knee 64 / 70, foot 65 / 71, toe
      // 66 / 72; 67 / 73 on the knees, 68 / 74 on the thighs)
      {0, 1, 63, 69, 64, 70, 65, 71, 66, 72}},
@@ -501,6 +505,35 @@ static float girdle(Pose *ps, int bs, V3 T, float L, int side) {
     return bth / DEG;
 }
 
+// The arm's helper joints, which the game poses from the arm each frame (its animations have no keys for them) - the IK
+// turns the arm's bones, and these hang from them, so without this they keep the game's pose relative to their parent:
+// - the upper arm's roll joint (arm_01_roll, at the shoulder; it skins most of the sleeve's top, from the shoulder seam
+//   down the upper arm) takes only part of the upper arm's twist relative to the shoulder: Z-A none of it (within 9
+//   degrees while the upper arm's goes -10..46 on the game's walk), Arceus 0.40. Carried whole, a high reach ahead
+//   (the upper arm twisted 65 degrees relative to the shoulder, 47 without the shoulder girdle) twisted the top of the
+//   sleeve with it. The roll keeps the twist the game gave it plus uroll_k of the IK's change;
+// - the elbow's (arm_02_sub, on the forearm at the elbow) sits halfway between the upper arm and the forearm (both
+//   games: 0.50, Z-A up to 0.6 bent far): it takes half the IK's change of the elbow's bend, not all of it.
+// LEGENDSVR_ARM_HELPERS=0: left as they hang (a test's A/B)
+static float twist_rel(const Pose *ps, int c, int ref, V3 ax);
+static M3 rel_now(const Pose *ps, int b);
+static int g_helpers = -1;
+static void arm_helpers(Pose *ps, int r, int bs, int be, float hum0, float ur0, const M3 *r2, V3 elbow) {
+    int ur = g_game->uroll[r] < MAXS ? ps->slot_bone[g_game->uroll[r]] : -1, es = g_game->esub[r] < MAXS ? ps->slot_bone[g_game->esub[r]] : -1;
+    int pu = ps->parent[bs];
+    if (ur >= 0 && ps->parent[ur] == bs && pu >= 0) {
+        V3 bu = norm(sub(bind_pos(ps, be), bind_pos(ps, bs)));
+        float hum1 = twist_rel(ps, bs, pu, bu), ur1 = twist_rel(ps, ur, pu, bu);
+        float d = remainderf(ur0 + g_game->uroll_k * remainderf(hum1 - hum0, 360.0f) - ur1, 360.0f) * DEG;
+        M3 rn = rel_now(ps, ur), t = m3_axis(norm(m3v(&rn, bu)), d);  // (about its own twist axis: its swing kept)
+        turn_tree(ps, ur, &t, bpos(ps, ur));
+    }
+    if (es >= 0 && ps->parent[es] == be) {
+        M3 id = m3_axis(v3(1, 0, 0), 0), r2t = m3_t(r2), half = m3_toward(&id, &r2t, 0.5f);
+        turn_tree(ps, es, &half, elbow);
+    }
+}
+
 static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     int r = side > 0 ? 0 : 1;
     g_ikt[r].on = false;
@@ -509,6 +542,13 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     V3 S = bpos(ps, bs), E = bpos(ps, be), H = bpos(ps, bh);
     float a = len(sub(E, S)), b = len(sub(H, E));
     if (a < 1e-4f || b < 1e-4f) return;
+    if (g_helpers < 0) g_helpers = !getenv("LEGENDSVR_ARM_HELPERS") || atoi(getenv("LEGENDSVR_ARM_HELPERS")) != 0;
+    float hum0 = 0, ur0 = 0;  // (the upper arm's and its roll joint's twist relative to the shoulder, as the game had them)
+    {
+        int ur = g_game->uroll[r] < MAXS ? ps->slot_bone[g_game->uroll[r]] : -1, pu = ps->parent[bs];
+        V3 bu = norm(sub(bind_pos(ps, be), bind_pos(ps, bs)));
+        if (ur >= 0 && pu >= 0) hum0 = twist_rel(ps, bs, pu, bu), ur0 = twist_rel(ps, ur, pu, bu);
+    }
     // the hand as asked (the bind's: pointing on from the forearm, its palm (forearm x forward) x side), and its length
     V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
     V3 tl = mul(norm(cross(bp, bf)), g_sk.thumb[r]);
@@ -590,6 +630,7 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     turn_tree(ps, bs, &r1, S);
     M3 r2 = m3_between(sub(bpos(ps, bh), E2), sub(W, E2));
     turn_tree(ps, be, &r2, E2);
+    if (g_helpers) arm_helpers(ps, r, bs, be, hum0, ur0, &r2, E2);
     // the hand: its twist on the forearm and its bend limited (each once more after the other: they share the axis)
     V3 fa = norm(sub(W, E2));
     M3 Fn = bone_rot(ps, be);
@@ -1148,6 +1189,11 @@ static void stance_body(Pose *ps, const float *wm, const VrBody *vb, const LegGe
 #undef POS_MODEL
 }
 
+static float rot_deg(const M3 *r) { return acosf(fminf(fmaxf((r->m[0] + r->m[4] + r->m[8] - 1) * 0.5f, -1.0f), 1.0f)) * 57.29578f; }
+static float rel_deg(const Pose *ps, int c, int ref) {  // (c's turn relative to ref, from the bind's relation: degrees)
+    M3 a = rel_now(ps, c), b = rel_now(ps, ref), bt = m3_t(&b), d = m3_mul(&bt, &a);
+    return rot_deg(&d);
+}
 static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     static float orig[MAXB * 16];
     memcpy(orig, ps->b, (size_t)ps->n * 64);
@@ -1577,7 +1623,9 @@ static void socket_update(Pose *ps, const float *wm, const VrBody *vb, const boo
 //            across the arm, off a natural one (down, back, a little out): 0 natural, 180 the opposite - up, ahead, in
 //   pro      the hand's twist about the forearm relative to it (pronation / supination) from the bind's; seg: the most
 //            twist between neighbours along the forearm (forearm, its roll joint, the wrist's, the hand: a candy
-//            wrapper); uroll: the upper arm's roll joint's twist relative to the shoulder
+//            wrapper); uroll: the upper arm's roll joint's twist relative to the shoulder (Z-A's game keeps it near 0,
+//            Arceus' 0.4 x hum: arm_helpers); esub: the elbow's helper joint's share of the elbow's bend from the upper
+//            arm (the game's: 0.5; -1 under 8 degrees of bend)
 //   wf/wd    the wrist's bend toward the palm (flexion; - extension) and toward the thumb (radial; - ulnar deviation)
 //   ext/acr/elev  the upper arm behind the chest's plane, across toward the other side, above level
 //   torso    how deep the elbow, forearm, wrist or hand is inside the chest (an elliptic cylinder from the shoulders' width)
@@ -1699,6 +1747,8 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
         float hum = pu >= 0 ? twist_rel(ps, bs, pu, bu) * (float)side : 0;
         int ur = g_game->uroll[h] < MAXS ? ps->slot_bone[g_game->uroll[h]] : -1;
         float uroll = ur >= 0 && pu >= 0 ? twist_rel(ps, ur, pu, bu) * (float)side : 0;
+        int es = g_game->esub[h] < MAXS ? ps->slot_bone[g_game->esub[h]] : -1;
+        float ebend = rel_deg(ps, be, bs), esub = es >= 0 && ebend > 8 ? rel_deg(ps, es, bs) / ebend : -1;
         // the forearm's twist: along it the forearm (0), its roll joint, the wrist's roll joint, the hand
         int r2 = bone_at(ps, S_ARM_02_ROLL + h), rh = bone_at(ps, S_HAND_ROLL + h);
         float t2 = r2 >= 0 && fr >= 0 ? twist_rel(ps, r2, fr, bfa) * (float)side : 0;
@@ -1761,9 +1811,9 @@ static void ik_check(Pose *ps, const float *orig, int pi, const char *name) {
         FLAG(reach < 0.98f && flex < 144 && miss > 1.0f, "MISS");
 #undef FLAG
         VLOG("ikcheck pose=%d name=%s side=%c reach=%.2f miss=%.1f out=%.1f rot=%.0f up=%+.1f fore=%+.1f stretch=%.1f@%d flex=%.0f "
-             "bend=%.0f hum=%+.0f epoint=%.0f uroll=%+.0f pro=%+.0f r2=%+.0f rh=%+.0f seg=%.0f wf=%+.0f wd=%+.0f ext=%.0f acr=%.0f elev=%.0f "
+             "bend=%.0f hum=%+.0f epoint=%.0f uroll=%+.0f esub=%.2f pro=%+.0f r2=%+.0f rh=%+.0f seg=%.0f wf=%+.0f wd=%+.0f ext=%.0f acr=%.0f elev=%.0f "
              "elbow=%+.2f,%+.2f,%+.2f elat=%.1f torso=%.1f@%s gird=%.1f flags=%s\n", pi, name, sc, reach, miss, outcm, rot, ua * 100, fo * 100, worst[h] * 100,
-             wb[h], flex, bside, hum, epoint, uroll, pro, t2, th, seg, wf, wd, ext, acr, elev, dot(el, out), dot(el, up), dot(el, cf), elat, deep,
+             wb[h], flex, bside, hum, epoint, uroll, esub, pro, t2, th, seg, wf, wd, ext, acr, elev, dot(el, out), dot(el, up), dot(el, cf), elat, deep,
              dk >= 0 ? pn[dk] : "-", g_ikt[h].gird, o ? fl : "-");
     }
     if (wother > 0.01f) VLOG("ikcheck pose=%d name=%s other stretch=%.1f@%d\n", pi, name, wother * 100, wob);

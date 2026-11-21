@@ -50,7 +50,7 @@ static const char k_template[] =
     "# before the head is known: eyes this high above the feet, this far ahead\n"
     "# eye_height = 1.45\n"
     "# face_offset = 0.12\n"
-    "# the near plane in first person, meters (Legends: Arceus)\n"
+    "# the near plane in first person, meters\n"
     "# near = 0.03\n"
     "# first person: hands (just them, at the controllers), arms (the body, arms reaching for the controllers), game\n"
     "# body = hands\n"

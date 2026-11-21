@@ -283,6 +283,7 @@ typedef struct {
     uint64_t title, update, eye_off;
     uint64_t target_off;              // (in the camera: the player's position; 0 none)
     uint64_t near_off;                // (in the camera: the near plane; 0 not known)
+    bool near_in_update;              // (the update itself builds the projection from it: set before it while first person lasts)
     uint64_t body_fn, body_vtable;    // (a function given the player's body as x0, and its class; 0 none)
     const char *name;
     uint64_t turn_fn, yaw_off;        // (the free camera's input turn, x0 = that camera, and its yaw in radians: snap turns; 0 none)
@@ -291,7 +292,7 @@ typedef struct {
     uint64_t battle_fn;               // (called while a battle runs; 0 none)
 } Game;
 static const Game k_games[] = {
-    {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, 0x320, 0x234, 0x7002fee4e0ull, 0x7004187048ull, "Legends: Arceus 1.1.1",
+    {0x01001F5010DFA000ull, 0x7002994b70ull, 0x260, 0x320, 0x234, false, 0x7002fee4e0ull, 0x7004187048ull, "Legends: Arceus 1.1.1",
      0x700193d16cull, 0x360, 0,
      // (an event script's step, once an update while any runs - never in free roam: measured 0 calls walking the field,
      // 1 a frame from the trigger near Volo through his whole scene)
@@ -301,8 +302,11 @@ static const Game k_games[] = {
     // Legends Z-A (main build id B1F12FD919EAE86A): 0x70018cff60 also computes the projection from the field of
     // view, and serves several cameras a frame (shadows, reflections...) - the scene's is found by its view (below)
     // (its body function is given every character's body - people, Pokemon - not only the player's: the player's is the
-    // nearest to the scene camera's look-at point +0x280, ~1.8 m over the feet, as in Arceus)
-    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0x280, 0, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A",
+    // nearest to the scene camera's look-at point +0x280, ~1.8 m over the feet, as in Arceus). Its near plane is +0x194
+    // (far +0x198, then the field of view, the aspect: as Arceus' +0x234...), read by that projection
+    // (generated f_70018cff60: near * far / (far - near)); the game's own cut a sleeve within ~8 cm of the eyes away -
+    // reaching high ahead, the far side of the sleeves stood as broad dark fins ("are we seeing inside the arms?")
+    {0x0100F43008C44000ull, 0x70018cff60ull, 0x1c0, 0x280, 0x194, true, 0x7000081ce0ull, 0x7003be6218ull, "Legends Z-A",
      // (the gameplay camera's angles 0x7000371af0 (camera, yaw, pitch), from its update: +0x158 a yaw added once
      // and cleared - the recomp's mouse look writes it too)
      0x7000371af0ull, 0x158, 0x700037106cull,
@@ -558,6 +562,13 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     if (g_cull_fix < 0) g_cull_fix = g_game->target_off == 0x320 && !(getenv("LEGENDSVR_CULL_FIX") && atoi(getenv("LEGENDSVR_CULL_FIX")) == 0);
     if (g_cull_fix) cull_restore(self);
     VrShot s = {0};
+    static bool first_was;  // (the scene camera's last update was first person)
+    static float near_game;  // (the game's own near plane while ours is in: put back when first person ends)
+    static uint64_t near_cam;
+    if (main && near_cam == self && (!first_was || vr_event_active())) {  // (first person over - or the virtual screen: the game's own)
+        *(float *)(uintptr_t)(self + g_game->near_off) = near_game, near_cam = 0;
+        VLOG("first person ended: the game's near plane %.3f back\n", near_game);
+    }
     if (main && vr_event_active()) {  // (an event: the game's camera as it is, only in the image's shape - not stretched)
         float a = vr_image_aspect > 0.1f ? vr_image_aspect : 16.0f / 9.0f;
         cam[-0x20 / 4] = a;
@@ -569,6 +580,16 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         s = shot_for(present);
         cam[-0x24 / 4] = 2.0f * atanf(s.ry);  // vertical field of view
         cam[-0x20 / 4] = s.rx / s.ry;         // aspect
+        // (first person: our near plane in before the update builds the projection - kept in while first person lasts,
+        // so whatever else reads it agrees with the projection; the game's put back after)
+        if (g_game->near_in_update && g_game->near_off && g_near > 0 && first_was) {
+            float *np = (float *)(uintptr_t)(self + g_game->near_off);
+            if (near_cam != self) {  // (a scene camera not seen yet: its own value kept - an old one may be gone, never written)
+                near_cam = self, near_game = *np;
+                VLOG("first person: the near plane %.3f (the game's %.3f)\n", g_near * g_scale, near_game);
+            }
+            *np = g_near * g_scale;
+        }
     }
     vr_api->call_original(c, addr);
     {   // (research, LEGENDSVR_CAMDUMP=<present>: the camera object's first 0x800 bytes as floats after the game's update)
@@ -681,6 +702,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     Z = TO_WORLD(qrot(s.pose.q, v3(0, 0, 1)));
     V3 feet = v3(0, 0, 0);
     bool first = g_first && player_at(self, &feet);
+    first_was = first;
     V3 origin = v3(0, 0, 0);  // (first person: your head where you stood at the start is the character's head)
     V3 joint = v3(0, 0, 0);   // (the head joint the eyes were put on, world; 0 none)
     float ts;                 // (world units per meter of your movement: your height matched to the character's)
@@ -748,7 +770,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             have_rel = false;
             eye = add(add(feet, v3(0, g_eye_height * g_scale, 0)), mul(fwd, g_face * g_scale));
         }
-        if (g_game->near_off) *(float *)(uintptr_t)(self + g_game->near_off) = g_near * g_scale;
+        if (g_game->near_off && !g_game->near_in_update && g_near > 0) *(float *)(uintptr_t)(self + g_game->near_off) = g_near * g_scale;
         origin = view_origin();
     }
     V3 head_world = eye;  // (where your starting head is in the world: the hands are placed from it)
