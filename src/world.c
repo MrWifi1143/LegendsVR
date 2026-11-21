@@ -49,6 +49,7 @@ static V3 sub(V3 a, V3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
 static V3 mul(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
 static float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static float len(V3 a) { return sqrtf(dot(a, a)); }
+static V3 cross3(V3 a, V3 b) { return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
 static V3 norm(V3 a) { float l = len(a); return l > 1e-6f ? mul(a, 1.0f / l) : a; }
 static V3 at3(const float *f) { return v3(f[0], f[1], f[2]); }
 static double now_s(void) {
@@ -81,6 +82,8 @@ static uint32_t g_mask;     // (LEGENDSVR_WORLD_MASK=<hex>: the layers asked - t
 static int g_probe;         // (LEGENDSVR_WORLD_PROBE=1|2|3: research - what's around now and then: 1 the walls ahead, the ground,
                             // each layer alone once; 2 each layer alone around; 3 slopes and steps around, once)
 static int g_trace;         // (LEGENDSVR_WORLD_TRACE=1: each hand, each frame - tests)
+static int g_force_rays;    // (probe 5: the rays a sphere is cast with, whatever its size)
+static int g_rays = 5;      // (Z-A: the rays a sphere is cast with - LEGENDSVR_WORLD_RAYS=1: its middle's only, as before - a test's A/B)
 
 static float g_sph[12] __attribute__((aligned(16)));
 static float g_q[8] __attribute__((aligned(16)));
@@ -166,27 +169,44 @@ static int cast(struct Cpu *c, V3 a, V3 b, float r, uint32_t mask, Hit *h) {
         uint32_t ready = 0;
         uint64_t pm = rd(ZA_PHYS_READY, &ready, 4) && ready ? rd64(ZA_PHYS) : 0;
         if (!pm) { pthread_mutex_unlock(&g_qlk); return 0; }
-        V3 e = add(b, mul(u, r));  // (the middle's ray, on past the end by the radius)
-        float q[8] = {a.x, a.y, a.z, 0, e.x, e.y, e.z, 0};
-        static uint8_t flags[8] __attribute__((aligned(8)));
-        memset(g_res, 0, sizeof g_res), memset(flags, 0, sizeof flags);
-        uint64_t args[5] = {pm, mask, (uint64_t)(uintptr_t)g_res, 1, (uint64_t)(uintptr_t)flags};
-        hit = gcallv(c, ZA_RAY, args, 5, q, 2) & 1;
-        if (hit) {
+        // (the sphere: its middle's ray, and - a sphere over 2 cm - g_rays - 1 more around it, 0.7 of the radius out
+        // across the way: a thin rail or a post between the middle's rays isn't missed. Each ray's surface taken as a
+        // plane: the sphere's middle stops its radius off it along the way it came - the earliest of them)
+        V3 e1 = cross3(u, fabsf(u.y) < 0.9f ? v3(0, 1, 0) : v3(1, 0, 0));
+        e1 = norm(e1);
+        V3 e2 = cross3(u, e1);
+        int nr = g_force_rays ? g_force_rays : r >= 0.02f ? g_rays : 1;
+        float best = 1e30f;
+        for (int k = 0; k < nr; k++) {
+            float an = (float)(k - 1) * 6.2831853f / (float)(nr - 1 > 0 ? nr - 1 : 1);
+            V3 off = k ? add(mul(e1, 0.7f * r * cosf(an)), mul(e2, 0.7f * r * sinf(an))) : v3(0, 0, 0);
+            V3 a2 = add(a, off), e = add(add(b, off), mul(u, r));  // (the ray, on past the end by the radius)
+            float q[8] = {a2.x, a2.y, a2.z, 0, e.x, e.y, e.z, 0};
+            static uint8_t flags[8] __attribute__((aligned(8)));
+            memset(g_res, 0, sizeof g_res), memset(flags, 0, sizeof flags);
+            uint64_t args[5] = {pm, mask, (uint64_t)(uintptr_t)g_res, 1, (uint64_t)(uintptr_t)flags};
+            if (!(gcallv(c, ZA_RAY, args, 5, q, 2) & 1)) continue;
             const float *f = (const float *)g_res;
-            h->p = v3(f[0], f[1], f[2]), h->n = norm(v3(f[4], f[5], f[6]));
+            V3 hp = v3(f[0], f[1], f[2]), hn = norm(v3(f[4], f[5], f[6]));
             if (g_dumped < 8 && g_log) {
                 g_dumped++;
                 VLOG("world: ray %.3f %.3f %.3f -> %.3f %.3f %.3f: result %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.4f %.4f %08x %08x | %016llx %016llx\n",
-                     a.x, a.y, a.z, e.x, e.y, e.z, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], ((uint32_t *)g_res)[10],
+                     a2.x, a2.y, a2.z, e.x, e.y, e.z, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], ((uint32_t *)g_res)[10],
                      ((uint32_t *)g_res)[11], (unsigned long long)((uint64_t *)g_res)[6], (unsigned long long)((uint64_t *)g_res)[7]);
             }
-            if (dot(h->n, h->n) < 0.5f) h->n = mul(u, -1.0f);
-            // (the sphere stops its radius off the plane it met, along the way it came - never before the start)
-            float hd = dot(sub(h->p, a), u), cs = fmaxf(-dot(u, h->n), 0.05f), t = fmaxf(hd - r / cs, 0);
-            h->f = fminf(t / dl, 1.0f);
-            if (t >= dl) hit = false;  // (met only past where the sphere ends: a miss)
+            if (dot(hn, hn) < 0.5f) hn = mul(u, -1.0f);
+            float t;
+            if (!k) {  // (the middle: stops its radius off the plane it met, along the way it came - never before the start)
+                float hd = dot(sub(hp, a), u), cs = fmaxf(-dot(u, hn), 0.05f);
+                t = fmaxf(hd - r / cs, 0);
+            } else {   // (one around it: only a surface it comes at - and that the sphere starts clear of)
+                float un = dot(u, hn), d0 = dot(sub(a, hp), hn);
+                if (un > -0.2f || d0 < 0.5f * r) continue;
+                t = fmaxf((r - d0) / un, 0);
+            }
+            if (t < best) best = t, h->p = hp, h->n = hn;
         }
+        if (best < dl) hit = true, h->f = fminf(best / dl, 1.0f);  // (met only past where the sphere ends: a miss)
     }
     if (hit) h->c = add(a, mul(d, h->f));
     double dt = now_s() - t0;
@@ -209,6 +229,31 @@ bool vr_world_cast(struct Cpu *c, const float a[3], const float b[3], float r, f
 static void probe(struct Cpu *c, V3 head, float sc, float yaw, V3 feet) {
     static int n;
     char line[1024];
+    if (g_probe == 5) {  // (LEGENDSVR_WORLD_PROBE_AT=x,y,z: a hand's sphere (3.5 cm) swept past a thin thing there - toward it from
+        // where the player stands, 1 cm apart across (then up) from -25 to +25 cm: which sweeps meet it with the middle's ray
+        // only, and with all the rays; once)
+        const char *e = getenv("LEGENDSVR_WORLD_PROBE_AT");
+        float t[3];
+        if (!e || sscanf(e, "%f,%f,%f", &t[0], &t[1], &t[2]) != 3) { g_probe = 0; return; }
+        V3 T = at3(t), d = sub(T, feet);
+        d.y = 0, d = norm(d);
+        V3 side = v3(d.z, 0, -d.x);
+        for (int m = 0; m < 4; m++) {  // (across, then up and down: over a rail's top)
+            g_force_rays = m & 1 ? g_rays : 1;
+            V3 off = m < 2 ? side : v3(0, 1, 0);
+            int k = snprintf(line, sizeof line, "world rays %d past %.2f %.2f %.2f, cm %s: met at (m from the start)", g_force_rays, T.x, T.y, T.z, m < 2 ? "across" : "up");
+            int nmet = 0;
+            for (int i = -25; i <= 25; i++) {
+                V3 a = add(sub(T, mul(d, 0.8f * sc)), mul(off, 0.01f * (float)i * sc)), b = add(a, mul(d, 1.1f * sc));
+                Hit h;
+                int r = cast(c, a, b, 0.035f * sc, g_mask, &h);
+                if (r == 1) nmet++, k += snprintf(line + k, sizeof line - k, " %d:%.2f", i, h.f * 1.1f);
+            }
+            VLOG("%s - %d of 51\n", line, nmet);
+        }
+        g_force_rays = 0, g_probe = 0;
+        return;
+    }
     if (g_probe == 4) {  // (a ring of rays at three heights over the feet, every 2 degrees, out to 20 m: what's around - a map; once)
         for (int hi = 0; hi < 3; hi++) {
             float hy = hi == 0 ? 0.4f : hi == 1 ? 0.9f : 1.6f;
@@ -525,7 +570,9 @@ void vr_world_hands(struct Cpu *c, VrBody *b) {
     V3 head = at3(b->head);
     bool busy = __atomic_load_n(&g_in_step, __ATOMIC_SEQ_CST) != 0;  // (the world's step under way: last frame's surfaces)
     if (busy) g_busy_frames++;
-    if (g_probe && !busy && vr_present_count % 300 == 0) probe(c, head, sc, b->yaw, at3(b->feet));
+    static long probe_from = -1;  // (LEGENDSVR_WORLD_PROBE_FROM=<present>: not before then - an area change first)
+    if (probe_from < 0) probe_from = getenv("LEGENDSVR_WORLD_PROBE_FROM") ? atol(getenv("LEGENDSVR_WORLD_PROBE_FROM")) : 0;
+    if (g_probe && !busy && vr_present_count % 300 == 0 && (long)vr_present_count >= probe_from) probe(c, head, sc, b->yaw, at3(b->feet));
     if (!busy) ground_service(c, sc);
     for (int hd = 0; hd < 2; hd++) {
         WHand *H = &g_h[hd];
@@ -632,6 +679,7 @@ void vr_world_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_WORLD_LOG"))) g_log = atoi(e);
     if ((e = getenv("LEGENDSVR_WORLD_PROBE"))) g_probe = atoi(e);
     if ((e = getenv("LEGENDSVR_WORLD_TRACE"))) g_trace = atoi(e);
+    if ((e = getenv("LEGENDSVR_WORLD_RAYS"))) g_rays = atoi(e) >= 1 && atoi(e) <= 9 ? atoi(e) : 5;
     g_mask = g_za ? ZA_LAYERS : PLA_GROUND_LAYERS;
     if ((e = getenv("LEGENDSVR_WORLD_MASK"))) g_mask = (uint32_t)strtoul(e, NULL, 16);
     g_ok = true;
