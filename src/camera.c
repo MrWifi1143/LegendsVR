@@ -425,7 +425,8 @@ static void cull_set(uint64_t self, V3 eye, V3 X, V3 Y, V3 Z) {
 //     <name> <left> <right> <head pitch> <head yaw> <lean across> <lean ahead> <crouch> [<head roll>]
 // a hand "-" (no controller) or "x y z yaw pitch roll": the grip from your eyes (meters: +x right, +y up, -z ahead) and
 // its turn (degrees: yaw left, pitch up, roll about where it points - identity: pointing ahead, the palm facing in);
-// the head's turn in degrees (the roll: + tips it to the left), the lean and the crouch in meters. Each pose is held LEGENDSVR_TEST_POSE_SETTLE presents
+// the head's turn in degrees (the roll: + tips it to the left), the lean and the crouch in meters, and optionally m=<n>:
+// the hands glide in a straight line from the pose before over its first n presents (a punch, a slow touch). Each pose is held LEGENDSVR_TEST_POSE_SETTLE presents
 // (default 24; body.c checks the posed skeleton at its end: LEGENDSVR_TEST_POSES's "ikcheck" lines), then shown from
 // each view of LEGENDSVR_TEST_POSE_VIEWS (default eye,front,left,right,back,above) LEGENDSVR_TEST_POSE_HOLD presents
 // each (default 16), the headset's eye 0 written in each to legendsvr_pose_<pose>_<view>.ppm (draw.c). The
@@ -438,6 +439,7 @@ typedef struct {
     bool hand[2];
     float p[2][3], e[2][3];  // (the grips' places and turns: yaw, pitch, roll)
     float pitch, yaw, lean[2], crouch, roll;
+    int move;  // (m=<presents> at the line's end: the hands glide there from the pose before over that many - its speed)
 } SweepPose;
 static struct {
     int n, settle, hold, nview, view[SV_N];
@@ -476,7 +478,8 @@ static void sweep_load(const char *spec) {
         if (!ok || k + 5 > nt) { VLOG("pose sweep: line for %s not understood\n", t[0]); continue; }
         sp->pitch = (float)atof(t[k]), sp->yaw = (float)atof(t[k + 1]);
         sp->lean[0] = (float)atof(t[k + 2]), sp->lean[1] = (float)atof(t[k + 3]), sp->crouch = (float)atof(t[k + 4]);
-        sp->roll = k + 5 < nt ? (float)atof(t[k + 5]) : 0;
+        sp->roll = k + 5 < nt && strncmp(t[k + 5], "m=", 2) ? (float)atof(t[k + 5]) : 0;
+        for (int j = k + 5; j < nt; j++) if (!strncmp(t[j], "m=", 2)) sp->move = atoi(t[j] + 2);
         g_sw.n++;
     }
     fclose(f);
@@ -635,7 +638,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     }
     // (LEGENDSVR_TEST_POSES: the sweep's head - where it was at the start, still, turned and moved as the pose says)
     const SweepPose *sp = NULL;
-    int sview = SV_EYE;
+    int sview = SV_EYE, sw_pi = 0, sw_off = 0;
     V3 sw_head = v3(0, 0, 0);
     if (g_sw.n && !g_sw.t0 && (long)present >= g_sw.start) {  // (started once the body has been posed for 5 s)
         static uint64_t since;
@@ -648,7 +651,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
     {
         int pi, vi, off;
         if (g_first && sweep_at(present, &pi, &vi, &off)) {
-            sp = &g_sw.p[pi], sview = g_sw.view[vi < 0 ? 0 : vi], sw_head = view_origin();
+            sp = &g_sw.p[pi], sview = g_sw.view[vi < 0 ? 0 : vi], sw_head = view_origin(), sw_pi = pi, sw_off = off;
             tlo[0] = sp->lean[0], tlo[1] = -sp->crouch, tlo[2] = -sp->lean[1];
             float e[3] = {sp->yaw, sp->pitch, sp->roll};
             euler_q(e, s.pose.q);
@@ -799,7 +802,9 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 }
                 if (sp) {  // (LEGENDSVR_TEST_POSES: the pose's grip, from the eyes, turned as it says - or none)
                     hv.hand_valid[h] = sp->hand[h];
-                    for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hp[i] + sp->p[h][i];
+                    const SweepPose *pp = sw_pi > 0 ? &g_sw.p[sw_pi - 1] : NULL;
+                    float u = sp->move > 0 && pp && pp->hand[h] && sw_off < sp->move ? (float)sw_off / (float)sp->move : 1.0f;
+                    for (int i = 0; i < 3; i++) hv.hand[h].p[i] = hp[i] + (u < 1 ? pp->p[h][i] + (sp->p[h][i] - pp->p[h][i]) * u : sp->p[h][i]);
                     euler_q(sp->e[h], hv.hand[h].q);
                 }
                 if (hv.fingers[h].wrist_valid) memcpy(hv.fingers[h].wrist.p, hv.hand[h].p, 12);  // (LEGENDSVR_TEST_TRACK: put there)
