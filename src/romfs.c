@@ -62,8 +62,9 @@ static Fb g_tb;
 static uint64_t g_toff;
 static uint8_t *g_dec;           // (Oodle's decoder memory)
 
-typedef struct { uint64_t hash; int state; uint8_t *data; size_t n; char path[160]; } Req;  // (state 0 queued, 1 read, -1 failed)
-static Req g_req[64];
+typedef struct { uint64_t hash; int state; uint8_t *data; size_t n; char path[160]; } Req;  // (state 0 queued, 1 read, -1 failed, 2 dropped: free)
+#define NREQ 256
+static Req g_req[NREQ];
 static int g_nreq;
 
 // Where rel is: in the romfs.bin image (*fd its descriptor - the runtime's, read with pread -, *base the file's offset)
@@ -211,14 +212,25 @@ const uint8_t *vr_romfs_get(const char *path, size_t *n) {
     pthread_mutex_lock(&g_lock);
     int i = 0;
     for (; i < g_nreq; i++) if (g_req[i].hash == h) break;
-    if (i == g_nreq && g_nreq < 64) {
+    if (i == g_nreq)  // (a slot of a dropped file: reused)
+        for (int k = 0; k < g_nreq; k++) if (g_req[k].state == 2) { i = k; break; }
+    if (i == g_nreq && g_nreq < NREQ) g_nreq++;
+    if (i < g_nreq && g_req[i].hash != h) {
         g_req[i].hash = h, g_req[i].state = 0, g_req[i].data = NULL;
         snprintf(g_req[i].path, sizeof g_req[i].path, "%s", path);
-        g_nreq++;
     }
     if (i < g_nreq && g_req[i].state == 1) r = g_req[i].data, *n = g_req[i].n;
     pthread_mutex_unlock(&g_lock);
     return r;
+}
+// A file read once and no longer needed (collide.c: a mesh after its shape is made): its bytes freed - asked for again,
+// it's read again
+void vr_romfs_drop(const char *path) {
+    uint64_t h = vr_fnv64(path, strlen(path));
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_nreq; i++)
+        if (g_req[i].hash == h && g_req[i].state == 1) free(g_req[i].data), g_req[i].data = NULL, g_req[i].n = 0, g_req[i].state = 2, g_req[i].hash = 0;
+    pthread_mutex_unlock(&g_lock);
 }
 bool vr_romfs_failed(const char *path) {
     uint64_t h = vr_fnv64(path, strlen(path));

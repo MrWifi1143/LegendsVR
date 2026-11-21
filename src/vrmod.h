@@ -234,6 +234,7 @@ bool vr_material_albedo(const uint8_t *mtr, size_t n, char *out, size_t outn);
 uint8_t *vr_game_file(const char *rel, size_t *n);  // (romfs.c: a file of the game's RomFS - romfs.bin or the loose folder; malloc'd)
 const uint8_t *vr_romfs_get(const char *path, size_t *n);  // (romfs.c: Z-A's files - NULL until read)
 bool vr_romfs_failed(const char *path);
+void vr_romfs_drop(const char *path);  // (a file not needed any more: its bytes freed)
 void vr_romfs_pump(struct Cpu *c);
 int vr_za_model_stem(int species, int form, char *out, size_t outn);  // (romfs.c: 1 there, 0 not read yet, -1 not catalogued)
 uint64_t vr_fnv64(const char *s, size_t n);
@@ -265,3 +266,30 @@ bool vr_in_event(void);  // (camera.c: a cutscene, a talk or a battle runs - wha
 int vr_sweep_pose(uint64_t present, const char **name, bool *measure);
 bool vr_sweep_outside(uint64_t present);
 bool vr_sweep_shot(uint64_t present, char *name, size_t n);
+
+// collide.c: the hands meet other bodies (people, Pokémon) - body.c hands it the skeletons it sees made a palette
+// (vr_collide_record: not the player's), where the player is (vr_collide_player), and asks for each posed hand's way
+// out of them (vr_collide_hand: sample points, world, with radii -> a shift, world); vr_collide_contact: what that hand
+// touches now (kind 1 a person, 2 a Pokémon; part 0 body, 1 head, 2 a limb)
+typedef struct {
+    uint64_t sk;
+    int kind, part, bone;
+    float point[3], normal[3];  // (world: on the surface; its outward normal)
+    float depth;                // (how far the hand was asked into it, world units)
+    float seconds;              // (how long it has touched it)
+    float speed;                // (the hand's speed across the surface, world units a second)
+    float push;                 // (how far the hand was moved out this frame)
+} VrContact;
+void vr_collide_install(uint64_t title_id, const int *human_slots);
+uint64_t vr_collide_owner(struct Cpu *c);
+void vr_collide_player(const float pos[3], uint64_t present);
+void vr_collide_record(uint64_t sk, uint64_t skinning, int n, const float *bones, const int16_t *par, const float *inv,
+                       const int16_t *slots, const float *wm, uint64_t present);
+bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, float shift[3]);
+bool vr_collide_contact(int h, VrContact *out);
+void vr_collide_frame(uint64_t present);
+// model.c: skinned meshes (collide.c): a .trmdl's first mesh's file name, a .trmsh's buffer's, every shape's
+// positions, joints (palette slots) and weights
+bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);
+bool vr_trmsh_buffer(const uint8_t *msh, size_t n, char *out, size_t outn);
+bool vr_skin_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **pos, uint8_t **jnt, float **wt, uint32_t *nv);

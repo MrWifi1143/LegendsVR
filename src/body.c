@@ -534,6 +534,27 @@ static void arm_helpers(Pose *ps, int r, int bs, int be, float hum0, float ur0, 
     }
 }
 
+// The hand out of other bodies (collide.c: people, Pokémon near): its wrist, the hand's middle and its fingers (model
+// space; b the forearm's length - the hand's sizes go by it) as spheres - the wrist moved by what takes them all out
+static const float *g_pose_wm;  // (the posed skeleton's world matrix: pose / hands_pose)
+static V3 to_world(const float *wm, V3 p);
+static V3 hand_out(int h, V3 wrist, V3 fingers, float b) {
+    const float *wm = g_pose_wm;
+    if (!wm) return wrist;
+    V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8);
+    float sc = len(X);
+    if (sc < 1e-4f || b < 1e-4f) return wrist;
+    V3 f = norm(fingers), p[3] = {wrist, add(wrist, mul(f, 0.3f * b)), add(wrist, mul(f, 0.6f * b))};
+    float rr[3] = {0.10f * b, 0.11f * b, 0.05f * b}, pts[3][3], rads[3], sh[3];
+    for (int k = 0; k < 3; k++) {
+        V3 w = to_world(wm, p[k]);
+        pts[k][0] = w.x, pts[k][1] = w.y, pts[k][2] = w.z, rads[k] = rr[k] * sc;
+    }
+    if (!vr_collide_hand(h, (const float (*)[3])pts, rads, 3, sh)) return wrist;
+    V3 sw = v3(sh[0], sh[1], sh[2]);
+    return add(wrist, mul(v3(dot(sw, X), dot(sw, Y), dot(sw, Z)), 1.0f / (sc * sc)));
+}
+
 static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
     int r = side > 0 ? 0 : 1;
     g_ikt[r].on = false;
@@ -564,6 +585,7 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
         V3 dw = sub(w1, wrist), dh = sub(h1, hc);
         wrist = add(wrist, len(dh) > len(dw) ? dh : dw);
     }
+    wrist = hand_out(r, wrist, fingers, b);  // (into someone else: out to their surface - the hand rests on it)
     g_ikt[r].aim = wrist;
     g_ikt[r].gird = girdle(ps, bs, wrist, a + b, side);
     if (g_ikt[r].gird > 0) S = bpos(ps, bs), E = bpos(ps, be), H = bpos(ps, bh);  // (the arm from the moved shoulder)
@@ -1196,6 +1218,8 @@ static float rel_deg(const Pose *ps, int c, int ref) {  // (c's turn relative to
 }
 static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     static float orig[MAXB * 16];
+    g_pose_wm = wm;
+    vr_collide_frame(vr_present_count);
     memcpy(orig, ps->b, (size_t)ps->n * 64);
     skel_cache(ps);
     // the model's frame in the world: axes X, Y, Z (rows of the skeleton's matrix) and its position
@@ -1487,6 +1511,7 @@ static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const M3 *now, const 
 // see nothing - only the palette drawn. Each arm folds into its wrist (the skin there shrinks into the hand rather
 // than stretching), everything else into the neck: nothing of it is drawn, its shadow neither.
 static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
+    vr_collide_frame(vr_present_count);
     V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8), T = at3(wm + 12);
     float sc = len(X);
     if (sc < 1e-4f) return;
@@ -1520,6 +1545,8 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
         }
         // the bind pose's hand: pointing on from the forearm, its palm (forearm x forward) x side - turned as held
         V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
+        g_pose_wm = wm;
+        wrist = hand_out(h, wrist, fingers, len(sub(bind_pos(ps, bh), bind_pos(ps, be))));  // (into someone else: out to their surface)
         M3 hand = m3_frames(bf, bp, fingers, palm);
         V3 hb = bind_pos(ps, bh);
         static V3 pos[MAXB];
@@ -1971,14 +1998,14 @@ static void leg_check(Pose *ps, const float *orig, int pi, const char *name) {
 }
 
 // Posing: the skeleton being posed on each thread (its update's x0)
-static __thread uint64_t t_skel;
+static __thread uint64_t t_skel, t_owner;  // (t_owner: the game object it belongs to, as collide.c finds it from the caller)
 #define XREG(c, i) (((uint64_t *)(c))[i])
 
 static int skeleton_update(struct Cpu *c, uint64_t addr) {
-    uint64_t prev = t_skel;
-    t_skel = XREG(c, 0);
+    uint64_t prev = t_skel, prevo = t_owner;
+    t_skel = XREG(c, 0), t_owner = vr_collide_owner(c);
     vr_api->call_original(c, addr);
-    t_skel = prev;
+    t_skel = prev, t_owner = prevo;
     return 1;
 }
 
@@ -2002,12 +2029,20 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
     const float *wm = (const float *)(uintptr_t)(sk + g_game->world_off), *bp = (const float *)(uintptr_t)(body + 0x90);
     const int16_t *par = (const int16_t *)(uintptr_t)*(const uint64_t *)(uintptr_t)(sk + g_game->parents_off);
     if (fabsf(wm[12] - bp[0]) + fabsf(wm[13] - bp[1]) + fabsf(wm[14] - bp[2]) > 0.5f) {  // (not the player's field body)
-        if (!g_sig || !vr_in_event() || skel_sig(par, n) != g_sig) return 0;
+        if (!g_sig || !vr_in_event() || skel_sig(par, n) != g_sig) {
+            // (someone else: collide.c keeps those near the player - the hands stop at them)
+            if (g_mode == BODY_GAME) return 0;
+            const float *gb = (const float *)(uintptr_t)XREG(c, 2);
+            vr_collide_record(sk, t_owner, n, gb, par, (const float *)(uintptr_t)XREG(c, 1), (const int16_t *)(uintptr_t)XREG(c, 3), wm,
+                              vr_present_count);
+            return 0;
+        }
         if (g_copy != sk && g_copy && vr_present_count - g_copy_seen < 30) return 0;  // (one copy: the one taken)
         if (g_copy != sk) VLOG("the cutscene's copy of the player: skeleton %llx (present %llu) - the eyes in it\n", (unsigned long long)sk, (unsigned long long)vr_present_count);
         g_copy = sk, g_copy_seen = vr_present_count;
     } else {
         g_sig = skel_sig(par, n);
+        vr_collide_player(bp, vr_present_count);
         if (g_copy && vr_present_count - g_copy_seen < 30 && vr_in_event()) return 0;  // (a copy acts: the field body as the game has it)
     }
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;  // (one copy: the player's is posed once at a time)
@@ -2110,6 +2145,12 @@ void vr_body_install(uint64_t title_id) {
     if (!g_game) return;
     vr_api->register_fnhook(g_game->skel_update, skeleton_update);
     vr_api->register_fnhook(g_game->maker, palette_maker);
+    {   // (collide.c: the human rig's slots - people are told from Pokémon by them, and shaped by them)
+        const int *sl = g_game->slot, *lg = g_game->leg;
+        int hs[] = {sl[S_SPINE], sl[S_NECK], sl[S_HEAD], sl[S_ARM_01], sl[S_ARM_01 + 1], sl[S_ARM_02], sl[S_ARM_02 + 1], sl[S_HAND],
+                    sl[S_HAND + 1], lg[G_WAIST], lg[G_THIGH], lg[G_THIGH + 1], lg[G_KNEE], lg[G_KNEE + 1], lg[G_FOOT], lg[G_FOOT + 1]};
+        vr_collide_install(title_id, hs);
+    }
     if (g_mode == BODY_HANDS) VLOG("body: in first person just the hands, at the controllers (the drawn pose still)\n");
     else VLOG("body: %s (arms %s, head %s)\n", g_mode == BODY_GAME ? "as the game animates it" : "the player's skeleton posed",
               g_ik && g_mode == BODY_ARMS ? "to the controllers" : "the game's", g_hide_head ? "hidden in first person" : "kept");

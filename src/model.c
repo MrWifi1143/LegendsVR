@@ -304,3 +304,83 @@ bool vr_icon_color(const uint8_t *blocks, uint32_t w, uint32_t h, float out[3]) 
     for (int k = 0; k < 3; k++) out[k] = s[k] / n / 255.0f;
     return true;
 }
+
+// ---- skinned meshes (collide.c: a Pokémon's shape from its own mesh)
+// a .trmdl's first mesh (LOD 0) file name, a .trmsh's buffer file name: field `field` of the root (a vector of tables
+// whose field 0 is the name, or a string); false: not there
+bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn) {
+    Fb m = {mdl, n};
+    size_t first = 0;
+    if (!mdl || fb_vec(m, fb_root(m), 1, &first) < 1) return false;
+    size_t t = fb_vec_table(m, first, 0), s = fb_deref(m, fb_field(m, t, 0));
+    uint32_t l = s ? u32(m, s) : 0;
+    if (!s || !l || s + 4 + l > n || l >= outn) return false;
+    memcpy(out, mdl + s + 4, l), out[l] = 0;
+    return true;
+}
+bool vr_trmsh_buffer(const uint8_t *msh, size_t n, char *out, size_t outn) {
+    Fb m = {msh, n};
+    size_t s = msh ? fb_deref(m, fb_field(m, fb_root(m), 2)) : 0;
+    uint32_t l = s ? u32(m, s) : 0;
+    if (!s || !l || s + 4 + l > n || l >= outn) return false;
+    memcpy(out, msh + s + 4, l), out[l] = 0;
+    return true;
+}
+// Every shape's vertices: positions (3 floats), the 4 joints (palette slots) and their 4 weights - malloc'd; false: none
+bool vr_skin_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **pos, uint8_t **jnt, float **wt, uint32_t *nv) {
+    *pos = NULL, *jnt = NULL, *wt = NULL, *nv = 0;
+    if (!msh || !mbf) return false;
+    Fb m = {msh, mn}, bf = {mbf, bn};
+    size_t sh0 = 0, bu0 = 0;
+    uint32_t nsh = fb_vec(m, fb_root(m), 1, &sh0), nbu = fb_vec(bf, fb_root(bf), 1, &bu0), cap = 0;
+    for (uint32_t s = 0; s < nsh && s < nbu; s++) {
+        size_t sh = fb_vec_table(m, sh0, s), bu = fb_vec_table(bf, bu0, s), lay0 = 0, at0 = 0, st0 = 0, vb0 = 0;
+        if (fb_vec(m, sh, 3, &lay0) < 1) continue;
+        size_t lay = fb_vec_table(m, lay0, 0);
+        uint32_t nat = fb_vec(m, lay, 0, &at0), nst = fb_vec(m, lay, 1, &st0), nvb = fb_vec(bf, bu, 1, &vb0);
+        if (!nat || !nst || nvb < nst || nst > 4) continue;
+        const uint8_t *stream[4];
+        uint32_t stride[4], count = UINT32_MAX;
+        bool ok = true;
+        for (uint32_t k = 0; k < nst && ok; k++) {
+            stride[k] = fb_scalar(m, fb_vec_table(m, st0, k), 0, 0);
+            size_t d0 = 0;
+            uint32_t sl = fb_vec(bf, fb_vec_table(bf, vb0, k), 0, &d0);
+            stream[k] = mbf + d0;
+            if (!stride[k] || d0 + sl > bn) ok = false;
+            else if (sl / stride[k] < count) count = sl / stride[k];
+        }
+        int want[3] = {-1, -1, -1};  // (position, blend indices, blend weights)
+        uint32_t af[3] = {0}, ao[3] = {0}, as[3] = {0};
+        for (uint32_t a = 0; a < nat && ok; a++) {
+            size_t t = fb_vec_table(m, at0, a);
+            uint32_t kind = fb_scalar(m, t, 1, 0), layer = fb_scalar(m, t, 2, 0);
+            int w = kind == 1 ? 0 : kind == 7 ? 1 : kind == 8 ? 2 : -1;
+            if (w < 0 || layer != 0 || want[w] >= 0) continue;
+            want[w] = (int)a, af[w] = fb_scalar(m, t, 3, 0), ao[w] = fb_scalar(m, t, 4, 0), as[w] = fb_scalar(m, t, 0, 0);
+            if (as[w] >= nst || ao[w] + (uint32_t)(attr_size(af[w]) ? attr_size(af[w]) : 99) > stride[as[w]]) ok = false;
+        }
+        if (!ok || want[0] < 0 || want[1] < 0 || want[2] < 0 || count == UINT32_MAX || !count) continue;
+        if (*nv + count > cap) {
+            cap = (*nv + count) * 2;
+            *pos = realloc(*pos, (size_t)cap * 12), *jnt = realloc(*jnt, (size_t)cap * 4), *wt = realloc(*wt, (size_t)cap * 16);
+        }
+        for (uint32_t v = 0; v < count; v++) {
+            float t4[4];
+            uint32_t i = *nv + v;
+            attr(af[0], stream[as[0]] + (size_t)v * stride[as[0]] + ao[0], t4);
+            memcpy(*pos + 3 * (size_t)i, t4, 12);
+            const uint8_t *jp = stream[as[1]] + (size_t)v * stride[as[1]] + ao[1];
+            for (int c = 0; c < 4; c++) {
+                uint16_t j16;
+                if (af[1] == 41 || af[1] == 39) memcpy(&j16, jp + 2 * c, 2); else j16 = jp[c];
+                (*jnt)[4 * (size_t)i + c] = (uint8_t)(j16 > 255 ? 255 : j16);
+            }
+            attr(af[2], stream[as[2]] + (size_t)v * stride[as[2]] + ao[2], t4);
+            memcpy(*wt + 4 * (size_t)i, t4, 16);
+        }
+        *nv += count;
+    }
+    if (!*nv) { free(*pos), free(*jnt), free(*wt); *pos = NULL, *jnt = NULL, *wt = NULL; return false; }
+    return true;
+}
