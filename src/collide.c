@@ -185,6 +185,9 @@ typedef struct {
     int form;
     V3 fwd;                // (world: which way it faces, level)
     double next_heavy;     // (a grip on it too heavy to lift: its cry not again before then)
+    uint64_t pres[4], pres_id[4];  // (Z-A: its physics presences (the NPC / Pokemon layers): out of the player's step in first person)
+    int npres;
+    uint64_t pres_tried;   // (the present they were last looked for)
 } Body;
 static Body g_bodies[NBODY];
 static volatile uint64_t g_held_sk;  // (the body held in the hands (picking up, below): kept however close it comes)
@@ -1506,9 +1509,157 @@ static void hold_step1(struct Cpu *c) {
         H->glads++, H->next_glad = t + GLAD_EVERY;
     }
 }
+// ---- Z-A's personal space, in first person. The game keeps the player a body's width from a Pokemon: the player's character
+// proxy (layer 3) is stopped by the Pokemon's physics presences (layers 4 / 5, as wide as it is - the AI doesn't step back:
+// a Gardevoir put 0.45 m away stood still while the player slid back to 1.01 m; its presences' filter None, the player
+// stayed - Lua-traced 2026-11-21). Gardevoir ended up 1 m away, Charizard 1.9 m: out of arm's reach. In first person (out
+// of events and menus) those presences are left out of the player's own step only - every other body's step still meets
+// them (the crowd, the traffic, the Pokemon's own) - and the player stops at the Pokemon's own shape instead (the capsules
+// the hands meet), ME_R from its surface at any height the player's body spans: a hand can reach it. Outside first person
+// the game's distance as before.
+#define ME_R 0.22f   // (m: the player's body, from its middle - a torso's half depth and a little)
+#define ME_H 1.7f    // (m: its height)
+#define NPROX 64
+static struct { uint64_t o; float p[3]; uint64_t present; } g_prox[NPROX];  // (the character proxies stepped lately: where)
+static volatile int g_pstep_on;   // (the player's step running with the presences out - another body's step at that moment: counted)
+static int g_pstep_overlap, g_pstep_nested, g_pstep_near, g_pstep_n, g_pstep_push;
+static volatile pid_t g_pstep_tid;
+static double g_pstep_t;          // (LEGENDSVR_COLLIDE_LOG: the time spent around the player's step, per present)
+static bool g_personal = true;    // (LEGENDSVR_PERSONAL_SPACE=game: the game's distance in first person too - a test's A/B)
+static int body_presences(Body *b) {  // (g_lock held: its presences, found once - its proxy's record and those beside it)
+    if (b->npres) {
+        int ok = 0;
+        for (int i = 0; i < b->npres; i++) ok += rd64(b->pres[i] + 0xb0) == b->pres_id[i];
+        if (ok == b->npres) return b->npres;
+        b->npres = 0;
+    }
+    if (vr_present_count < b->pres_tried + 30) return 0;
+    b->pres_tried = vr_present_count;
+    // (its proxy: the one stepped nearest its shapes' middle, within them - the skeleton's root isn't where the proxy is)
+    uint64_t px = 0, me = vr_player_body();
+    float bd = 1e9f, cx = 0.5f * (b->lo.x + b->hi.x), cz = 0.5f * (b->lo.z + b->hi.z);
+    for (int i = 0; i < NPROX; i++) {
+        const float *q = g_prox[i].p;
+        if (!g_prox[i].o || g_prox[i].o == me || vr_present_count - g_prox[i].present > 4 || q[0] < b->lo.x - 0.2f || q[0] > b->hi.x + 0.2f ||
+            q[2] < b->lo.z - 0.2f || q[2] > b->hi.z + 0.2f || q[1] < b->lo.y - 0.8f || q[1] > b->hi.y)
+            continue;
+        float d = (q[0] - cx) * (q[0] - cx) + (q[2] - cz) * (q[2] - cz);
+        if (d < bd) bd = d, px = g_prox[i].o;
+    }
+    uint64_t id, r = px ? za_presence(px, &id) : 0;
+    if (!r) {
+        VLOG("personal space: #%d - %s\n", b->species, px ? "its proxy has no presence" : "no proxy stepped at its place (the game's distance)");
+        return 0;
+    }
+    float at[3];
+    if (!rd(r + 0x30, at, 12)) return 0;
+    for (int k = -3; k <= 3 && b->npres < 4; k++) {  // (its presences sit side by side in the world's body array)
+        uint64_t q = r + (uint64_t)((int64_t)k * 0xc0), qid;
+        uint32_t f;
+        float p[3];
+        if (!rd(q + 0xb0, &qid, 8) || !(qid >> 63) || (qid & 0xffffff) != (id & 0xffffff) + (uint64_t)(int64_t)k || !rd(q + 0x8c, &f, 4) ||
+            !rd(q + 0x30, p, 12) || ((f & 0x1f) != 4 && (f & 0x1f) != 5) || fabsf(p[0] - at[0]) + fabsf(p[1] - at[1]) + fabsf(p[2] - at[2]) > 0.05f)
+            continue;
+        b->pres[b->npres] = q, b->pres_id[b->npres] = qid, b->npres++;
+    }
+    VLOG("personal space: #%d's presences %d (its proxy %llx) - out of the player's step in first person\n", b->species, b->npres, (unsigned long long)px);
+    return b->npres;
+}
+// (the player's feet p (world) out of near Pokemon's shapes by ME_R across, at the heights it spans: how far it was moved)
+static float personal_push(float *p) {
+    float moved = 0;
+    for (int it = 0; it < 2; it++) {
+        V3 best = v3(0, 0, 0);
+        float deficit = 0;
+        for (int bi = 0; bi < NBODY; bi++) {
+            const Body *b = &g_bodies[bi];
+            if (!b->sk || vr_present_count - b->present > 4 || b->kind != K_POKE || b->species <= 0 || b->sk == g_hold.sk) continue;
+            if (p[0] < b->lo.x - ME_R || p[2] < b->lo.z - ME_R || p[0] > b->hi.x + ME_R || p[2] > b->hi.z + ME_R || b->hi.y < p[1] || b->lo.y > p[1] + ME_H) continue;
+            for (int k = 0; k < b->ncap; k++) {
+                const Cap *c = &b->cap[k];
+                // (the capsule's segment within the player's heights, then the nearest of it across)
+                V3 a = c->a, e = c->b;
+                float y0 = p[1] - c->r, y1 = p[1] + ME_H + c->r;
+                if (fmaxf(a.y, e.y) < y0 || fminf(a.y, e.y) > y1) continue;
+                V3 ab = sub(e, a);
+                float L2 = ab.x * ab.x + ab.z * ab.z, t = L2 > 1e-8f ? ((p[0] - a.x) * ab.x + (p[2] - a.z) * ab.z) / L2 : 0;
+                t = fminf(fmaxf(t, 0), 1);
+                V3 q = add(a, mul(ab, t));
+                if (q.y < y0 || q.y > y1) continue;
+                float r = c->r * fmaxf(c->k, 1), dx = p[0] - q.x, dz = p[2] - q.z, d = sqrtf(dx * dx + dz * dz), need = r + ME_R - d;
+                if (need > deficit) deficit = need, best = d > 1e-4f ? v3(dx / d, 0, dz / d) : v3(1, 0, 0);
+            }
+        }
+        if (deficit <= 1e-4f) break;
+        p[0] += best.x * deficit, p[2] += best.z * deficit, moved += deficit;
+    }
+    return moved;
+}
+// camera.c's body hook, the player's proxy (Z-A): its step run here, the near Pokemon's presences out of it - true: it ran
+bool vr_collide_player_step(struct Cpu *c, uint64_t addr, uint64_t o) {
+    if (!g_za || !g_on || !g_personal || !g_hold_can || !vr_api->call_original) {
+        static int said;
+        if (!said++) VLOG("personal space: not now (first person %d, collide %d, on %d)\n", g_hold_can, g_on, g_personal);
+        return false;
+    }
+    double t0 = g_log ? now_s() : 0;
+    uint64_t rec[NBODY * 4];
+    uint32_t was[NBODY * 4];
+    int n = 0;
+    pthread_mutex_lock(&g_lock);
+    V3 me = v3(g_player[0], g_player[1], g_player[2]);
+    for (int bi = 0; bi < NBODY; bi++) {
+        Body *b = &g_bodies[bi];
+        if (!b->sk || vr_present_count - b->present > 4 || b->kind != K_POKE || b->species <= 0 || b->sk == g_hold.sk) continue;
+        V3 d = sub(b->root, me);
+        if (d.x * d.x + d.z * d.z > 3.0f * 3.0f) continue;
+        for (int i = 0, m = body_presences(b); i < m; i++) {
+            uint32_t f = *(volatile uint32_t *)(uintptr_t)(b->pres[i] + 0x8c);
+            if ((f & 0x1f) == 0x1f) continue;
+            rec[n] = b->pres[i], was[n] = f, n++;
+            *(volatile uint32_t *)(uintptr_t)(b->pres[i] + 0x8c) = (f & ~0x1fu) | 0x1f;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (!n) return false;  // (no Pokemon near: the step as ever)
+    double t1 = g_log ? now_s() : 0;
+    g_pstep_tid = gettid(), g_pstep_on = 1;
+    vr_api->call_original(c, addr);
+    g_pstep_on = 0;
+    if (g_log) t0 += now_s() - t1;  // (the game's own step isn't ours)
+    for (int i = 0; i < n; i++)
+        if ((*(volatile uint32_t *)(uintptr_t)(rec[i] + 0x8c) & 0x1f) == 0x1f) *(volatile uint32_t *)(uintptr_t)(rec[i] + 0x8c) = was[i];
+    pthread_mutex_lock(&g_lock);
+    float *p = (float *)(uintptr_t)(o + 0x90), q[3] = {p[0], p[1], p[2]};
+    float moved = personal_push(q);
+    if (moved > 0) p[0] = q[0], p[2] = q[2], g_pstep_push++;
+    g_pstep_n++;
+    if (g_log) g_pstep_t += now_s() - t0;
+    pthread_mutex_unlock(&g_lock);
+    return true;
+}
+
 // Z-A: each character body as the physics steps it (camera.c's body hook, before the step): the held one put there
 void vr_collide_body(uint64_t o) {
     Hold *H = &g_hold;
+    if (g_za && g_on && o > 0x10000) {  // (where each proxy is: the personal space finds a Pokemon's by it)
+        int k = (int)(((o >> 4) * 0x9E3779B97F4A7C15ull) >> 58), free_k = -1;  // (its slot: its own, else a free or stale one near)
+        for (int j = 0; j < 8; j++) {
+            int q = (k + j) % NPROX;
+            if (g_prox[q].o == o) { free_k = q; break; }
+            if (free_k < 0 && (!g_prox[q].o || vr_present_count - g_prox[q].present > 4)) free_k = q;
+        }
+        k = free_k >= 0 ? free_k : k;
+        float pp[3];
+        bool ok = rd(o + 0x90, pp, 12);
+        if (g_pstep_on) {  // (another body's step while the player's runs with the presences out: the log)
+            g_pstep_overlap++;
+            if (gettid() == g_pstep_tid) g_pstep_nested++;
+            float dx = pp[0] - g_player[0], dz = pp[2] - g_player[2];
+            if (ok && dx * dx + dz * dz < 4.0f * 4.0f) g_pstep_near++;
+        }
+        if (ok) g_prox[k].o = o, memcpy(g_prox[k].p, pp, 12), g_prox[k].present = vr_present_count;
+    }
     if (!g_za || H->state == HOLD_NONE || o <= 0x10000 || rd64(o) != ZA_PROXY_VT) return;
     if (o == H->proxy) {
         float *p = (float *)(uintptr_t)(o + 0x90);
@@ -1585,6 +1736,11 @@ void vr_collide_frame(uint64_t present) {
              g_hold.dy, hb ? hb->root.x : 0, hb ? hb->root.y : 0, hb ? hb->root.z : 0,
              hb ? len(sub(hb->root, v3(g_hold.tgt[0], g_hold.tgt[1], g_hold.tgt[2]))) : -1);
     }
+    if (g_za && g_pstep_n)
+        VLOG("personal space: %d player steps with the Pokemon's presences out, %d pushed out of a Pokemon's shape, %.1f us a present; "
+             "other bodies stepped meanwhile %d (inside it %d, within 4 m %d)\n", g_pstep_n, g_pstep_push, g_pstep_t * 1e6 / g_log, g_pstep_overlap,
+             g_pstep_nested, g_pstep_near);
+    g_pstep_n = g_pstep_push = g_pstep_overlap = g_pstep_nested = g_pstep_near = 0, g_pstep_t = 0;
     g_t_rec = g_t_push = g_game_max = g_hold_cost = 0, g_n_rec = g_n_calls = 0, g_nearest = 99;
     pthread_mutex_unlock(&g_lock);
     for (int h = 0; h < 2; h++) {
@@ -1607,6 +1763,7 @@ void vr_collide_install(uint64_t title_id, const int *human_slots) {
     if ((e = getenv("LEGENDSVR_PET_PLA"))) g_pla_mode = atoi(e) >= 1 && atoi(e) <= 3 ? atoi(e) : 1;
     if ((e = getenv("LEGENDSVR_COLLIDE_LOG"))) g_log = atoi(e) > 0 ? atoi(e) : 0;
     g_holdtest = !(e = getenv("LEGENDSVR_HOLD")) || atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_PERSONAL_SPACE"))) g_personal = strcmp(e, "game") != 0;
     memcpy(g_hslot, human_slots, sizeof g_hslot);
     for (size_t i = 0; i < sizeof k_cgames / sizeof *k_cgames; i++)
         if (k_cgames[i].title == title_id) g_cg = &k_cgames[i];

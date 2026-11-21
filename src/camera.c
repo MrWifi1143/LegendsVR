@@ -371,6 +371,8 @@ static int body_seen(struct Cpu *c, uint64_t addr) {
     if (frame != vr_present_count) frame = vr_present_count, body_choose(cam), best = 2.0f * 2.0f;  // (within 2 m)
     float d = target_dist2(o, cam);
     if (d < best) best = d, g_cand = o;
+    // (Z-A first person: the player's step run by collide.c - the Pokemon's personal space)
+    if (o == g_body && g_first && vr_collide_player_step(c, addr, o)) return 1;
     return 0;  // (the game's function runs as usual)
 }
 

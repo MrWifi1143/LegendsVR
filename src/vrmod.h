@@ -295,6 +295,7 @@ void vr_collide_game(struct Cpu *c);  // (camera.c, a game thread: petting / pun
 // body hook: a held one is put where the hands hold it); the game's L / R kept from it while a hand takes hold (input.c)
 void vr_collide_input(const float grip[2], float yaw, bool can);
 void vr_collide_body(uint64_t body);
+bool vr_collide_player_step(struct Cpu *c, uint64_t addr, uint64_t body);  // (camera.c, Z-A: the player's step run there - true: it ran)
 uint64_t vr_collide_mask(void);
 // model.c: skinned meshes (collide.c): a .trmdl's first mesh's file name, a .trmsh's buffer's, every shape's
 // positions, joints (palette slots) and weights
