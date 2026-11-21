@@ -809,11 +809,16 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             if (sp && (sp->at[0] || sp->at[1] || (sw_pi > 0 && (g_sw.p[sw_pi - 1].at[0] || g_sw.p[sw_pi - 1].at[1])))) {
                 float am[3], ah[3];
                 if (vr_collide_aim(am, ah) && ts > 1e-4f) {
-                    V3 d = mul(sub(v3(am[0], am[1], am[2]), head_world), 1.0f / ts), q = v3(dot(d, Xb), dot(d, Yb), dot(d, Zb));
+                    // (body.c reaches for a hand at its offset from the head joint times the arms' scale: where the hand
+                    // must be for the grip to be there - and its sizes the same way)
+                    float as = vr_arm_scale_now() > 0.1f ? vr_arm_scale_now() : 1.0f;
+                    V3 m = v3(am[0], am[1], am[2]), jt = dot(joint, joint) > 0 ? joint : head_world;
+                    m = add(jt, mul(sub(m, jt), 1.0f / as));
+                    V3 d = mul(sub(m, head_world), 1.0f / ts), q = v3(dot(d, Xb), dot(d, Yb), dot(d, Zb));
                     if (rcy != 0.0f) q = v3(q.x * rc_c - q.z * rc_s, q.y, q.x * rc_s + q.z * rc_c);  // (YFIX undone)
                     aim = add(origin, q), aim_ok = true;
                     // (its half size along the headset's axes - near enough: a level view)
-                    V3 hw = mul(v3(ah[0], ah[1], ah[2]), 1.0f / ts);
+                    V3 hw = mul(v3(ah[0], ah[1], ah[2]), 1.0f / (ts * as));
                     aim_h = v3(fabsf(Xb.x) * hw.x + fabsf(Xb.z) * hw.z, hw.y, fabsf(Zb.x) * hw.x + fabsf(Zb.z) * hw.z);
                 }
             }
