@@ -756,9 +756,12 @@ typedef struct {
     int glads;
     // the game side (its thread)
     bool game_on;
-    uint64_t cc, ctrl, nav, proxy, pres_rec, pres_id;
+    uint64_t cc, ctrl, nav, proxy, node;  // (node: Z-A, one without a stepped proxy - moved by its node)
+    uint64_t pres[4], pres_id[4];         // (Z-A: its physics presences put out of the player's way, their filters before)
+    uint32_t pres_was[4];
+    int npres;
+    bool pres_done;
     uint8_t ctrl_was;
-    uint32_t pres_was;
     double game_t, resolve_t0;
 } Hold;
 static Hold g_hold;
@@ -1314,6 +1317,37 @@ static uint64_t za_presence(uint64_t proxy, uint64_t *idp) {  // (Z-A: a proxy's
     *idp = id;
     return r;
 }
+// (Z-A: a body of the physics world standing at a place - a character's presence (the NPC or Pokemon layers, 4 / 5) - found
+// in the world's body array (the player's proxy's world: runtime warp.c), the nearest within 0.5 m across; 0 none)
+static int za_presence_at(V3 at, uint64_t *recs, uint64_t *ids, int max) {
+    uint64_t me = vr_player_body(), w = me ? rd64(me + 0x50) : 0, hw = w ? rd64(w + 0x10) : 0, arr = hw ? rd64(hw + 0x38) : 0;
+    int n = 0;
+    if (!arr) return 0;
+    static uint8_t buf[0xc0 * 256];
+    for (uint64_t i0 = 0; i0 < 16384 && n < max; i0 += 256) {
+        if (!rd(arr + i0 * 0xc0, buf, sizeof buf)) break;
+        for (int k = 0; k < 256 && n < max; k++) {
+            const uint8_t *r = buf + k * 0xc0;
+            uint64_t id;
+            uint32_t f;
+            float p[3];
+            memcpy(&id, r + 0xb0, 8), memcpy(&f, r + 0x8c, 4), memcpy(p, r + 0x30, 12);
+            if (!(id >> 63) || (id & 0xffffff) != i0 + (uint64_t)k || ((f & 0x1f) != 4 && (f & 0x1f) != 5)) continue;
+            float dx = p[0] - at.x, dz = p[2] - at.z;
+            if (dx * dx + dz * dz < 0.5f * 0.5f && fabsf(p[1] - at.y) < 1.5f) recs[n] = arr + (i0 + (uint64_t)k) * 0xc0, ids[n] = id, n++;
+        }
+    }
+    return n;
+}
+static void pres_away(Hold *H, const uint64_t *recs, const uint64_t *ids, int n) {  // (those presences: filter None, kept to put back)
+    for (int i = 0; i < n && H->npres < 4; i++) {
+        uint32_t f = *(volatile uint32_t *)(uintptr_t)(recs[i] + 0x8c);
+        if (f == 0x1f) continue;
+        H->pres[H->npres] = recs[i], H->pres_id[H->npres] = ids[i], H->pres_was[H->npres] = f, H->npres++;
+        *(volatile uint32_t *)(uintptr_t)(recs[i] + 0x8c) = 0x1f;
+    }
+    H->pres_done = true;
+}
 static void hold_game_end(struct Cpu *c, Hold *H, const char *why) {  // (the Pokemon its own again)
     if (H->game_on) {
         if (!g_za && H->cc && rd64(H->cc) == PLA_POKE_CC_VT) {
@@ -1324,13 +1358,23 @@ static void hold_game_end(struct Cpu *c, Hold *H, const char *why) {  // (the Po
             gcall(c, PLA_CC_WARP, H->cc, (uint64_t)(uintptr_t)g_warp, (uint64_t)(uintptr_t)(g_warp + 4), 0, 0);
         }
         if (!g_za && H->ctrl && rd64(H->ctrl) == PLA_CTRL_VT) *(volatile uint8_t *)(uintptr_t)(H->ctrl + 0x240) = H->ctrl_was;
-        if (g_za && H->pres_rec && rd64(H->pres_rec + 0xb0) == H->pres_id && *(volatile uint32_t *)(uintptr_t)(H->pres_rec + 0x8c) == 0x1f)
-            *(volatile uint32_t *)(uintptr_t)(H->pres_rec + 0x8c) = H->pres_was;
+        for (int i = 0; g_za && i < H->npres; i++)
+            if (rd64(H->pres[i] + 0xb0) == H->pres_id[i] && *(volatile uint32_t *)(uintptr_t)(H->pres[i] + 0x8c) == 0x1f)
+                *(volatile uint32_t *)(uintptr_t)(H->pres[i] + 0x8c) = H->pres_was[i];
     }
     VLOG("hold: #%d let go (%s) after %.1f s, at %.2f %.2f %.2f\n", H->species, why, now_s() - H->t0, H->tgt[0], H->tgt[1], H->tgt[2]);
     H->game_on = false, H->state = HOLD_NONE, g_held_sk = 0;
 }
-static void hold_step(struct Cpu *c) {
+static void hold_step1(struct Cpu *c);
+static void hold_step(struct Cpu *c) {  // (Z-A's camera update serves several cameras a frame, on more than one thread: one at a
+    // time, once a present)
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t last;
+    if (g_hold.state == HOLD_NONE || vr_present_count == last || pthread_mutex_trylock(&lk)) return;
+    if (vr_present_count != last) last = vr_present_count, hold_step1(c);
+    pthread_mutex_unlock(&lk);
+}
+static void hold_step1(struct Cpu *c) {
     Hold *H = &g_hold;
     if (H->state == HOLD_NONE) return;
     double t = now_s(), dt = H->game_t > 0 ? fmin(t - H->game_t, 0.1) : 0;
@@ -1370,7 +1414,26 @@ static void hold_step(struct Cpu *c) {
                 VLOG("hold: #%d moved by its physics character %llx (controller %llx, was %d; navigator %llx)\n", H->species,
                      (unsigned long long)H->cc, (unsigned long long)H->ctrl, H->ctrl_was, (unsigned long long)H->nav);
             }
-        } else H->game_on = H->proxy != 0;
+        } else {
+            // (Z-A: its proxy, as the physics steps it; a station's Pokemon (a townsperson's partner) has none stepped -
+            // its scene node's place (+0xe0) is written instead, nothing else moving it)
+            if (!H->proxy && !H->node && t - H->resolve_t0 > 0.5 && H->owner && rd64(H->owner) == 0x7003be0d28ull) {
+                H->node = H->owner;
+                // (its proxy all the same, not stepped - its presence would block the player where it's carried: one of
+                // its node's components points at it)
+                uint64_t cb = rd64(H->node + 0x148), ce = rd64(H->node + 0x150), comps[128], q[128], px = 0;
+                if (cb && ce > cb && ce - cb <= sizeof comps && rd(cb, comps, ce - cb))
+                    for (size_t i = 0; i < (ce - cb) / 8 && !px; i++)
+                        if (rd(comps[i], q, sizeof q))
+                            for (int k = 1; k < 128 && !px; k++) if (q[k] > 0x10000 && rd64(q[k]) == ZA_PROXY_VT) px = q[k];
+                uint64_t recs[4], ids[4];
+                int n = px ? (recs[0] = za_presence(px, &ids[0])) != 0 : za_presence_at(H->root0, recs, ids, 4);
+                pres_away(H, recs, ids, n);
+                VLOG("hold: #%d has no character proxy stepped at its place - moved by its node %llx (its proxy %llx; %d presences there out of the "
+                     "player's way)\n", H->species, (unsigned long long)H->node, (unsigned long long)px, H->npres);
+            }
+            H->game_on = H->proxy != 0 || H->node != 0;
+        }
         if (!H->game_on) {
             if (t - H->resolve_t0 > 1.5) { VLOG("hold: #%d - nothing found to move it with\n", H->species); hold_game_end(c, H, "not movable"); }
             return;
@@ -1386,13 +1449,16 @@ static void hold_step(struct Cpu *c) {
         gcall(c, PLA_CC_WARP, H->cc, (uint64_t)(uintptr_t)g_warp, (uint64_t)(uintptr_t)(g_warp + 4), 0, 0);
         g_fwdv[0] = H->fwd[0], g_fwdv[1] = 0, g_fwdv[2] = H->fwd[2], g_fwdv[3] = 0;
         gcall(c, PLA_CC_FORWARD, H->cc, (uint64_t)(uintptr_t)g_fwdv, 0, 0, 0);
-    } else if (!H->pres_rec && H->proxy) {
-        uint64_t id = 0, r = za_presence(H->proxy, &id);
-        uint32_t f = r ? *(volatile uint32_t *)(uintptr_t)(r + 0x8c) : 0;
-        if (r && f != 0x1f) H->pres_rec = r, H->pres_id = id, H->pres_was = f, *(volatile uint32_t *)(uintptr_t)(r + 0x8c) = 0x1f;
-        VLOG("hold: #%d's proxy %llx - its presence %llx %s (filter %u)\n", H->species, (unsigned long long)H->proxy, (unsigned long long)r,
-             H->pres_rec ? "no longer blocks" : "not found", f);
-        if (!H->pres_rec) H->pres_rec = 1;  // (not asked again)
+    } else if (H->node && !H->proxy) {
+        if (rd64(H->node) != 0x7003be0d28ull) { hold_game_end(c, H, "its node gone"); return; }
+        float *p = (float *)(uintptr_t)(H->node + 0xe0);
+        p[0] = H->tgt[0], p[1] = H->tgt[1], p[2] = H->tgt[2];
+    } else if (!H->pres_done && H->proxy) {
+        uint64_t recs[1], ids[1];
+        recs[0] = za_presence(H->proxy, &ids[0]);
+        pres_away(H, recs, ids, recs[0] != 0);
+        VLOG("hold: #%d's proxy %llx - its presence %llx %s\n", H->species, (unsigned long long)H->proxy, (unsigned long long)recs[0],
+             H->npres ? "no longer blocks" : "not put away");
     }
     // held up: glad - small ones once, taken; medium ones over their ground now and then, the cry every other time
     bool up = H->state == HOLD_ON && H->tgt[1] > ground + 0.04f;
