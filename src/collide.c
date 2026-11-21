@@ -1,7 +1,7 @@
 // The hands meet bodies: other people and Pokémon. In first person the posed hands (body.c: arms - the IK's target -
 // or just the hands) stop at the surface of whoever they reach into instead of passing through them; each hand knows
-// what it touches (whose body, where, for how long, how fast it moves across it), and a hand resting on or stroking a
-// Pokémon pets it: the Pokémon reacts.
+// what it touches (whose body, where, for how long, how fast it moves across it, how fast it came in), a hand resting on
+// or stroking a Pokémon pets it, and a hand hitting a body fast punches it: they react.
 //
 // Bodies: every skinned skeleton the game poses goes through the palette's maker (body.c palette_maker): the player's is
 // posed there, the others come here (vr_collide_record) with their bones (model space), parents, inverse binds,
@@ -10,10 +10,14 @@
 // - Legends Z-A: the scene node (the update 0x700188e920 is called from 0x7001903ae8 with the node + 0x190 in x21):
 //   its name (+0x2b8 / +0x2c0), its components (+0x148..+0x150) - a Pokémon's has one of vtable 0x7003d2a0b0 holding
 //   its species (+0x110); its animation's blackboard (component 0x7003c2b008, +0x130) takes the reaction;
-// - Legends: Arceus: the model's owner (the update 0x7002a6ba60 called from 0x70029abfec, the owner at [sp + 8]); its
-//   Pokémon's animation component isn't reachable from it (pla_anim_at finds that by the owner's place).
+// - Legends: Arceus: the model's owner (the update 0x7002a6ba60 called from 0x70029abfec, the owner at [sp + 8]): the
+//   model's scene object (vtable 0x700417dc80). The Pokémon's or person's own scene object is another, at the same place,
+//   found by its animation component (pla_anim_at: a Pokémon's 0x7004147c18, a person's 0x7004146210): its components
+//   listed at +0x1d8..+0x1e0 (each entry the component + 0x48) - a Pokémon's character (0x700413d130) has its
+//   PokemonParam at +0x730 (vtable 0x700418ae40; GetMonsNo 0x7002b5be48 / GetFormNo 0x7002b5be50, called on a game
+//   thread: its species, so its mesh as in Z-A - Lua-traced 2026-11-21).
 // Those near the player are kept, their shape made from their bones each time they are posed:
-// - a Pokémon whose model is known (Z-A: its species -> romfs.c's catalog -> its .trmdl, .trmsh, .trmbf, read once):
+// - a Pokémon whose model is known (its species -> romfs.c's catalog -> its .trmdl, .trmsh, .trmbf, read once):
 //   a capsule per joint fitted to the vertices that joint moves most (their main axis, ends at its 10th / 90th
 //   percentiles, the radius their median distance) - carried by the joint as the skinning carries them;
 // - other Pokémon (and creatures): a capsule along each bone segment, its radius guessed from the bones (shape_bones);
@@ -28,8 +32,24 @@
 // camera update: vr_collide_game) - Z-A: once_action_int 7 + once_action_trigger on its node's blackboard (its motion
 // set's #0_def01_once_action07# = 00550_glad01); Arceus: one_emotion_int 1 (00550_glad01), loop_emotion_bool on +
 // one_emotion_trigger, the bool off again the next frame (the net enters "emotion" with it on, picks one_emotion with
-// it off), on its animation component (found by pla_anim_at) - and a buzz in that controller. Once per 3 s per Pokémon.
-// No cry yet (neither game's voice call is known from here).
+// it off), on its animation component - a buzz in that controller, and its own cry (voice types below). Once per 3 s per
+// Pokémon.
+//
+// Punching: a hand coming into a body faster than 2 m/s (its speed into the surface, relative to where the player stands -
+// not the player running into it) - the game's own reaction, a hard buzz, a Pokémon's cry; nothing else (no damage, no
+// battle, no aggression, friendship as it was). Once a second per body; a punched body isn't petted for 1.5 s after.
+// - Z-A Pokémon and townspeople: damage_int 1 + damage_trigger on their blackboard (a Pokémon's motion set's
+//   #0_damage01#: 00500_damage01; a townsperson's net has the same parameters); a person without them, the stumble when
+//   walked into (the bool move_to_bump, off again 0.6 s later);
+// - Arceus Pokémon: damage01_bool + damage01_trigger, the bool off 0.5 s later (damage/00500_damage01_start ..);
+// - Arceus people: their upper body's head shake (add_one_action_int 2 + add_one_action_trigger: npc_upperbody_add
+//   07002_no01 - the layer every person's set shares).
+// Cries, the game's own calls: Z-A Title/PokeVoice/PlayPokeVoice3D's 0x7000ad029c(&position, species, form, voice type,
+// 0) - PLAY_PV_<species> with its FORM and PV switches (voice types, read from the game: 0 INDEX 1 SAD 2 ANGER 3 ATK 4 SPATK
+// 5..7 GLAD1..3 8..11 EX1..4 12 ENV) - a pet GLAD1, a punch ANGER; Arceus SoundCommand.PlayPokeVoice2d's 0x7000f91160(
+// species, form, type) - PLAY_PV_<species>_<form>_<type> (types 0..4; their names aren't in the game: a pet 0, a punch 2,
+// the same order as Z-A's first five assumed). Arceus' field Pokémon have no audio component of their own (only the few
+// pooled ones exist), so its cry is 2D - at arm's length that's where it is anyway.
 #define _GNU_SOURCE
 #include <math.h>
 #include <pthread.h>
@@ -90,6 +110,15 @@ static bool g_za;
 #define ZA_BB_VT 0x7003c2b7a8ull
 #define ZA_BB_SET_INT 0x700010aad4ull  // (x0 the blackboard, x1 -> {u8 1, u32 index at +4}, w2 the value)
 #define ZA_BB_SET_TRIGGER 0x700010ba8cull
+#define ZA_BB_SET_BOOL 0x700010e8b8ull
+#define ZA_CRY_3D 0x7000ad029cull     // (x0 -> the place (16 bytes), w1 species, w2 form, w3 voice type, w4 0: its playing id)
+#define PLA_CRY_2D 0x7000f91160ull    // (w0 species, w1 form, w2 type: its playing id)
+#define PLA_MONSNO 0x7002b5be48ull    // (x0 a PokemonParam: its species / form)
+#define PLA_FORMNO 0x7002b5be50ull
+#define PLA_POKECHR_VT 0x700413d130ull  // (a Pokémon's character component: +0x730 its PokemonParam)
+#define PLA_PARAM_VT 0x700418ae40ull
+#define PLA_PERSON_ANIM_VT 0x7004146210ull
+enum { CRY_GLAD = 5, CRY_ANGER = 2 };  // (Z-A's voice types; Arceus: 0 and 2)
 
 // The human slots (body.c's table): spine, neck, head, arm_01 L R, arm_02 L R, hand L R, waist, thigh L R, knee L R, foot L R
 enum { H_SPINE, H_NECK, H_HEAD, H_ARM1, H_ARM2 = H_ARM1 + 2, H_HAND = H_ARM2 + 2, H_WAIST = H_HAND + 2, H_THIGH, H_KNEE = H_THIGH + 2,
@@ -98,6 +127,8 @@ static int g_hslot[H_N];
 static bool g_on = true;    // (LEGENDSVR_COLLIDE=0: the hands go through bodies, as before - a test's A/B)
 static bool g_mesh = true;  // (LEGENDSVR_COLLIDE_MESH=0: Pokémon shaped from their bones only - a test's A/B)
 static bool g_pet = true;   // (LEGENDSVR_PET=0: no petting)
+static bool g_punch = true; // (LEGENDSVR_PUNCH=0: no punching)
+static bool g_cry = true;   // (LEGENDSVR_CRY=0: no cries - a test's A/B)
 static int g_log;           // (LEGENDSVR_COLLIDE_LOG=<presents>: the bodies near and each hand's contact, every that many)
 
 // ---- the shapes: capsules (a to b, radius r; an elliptic one wider along e by k - a torso)
@@ -141,6 +172,8 @@ typedef struct {
     int ncap;
     Cap cap[MAXCAP];
     double next_pet;       // (no petting reaction before then)
+    double next_punch;     // (no punch reaction before then)
+    int form;
 } Body;
 static Body g_bodies[NBODY];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -159,12 +192,21 @@ typedef struct {
     V3 prev;
     float push;           // (the shift given the hand this frame)
     double pet_since, pet_last;  // (petting: on the upper side, gently, since then; last such frame)
+    float vin;            // (how fast it came into the surface as the touch began, world units a second)
+    bool punched;         // (this touch: punched / measured)
+    float vmax;           // (... its speed then, any way)
+    double punch_t;       // (its last punch: no petting for a while after)
 } Contact;
+// each hand's velocity (relative to the player's place), the last few frames: a touch's speed into the surface is the
+// fastest of them toward it
+#define NVEL 4
+static struct { V3 v[NVEL]; double t[NVEL]; int k; } g_vel[2];
 static Contact g_ct[2];
 static pthread_mutex_t g_ct_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // ---- reactions waiting for a game thread (vr_collide_game)
-typedef struct { uint64_t owner, sk; int species; V3 at; double t; } React;
+enum { R_PET, R_PUNCH };
+typedef struct { uint64_t owner, sk; int species, form, what, kind; V3 at; double t; } React;
 static React g_rq[8];
 static int g_nrq;
 // Arceus: a Pokémon's animation component (vtable 0x7004147c18: the setters below take its parameters by name hash)
@@ -312,9 +354,9 @@ static void shape_mesh(Info *in, const float *pos, const uint8_t *jnt, const flo
          in->fit * 100);
 }
 
-// one step of reading a Pokémon's model files (Z-A, romfs.c: each is read on a game thread, a frame or more later)
+// one step of reading a Pokémon's model files (romfs.c: each is read on a game thread, a frame or more later)
 static void mesh_step(Info *in, const int16_t *slots) {
-    if (!g_mesh || !g_za || in->kind != K_POKE || in->species <= 0 || in->mesh < 0 || in->mesh >= 4) return;
+    if (!g_mesh || in->kind != K_POKE || in->species <= 0 || in->mesh < 0 || in->mesh >= 4) return;
     size_t n = 0;
     if (in->mesh == 0) {
         char stem[140];
@@ -429,6 +471,35 @@ uint64_t vr_collide_owner(struct Cpu *c) {
 }
 
 // a body's owner looked at (once per owner): Z-A - its name, species; a Pokémon's node makes it one whatever its rig
+// Arceus: a Pokémon's species, asked of the game on a game thread (vr_collide_game) by its owner - kept by owner and
+// skeleton (an owner's memory taken by another later is another skeleton)
+#define NSPC 64
+static struct { uint64_t owner, sk; int state, species, form; V3 at; double t0, tried; } g_spc[NSPC];  // (state 0 asked, 1 known, -1 not a Pokémon)
+static int g_nspc;
+static pthread_mutex_t g_spc_lock = PTHREAD_MUTEX_INITIALIZER;
+static int spc_get(uint64_t owner, uint64_t sk, V3 at, int *form) {  // (its species; 0 not known (yet: asked), -1 none)
+    int r = 0, k = -1;
+    pthread_mutex_lock(&g_spc_lock);
+    for (int i = 0; i < g_nspc; i++) if (g_spc[i].owner == owner && g_spc[i].sk == sk) k = i;
+    if (k >= 0) r = g_spc[k].state > 0 ? g_spc[k].species : g_spc[k].state < 0 ? -1 : 0, *form = g_spc[k].form, g_spc[k].at = at;
+    else {
+        k = g_nspc < NSPC ? g_nspc++ : (int)(owner >> 4) % NSPC;
+        g_spc[k].owner = owner, g_spc[k].sk = sk, g_spc[k].state = 0, g_spc[k].species = 0, g_spc[k].form = 0;
+        g_spc[k].at = at, g_spc[k].t0 = now_s(), g_spc[k].tried = 0;
+    }
+    pthread_mutex_unlock(&g_spc_lock);
+    return r;
+}
+// an owner's component of that vtable (Arceus: listed at +0x1d8..+0x1e0, each entry the component + 0x48); 0 none
+static uint64_t pla_comp(uint64_t owner, uint64_t vt) {
+    uint64_t be[2], list[64];
+    if (!rd(owner + 0x1d8, be, 16) || be[1] <= be[0] || be[1] - be[0] > sizeof list || !rd(be[0], list, be[1] - be[0])) return 0;
+    for (size_t i = 0; i < (be[1] - be[0]) / 8; i++)
+        if (list[i] > 0x48 && rd64(list[i] - 0x48) == vt) return list[i] - 0x48;
+    return 0;
+}
+static void spc_step(struct Cpu *c);
+
 static void owner_read(Body *b, Info *in) {
     b->checked = b->owner, b->species = 0, b->name[0] = 0;
     if (!b->owner || rd64(b->owner) != g_cg->owner_vt) { b->owner = 0; return; }
@@ -443,6 +514,7 @@ static void owner_read(Body *b, Info *in) {
             if (rd64(comps[i]) == ZA_SPECIES_VT && rd(comps[i] + 0x110, &sp, 4) && sp > 0 && sp < 2000)
                 b->species = (int)sp, rd(comps[i] + 0x114, &form, 2);
         }
+    b->form = form < 64 ? form : 0;
     if (b->species > 0 && in->rad) {
         in->kind = K_POKE;
         if (in->species != b->species) in->species = b->species, in->form = form < 64 ? form : 0, in->mesh = 0;
@@ -482,14 +554,24 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
     b->sk = sk, b->present = present, b->info = ii, b->root = root, b->scale = sc, b->ncap = 0;
     if (owner && owner != b->checked) b->owner = owner, owner_read(b, in);
     if (b->name[0] && !strcmp(b->name, "Player")) { b->sk = 0; pthread_mutex_unlock(&g_lock); return; }
+    if (!g_za && b->owner && !b->species && in->kind != K_HUMAN) {  // (Arceus: its species, once the game has said)
+        int form = 0, sp = spc_get(b->owner, sk, root, &form);
+        if (sp > 0) {
+            b->species = sp, b->form = form;
+            if (in->rad) {
+                in->kind = K_POKE;
+                if (in->species != sp) in->species = sp, in->form = form, in->mesh = 0;
+            }
+        }
+    }
     b->kind = in->kind;
     if (g_za && b->owner && !b->species) b->kind = K_HUMAN;  // (Z-A: a node without a Pokémon's: a person, whatever its rig)
     mesh_step(in, slots);
-    if (fresh && !g_za && g_pet && b->kind == K_POKE) scan_ask();  // (Arceus: its animation looked for before a hand reaches it)
+    if (fresh && !g_za && (g_pet || g_punch)) scan_ask();  // (Arceus: the animations looked for before a hand reaches it)
     if (fresh)
-        VLOG("collide: %s near - skeleton %llx%s%s, %d bones, %.2f m away, %.2f high, species %d\n",
+        VLOG("collide: %s near - skeleton %llx%s%s, %d bones, %.2f m away, %.2f high, species %d, owner %llx\n",
              b->kind == K_HUMAN ? "a person" : b->species ? "a Pokemon" : "a creature", (unsigned long long)sk, b->name[0] ? " " : "", b->name,
-             n, dh, in->height * sc, b->species);
+             n, dh, in->height * sc, b->species, (unsigned long long)b->owner);
 #define BW(i) xform(wm, at3(bones + (i) * 16 + 12))
     if (in->kind == K_HUMAN) {
         const int *hb = in->hb;
@@ -575,10 +657,33 @@ static float cap_out(const Cap *c, V3 p, float pr, V3 *out, V3 *nrm) {
 #define TOUCH 0.012f  // (world units: a hand this near a surface touches it - held still on it, it's resting there)
 #define PET_TIME 0.6f
 #define PET_EVERY 3.0
+#define PUNCH_SPEED 2.0f   // (world units a second into the surface: a punch)
+#define PUNCH_EVERY 1.0    // (per body)
+#define PUNCH_NO_PET 1.5   // (a punched body / the hand that punched: no petting for this long)
+#define PUNCH_WINDOW 0.07  // (s: a touch's first moments, its speed into the surface taken then)
 bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, float shift[3]) {
     shift[0] = shift[1] = shift[2] = 0;
     if (!g_on || h < 0 || h > 1) return false;
     double t0 = g_log ? now_s() : 0;
+    {   // (its velocity: its wrist's, relative to where the player stands - the player's walking left out; a jump - a snap
+        // turn swinging the hands around, a teleport - isn't one)
+        static V3 prev[2];
+        static double tp[2];
+        double tn = now_s(), dt = tn - tp[h];
+        V3 rel = sub(at3(pts[0]), v3(g_player[0], g_player[1], g_player[2]));
+        if (dt > 0.002) {
+            V3 v = mul(sub(rel, prev[h]), 1.0f / (float)dt);
+            if (tp[h] > 0 && dt < 0.1 && len(v) < 12.0f) {
+                int k = g_vel[h].k = (g_vel[h].k + 1) % NVEL;
+                g_vel[h].v[k] = v, g_vel[h].t[k] = tn;
+            }
+            prev[h] = rel, tp[h] = tn;
+        }
+    }
+    static int vlog = -1;
+    if (vlog < 0) vlog = getenv("LEGENDSVR_VEL_LOG") != NULL;
+    if (vlog) VLOG("vel: present %llu hand %d %.2f m/s at %.3f %.3f %.3f\n", (unsigned long long)vr_present_count, h, len(g_vel[h].v[g_vel[h].k]),
+                   pts[0][0], pts[0][1], pts[0][2]);
     V3 s = v3(0, 0, 0), cpoint = v3(0, 0, 0), cn = v3(0, 1, 0);
     float cdepth = 0, cbest = -1;
     uint64_t csk = 0;
@@ -616,10 +721,18 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
     pthread_mutex_lock(&g_ct_lock);
     Contact *c = &g_ct[h];
     bool on = csk != 0;
+    bool coming = false;  // (the touch's first moments: how fast the hand came in is measured then)
     if (on) {
         if (!c->on || c->sk != csk) {
-            c->since = t, c->prev = cpoint, c->speed = 0, c->pet_since = 0;
+            c->since = t, c->prev = cpoint, c->speed = 0, c->pet_since = 0, c->vin = 0, c->vmax = 0, c->punched = false;
             vr_haptic(h, 0.15f, 0.02f);  // (a touch: felt)
+        }
+        // (how fast it came in: the fastest of the last frames' velocities toward the surface - the normal of each of the
+        // touch's first frames: a first graze is across, the hand stopped at the surface a frame later is into it)
+        if (t - c->since < PUNCH_WINDOW && !c->punched) {
+            coming = true;
+            for (int k = 0; k < NVEL; k++)
+                if (t - g_vel[h].t[k] < 0.1) c->vin = fmaxf(c->vin, -dot(g_vel[h].v[k], cn)), c->vmax = fmaxf(c->vmax, len(g_vel[h].v[k]));
         }
         float dt = (float)(t - c->last);
         if (c->on && dt > 1e-4f && dt < 0.2f) {
@@ -630,11 +743,25 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
         c->on = true, c->sk = csk, c->kind = ckind, c->part = cpart, c->bone = cbone, c->point = cpoint, c->normal = cn, c->species = cspecies;
         c->depth = cdepth, c->last = t, c->prev = cpoint, c->push = len(s);
     } else if (c->on && t - c->last > 0.12f) c->on = false;  // (a frame or two off the surface: still the same touch)
-    // petting: on a Pokémon's upper side, not shoving into it, still or moving across it gently
     Body *pb = NULL;
     for (int bi = 0; bi < NBODY && c->on; bi++) if (g_bodies[bi].sk == c->sk) pb = &g_bodies[bi];
     float sc = pb ? pb->scale : 1;
-    bool gentle = pb && t - c->last < 0.05 && c->kind == K_POKE && (!g_za || pb->species > 0) && c->normal.y > 0.35f && c->depth < 0.25f * sc && c->speed < 0.8f * sc;
+    // a punch: the hand came in fast (relative to the player's body), a body that can react
+    if (g_log && c->on && !coming && !c->punched && t - c->since >= PUNCH_WINDOW && c->vin > 0)
+        VLOG("collide: hand %d came in at %.2f m/s into the surface (%.2f m/s), bone %d, normal %+.2f %+.2f %+.2f\n", h, c->vin, c->vmax, c->bone,
+             c->normal.x, c->normal.y, c->normal.z), c->punched = true;
+    if (g_punch && coming && pb && c->vin >= PUNCH_SPEED && t >= pb->next_punch && (pb->owner || pb->species)) {
+        pb->next_punch = t + PUNCH_EVERY, c->punch_t = t, c->punched = true;
+        if (pb->next_pet < t + PUNCH_NO_PET) pb->next_pet = t + PUNCH_NO_PET;
+        VLOG("punch: hand %d punches %s%s%s(#%d, skeleton %llx) at %.2f m/s into it, bone %d, normal %+.2f %+.2f %+.2f\n", h,
+             pb->kind == K_HUMAN ? "a person " : "", pb->name, pb->name[0] ? " " : "", pb->species, (unsigned long long)pb->sk, c->vin,
+             c->bone, c->normal.x, c->normal.y, c->normal.z);
+        if (g_nrq < 8) g_rq[g_nrq++] = (React){pb->owner, pb->sk, pb->species, pb->form, R_PUNCH, pb->kind, pb->root, t};
+        vr_haptic(h, 0.9f, 0.12f);
+    }
+    // petting: on a Pokémon's upper side, not shoving into it, still or moving across it gently - not just punched
+    bool gentle = pb && t - c->last < 0.05 && c->kind == K_POKE && pb->species > 0 && c->normal.y > 0.35f && c->depth < 0.25f * sc &&
+                  c->speed < 0.8f * sc && t - c->punch_t > PUNCH_NO_PET;
     if (g_pet && gentle) {
         if (!c->pet_since || t - c->pet_last > 0.25) c->pet_since = t;
         c->pet_last = t;
@@ -643,7 +770,7 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
             VLOG("pet: hand %d pets %s%s(#%d, skeleton %llx) - %s for %.2f s, %.2f m/s across, normal %+.2f %+.2f %+.2f, bone %d\n", h,
                  pb->name, pb->name[0] ? " " : "", pb->species, (unsigned long long)pb->sk, c->speed < 0.05f * sc ? "resting" : "stroking",
                  t - c->pet_since, c->speed / sc, c->normal.x, c->normal.y, c->normal.z, c->bone);
-            if (g_nrq < 8) g_rq[g_nrq++] = (React){pb->owner, pb->sk, pb->species, pb->root, t};
+            if (g_nrq < 8) g_rq[g_nrq++] = (React){pb->owner, pb->sk, pb->species, pb->form, R_PET, pb->kind, pb->root, t};
             vr_haptic(h, 0.35f, 0.08f);
         }
     }
@@ -698,8 +825,8 @@ static uint64_t za_blackboard(uint64_t node) {
 // The scan runs on a thread of its own (never on a game frame: ~17 ms), into a cache of {component, its owner}; asked
 // for when a creature first comes near (warmed before any hand reaches it) and when a petted one isn't in the cache.
 static unsigned char g_mc[0x4000000 >> 12];
-#define NANIM 128
-static struct { uint64_t actl, owner; } g_anim[NANIM];
+#define NANIM 256
+static struct { uint64_t actl, owner; } g_anim[NANIM];  // (Pokémon's (vtable 0x7004147c18) and people's (0x7004146210))
 static int g_nanim;
 static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_scan_cv = PTHREAD_COND_INITIALIZER;
@@ -707,6 +834,7 @@ static bool g_scan_want, g_scan_thread;
 static double g_scan_last;
 static void anim_scan(void) {
     static uint64_t found[NANIM][2];
+    int np = 0;
     int n = 0;
     double t0 = now_s();
     FILE *f = fopen("/proc/self/maps", "r");
@@ -724,9 +852,11 @@ static void anim_scan(void) {
                 uint64_t n2 = hi - a < 0x4000000ull ? hi - a : 0x4000000ull;
                 if (mincore((void *)(uintptr_t)a, n2, g_mc) != 0) memset(g_mc, 0, sizeof g_mc);
             }
-            if (!(g_mc[((a - lo) & 0x3ffffff) >> 12] & 1) || rd64(a) != PLA_ANIM_VT) continue;
+            if (!(g_mc[((a - lo) & 0x3ffffff) >> 12] & 1)) continue;
+            uint64_t vt = rd64(a);
+            if (vt != PLA_ANIM_VT && vt != PLA_PERSON_ANIM_VT) continue;
             uint64_t x = rd64(a + 0x1a8), e = x ? rd64(x + 0x18) : 0;
-            if (e && rd64(e - 0x50) == PLA_OWNER_VT) found[n][0] = a, found[n][1] = e - 0x50, n++;
+            if (e && rd64(e - 0x50) == PLA_OWNER_VT) found[n][0] = a, found[n][1] = e - 0x50, n++, np += vt == PLA_PERSON_ANIM_VT;
         }
     }
     fclose(f);
@@ -734,7 +864,7 @@ static void anim_scan(void) {
     for (int i = 0; i < n; i++) g_anim[i].actl = found[i][0], g_anim[i].owner = found[i][1];
     g_nanim = n;
     pthread_mutex_unlock(&g_scan_lock);
-    VLOG("pet: %d Pokemon animations in memory (looked for in %.1f ms, off the game's frames)\n", n, (now_s() - t0) * 1e3);
+    VLOG("collide: %d Pokemon's and %d people's animations in memory (looked for in %.1f ms, off the game's frames)\n", n - np, np, (now_s() - t0) * 1e3);
 }
 static void *scan_main(void *arg) {
     (void)arg;
@@ -761,13 +891,13 @@ static void scan_ask(void) {  // (at most once a second)
     }
     pthread_mutex_unlock(&g_scan_lock);
 }
-static uint64_t pla_anim_at(V3 at) {  // (the cached animation component of the Pokémon standing at `at` (world); 0 none)
+static uint64_t pla_anim_at(V3 at, uint64_t vt) {  // (the cached animation component (vtable vt) of who stands at `at` (world); 0 none)
     uint64_t best = 0;
     float bd = 0.6f;
     pthread_mutex_lock(&g_scan_lock);
     for (int i = 0; i < g_nanim; i++) {
         float p[3];
-        if (rd64(g_anim[i].actl) != PLA_ANIM_VT || rd64(g_anim[i].owner) != PLA_OWNER_VT || !rd(g_anim[i].owner + 0xa0, p, 12)) continue;
+        if (rd64(g_anim[i].actl) != vt || rd64(g_anim[i].owner) != PLA_OWNER_VT || !rd(g_anim[i].owner + 0xa0, p, 12)) continue;
         float d = sqrtf((p[0] - at.x) * (p[0] - at.x) + (p[2] - at.z) * (p[2] - at.z));
         if (d < bd && fabsf(p[1] - at.y) < 1.5f) bd = d, best = g_anim[i].actl;
     }
@@ -776,7 +906,8 @@ static uint64_t pla_anim_at(V3 at) {  // (the cached animation component of the 
 }
 static uint64_t g_hash_slot[2] __attribute__((aligned(16)));
 static void anim_set(struct Cpu *c, uint64_t fn, uint64_t actl, const char *name, uint32_t v) {
-    if (rd64(actl) != PLA_ANIM_VT) return;
+    uint64_t vt = rd64(actl);
+    if (vt != PLA_ANIM_VT && vt != PLA_PERSON_ANIM_VT) return;
     uint8_t save[1024];
     memcpy(save, c, sizeof save);
     uint64_t *x = (uint64_t *)c;
@@ -785,6 +916,69 @@ static void anim_set(struct Cpu *c, uint64_t fn, uint64_t actl, const char *name
     memset((uint8_t *)c + 512, 0, 16);  // (s0: a float setter's value - none of ours)
     vr_api->guest_call(c, fn);
     memcpy(c, save, sizeof save);
+}
+// a game function called from a hook's guest context (its registers put back after): x0..x4; its x0
+static uint64_t gcall(struct Cpu *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    uint8_t save[1024];
+    memcpy(save, c, sizeof save);
+    uint64_t *x = (uint64_t *)c;
+    x[0] = a0, x[1] = a1, x[2] = a2, x[3] = a3, x[4] = a4;
+    vr_api->guest_call(c, fn);
+    uint64_t r = x[0];
+    memcpy(c, save, sizeof save);
+    return r;
+}
+// a Pokémon's cry (see the top); Z-A's at `at`
+static float g_cry_at[4] __attribute__((aligned(16)));
+static void cry(struct Cpu *c, int species, int form, int type, V3 at) {
+    if (!g_cry || species <= 0) return;
+    uint64_t id;
+    if (g_za) {
+        g_cry_at[0] = at.x, g_cry_at[1] = at.y, g_cry_at[2] = at.z, g_cry_at[3] = 0;
+        id = gcall(c, ZA_CRY_3D, (uint64_t)(uintptr_t)g_cry_at, (uint32_t)species, (uint32_t)form, (uint32_t)type, 0) & 0xffffffffu;
+    } else id = gcall(c, PLA_CRY_2D, (uint32_t)species, (uint32_t)form, (uint32_t)type, 0, 0) & 0xffffffffu;
+    VLOG("cry: #%d form %d, voice type %d - %s (playing id %llu)\n", species, form, type, id ? "posted" : "not posted",
+         (unsigned long long)id);
+}
+
+// Arceus: the species asked for (spc_get), a couple a frame. The skeleton's owner is its model's scene object; the
+// Pokémon's own (its character, its animation) is another, at the same place - found by its animation (the scan's
+// cache, pla_anim_at): its owner [[anim + 0x1a8] + 0x18] - 0x50 has the character component.
+static void spc_step(struct Cpu *c) {
+    double t = now_s();
+    for (int n = 0; n < 2; n++) {
+        int k = -1;
+        V3 at = v3(0, 0, 0);
+        uint64_t owner = 0;
+        pthread_mutex_lock(&g_spc_lock);
+        for (int i = 0; i < g_nspc && k < 0; i++)
+            if (g_spc[i].state == 0 && t - g_spc[i].tried > 0.25) k = i, at = g_spc[i].at, owner = g_spc[i].owner, g_spc[i].tried = t;
+        bool late = k >= 0 && t - g_spc[k].t0 > 6.0;
+        pthread_mutex_unlock(&g_spc_lock);
+        if (k < 0) return;
+        uint64_t a = pla_anim_at(at, PLA_ANIM_VT), x = a ? rd64(a + 0x1a8) : 0, o2 = x ? rd64(x + 0x18) - 0x50 : 0;
+        uint64_t ch = o2 && rd64(o2) == PLA_OWNER_VT ? pla_comp(o2, PLA_POKECHR_VT) : 0, pp = ch ? rd64(ch + 0x730) : 0;
+        int sp = 0, fm = 0;
+        if (pp && rd64(pp) == PLA_PARAM_VT && rd64(pp + 0x98)) {
+            sp = (int)(gcall(c, PLA_MONSNO, pp, 0, 0, 0, 0) & 0xffff), fm = (int)(gcall(c, PLA_FORMNO, pp, 0, 0, 0, 0) & 0xffff);
+            if (sp > 1100) sp = 0;
+        }
+        if (!sp && !late) { if (!a) scan_ask(); continue; }  // (the scan not done yet, or not there yet: tried again)
+        pthread_mutex_lock(&g_spc_lock);
+        if (g_spc[k].owner == owner) g_spc[k].state = sp ? 1 : -1, g_spc[k].species = sp, g_spc[k].form = fm < 64 ? fm : 0;
+        pthread_mutex_unlock(&g_spc_lock);
+        if (sp) VLOG("collide: owner %llx is #%d form %d (its Pokemon's owner %llx, PokemonParam %llx)\n", (unsigned long long)owner, sp, fm,
+                     (unsigned long long)o2, (unsigned long long)pp);
+        else VLOG("collide: owner %llx - no Pokemon at its place (animation %llx): not one\n", (unsigned long long)owner, (unsigned long long)a);
+    }
+}
+
+// parameters to set again later (a reaction's bool let go): Z-A a blackboard's (index), Arceus an animation's (name)
+typedef struct { uint64_t obj; uint32_t idx, val; const char *name; double due; } Later;
+static Later g_later[8];
+static void later(uint64_t obj, uint32_t idx, const char *name, uint32_t val, double after) {
+    for (int i = 0; i < 8; i++)
+        if (!g_later[i].obj) { g_later[i] = (Later){obj, idx, val, name, now_s() + after}; return; }
 }
 static void pla_emote_step(struct Cpu *c) {  // (each game frame: the emotions under way, a step further)
     for (int i = 0; i < 4; i++) {
@@ -816,42 +1010,83 @@ void vr_collide_game(struct Cpu *c) {
     double d = now_s() - t0;
     if (d > g_game_max) g_game_max = d;
 }
+// Arceus: a body's animation component - one of its owner's (vt), else (a Pokémon) the scan's at its place
+static uint64_t pla_anim(uint64_t owner, uint64_t vt, V3 at) {
+    uint64_t a = owner && rd64(owner) == PLA_OWNER_VT ? pla_comp(owner, vt) : 0;
+    return a ? a : pla_anim_at(at, vt);
+}
+static bool react(struct Cpu *c, const React *r) {  // (false: to be tried again - Arceus' scan not done yet)
+    bool poke = r->species > 0;
+    const char *what = r->what == R_PET ? "pet" : "punch";
+    if (g_za) {
+        uint64_t bb = r->owner ? za_blackboard(r->owner) : 0;
+        uint32_t ii, it;
+        if (!bb) VLOG("%s: #%d - no blackboard of its own found to react with\n", what, r->species);
+        else if (r->what == R_PET) {  // (its own glad motion: once-action 7)
+            if (bb_index(bb, 0x68, vr_fnv64("once_action_int", 15), &ii) && bb_index(bb, 0xc8, vr_fnv64("once_action_trigger", 19), &it)) {
+                bb_set(c, ZA_BB_SET_INT, bb, ii, 7);
+                bb_set(c, ZA_BB_SET_TRIGGER, bb, it, 1);
+                VLOG("pet: #%d's glad motion played (once_action 7, blackboard %llx)\n", r->species, (unsigned long long)bb);
+            }
+        } else {  // (its own flinch - a Pokémon's or a townsperson's: damage 1; else a person's stumble when walked into)
+            if (bb_index(bb, 0x68, vr_fnv64("damage_int", 10), &ii) && bb_index(bb, 0xc8, vr_fnv64("damage_trigger", 14), &it)) {
+                bb_set(c, ZA_BB_SET_INT, bb, ii, 1);
+                bb_set(c, ZA_BB_SET_TRIGGER, bb, it, 1);
+                VLOG("punch: %s%d's damage motion played (damage_int 1 + damage_trigger, blackboard %llx)\n", poke ? "#" : "the person #", r->species,
+                     (unsigned long long)bb);
+            } else if (bb_index(bb, 0xa8, vr_fnv64("move_to_bump", 12), &ii)) {
+                bb_set(c, ZA_BB_SET_BOOL, bb, ii, 1);
+                later(bb, ii, NULL, 0, 0.6);
+                VLOG("punch: the person's stumble (move_to_bump, blackboard %llx)\n", (unsigned long long)bb);
+            } else VLOG("punch: #%d has neither damage_int / damage_trigger nor move_to_bump\n", r->species);
+        }
+    } else {
+        uint64_t a = pla_anim(r->owner, poke || r->kind != K_HUMAN ? PLA_ANIM_VT : PLA_PERSON_ANIM_VT, r->at);
+        if (!a && !poke) a = pla_anim(r->owner, PLA_PERSON_ANIM_VT, r->at);
+        if (!a && now_s() - r->t < 1.5) { scan_ask(); return false; }
+        if (!a) VLOG("%s: #%d - no animation of its own found to react with (the buzz only)\n", what, r->species);
+        else if (r->what == R_PET) {  // (its own emotion: glad - see pla_emote_step)
+            bool done = false;
+            for (int k = 0; k < 4 && !done; k++)
+                if (!g_em[k].actl) g_em[k] = (Emote){a, 0, now_s(), r->species}, done = true;
+            VLOG("pet: its animation %llx: %s\n", (unsigned long long)a, g_pla_mode == 3 ? "notice (idle_emotion 1)" : "glad (one_emotion 1)");
+        } else if (rd64(a) == PLA_ANIM_VT) {  // (a Pokémon's flinch: damage01)
+            anim_set(c, PLA_SET_BOOL, a, "damage01_bool", 1);
+            anim_set(c, PLA_SET_TRIGGER, a, "damage01_trigger", 1);
+            later(a, 0, "damage01_bool", 0, 0.5);
+            VLOG("punch: #%d's damage motion (damage01_bool + damage01_trigger, its animation %llx)\n", r->species, (unsigned long long)a);
+        } else {  // (a person's head shake)
+            anim_set(c, PLA_SET_INT, a, "add_one_action_int", 2);
+            anim_set(c, PLA_SET_TRIGGER, a, "add_one_action_trigger", 1);
+            VLOG("punch: the person's head shake (add_one_action 2, its animation %llx)\n", (unsigned long long)a);
+        }
+    }
+    if (poke) cry(c, r->species, r->form, r->what == R_PET ? (g_za ? CRY_GLAD : 0) : CRY_ANGER, r->at);
+    return true;
+}
 static void collide_game(struct Cpu *c) {
     if (!vr_api->guest_call || vr_api->abi < 4) return;
-    if (!g_za) pla_emote_step(c);
+    if (!g_za) pla_emote_step(c), spc_step(c);
+    double t = now_s();
+    for (int i = 0; i < 8; i++) {
+        Later *l = &g_later[i];
+        if (!l->obj || t < l->due) continue;
+        if (g_za && rd64(l->obj) == ZA_BB_VT) bb_set(c, ZA_BB_SET_BOOL, l->obj, l->idx, l->val);
+        else if (!g_za) anim_set(c, PLA_SET_BOOL, l->obj, l->name, l->val);
+        l->obj = 0;
+    }
     if (!g_nrq) return;
     React rq[8];
     int n;
     pthread_mutex_lock(&g_lock);
     n = g_nrq, memcpy(rq, g_rq, sizeof rq), g_nrq = 0;
     pthread_mutex_unlock(&g_lock);
-    for (int i = 0; i < n; i++) {
-        bool done = false;
-        if (g_za && rq[i].owner) {  // (its own glad motion: once-action 7)
-            uint64_t bb = za_blackboard(rq[i].owner);
-            uint32_t ii, it;
-            if (bb && bb_index(bb, 0x68, vr_fnv64("once_action_int", 15), &ii) && bb_index(bb, 0xc8, vr_fnv64("once_action_trigger", 19), &it)) {
-                bb_set(c, ZA_BB_SET_INT, bb, ii, 7);
-                bb_set(c, ZA_BB_SET_TRIGGER, bb, it, 1);
-                done = true;
-                VLOG("pet: #%d's glad motion played (once_action 7, blackboard %llx)\n", rq[i].species, (unsigned long long)bb);
-            }
+    for (int i = 0; i < n; i++)
+        if (!react(c, &rq[i])) {
+            pthread_mutex_lock(&g_lock);
+            if (g_nrq < 8) g_rq[g_nrq++] = rq[i];
+            pthread_mutex_unlock(&g_lock);
         }
-        if (!g_za) {  // (its own emotion: glad - see pla_emote_step; not in the cache yet: asked for, tried again for a second)
-            uint64_t a = pla_anim_at(rq[i].at);
-            for (int k = 0; k < 4 && a && !done; k++)
-                if (!g_em[k].actl) g_em[k] = (Emote){a, 0, now_s(), rq[i].species}, done = true;
-            if (done) VLOG("pet: its animation %llx: %s\n", (unsigned long long)a, g_pla_mode == 3 ? "notice (idle_emotion 1)" : "glad (one_emotion 1)");
-            else if (now_s() - rq[i].t < 1.5) {
-                scan_ask();
-                pthread_mutex_lock(&g_lock);
-                if (g_nrq < 8) g_rq[g_nrq++] = rq[i];
-                pthread_mutex_unlock(&g_lock);
-                continue;
-            }
-        }
-        if (!done) VLOG("pet: #%d - no animation of its own found to react with (the buzz only)\n", rq[i].species);
-    }
 }
 
 // Once a present (body.c, the player's pose): the log
@@ -865,9 +1100,9 @@ void vr_collide_frame(uint64_t present) {
         nb++;
         const Info *in = &g_info[b->info];
         V3 d = sub(b->root, v3(g_player[0], g_player[1], g_player[2]));
-        VLOG("collide: body %llx %s %s #%d, %d shapes (%s %d), at %.2f m (%+.2f %+.2f %+.2f)\n", (unsigned long long)b->sk,
+        VLOG("collide: body %llx %s %s #%d, %d shapes (%s %d), at %.2f m (%+.2f %+.2f %+.2f), bounds %.2f %.2f %.2f .. %.2f %.2f %.2f\n", (unsigned long long)b->sk,
              b->kind == K_HUMAN ? "person" : b->species ? "pokemon" : "creature", b->name[0] ? b->name : "-", b->species, b->ncap,
-             in->kind == K_HUMAN ? "rig" : in->mesh == 4 ? "mesh" : "bones", in->mesh, len(d), d.x, d.y, d.z);
+             in->kind == K_HUMAN ? "rig" : in->mesh == 4 ? "mesh" : "bones", in->mesh, len(d), d.x, d.y, d.z, b->lo.x, b->lo.y, b->lo.z, b->hi.x, b->hi.y, b->hi.z);
     }
     VLOG("collide: %d bodies near; cost: record %.1f us a frame (%d records), push %.1f us (%d calls), reactions at most %.1f us; the nearest other body %.1f m away\n", nb,
          g_t_rec * 1e6 / g_log, g_n_rec, g_t_push * 1e6 / g_log, g_n_calls, g_game_max * 1e6, g_nearest);
@@ -888,12 +1123,14 @@ void vr_collide_install(uint64_t title_id, const int *human_slots) {
     if ((e = getenv("LEGENDSVR_COLLIDE"))) g_on = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_COLLIDE_MESH"))) g_mesh = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_PET"))) g_pet = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_PUNCH"))) g_punch = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_CRY"))) g_cry = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_PET_PLA"))) g_pla_mode = atoi(e) >= 1 && atoi(e) <= 3 ? atoi(e) : 1;
     if ((e = getenv("LEGENDSVR_COLLIDE_LOG"))) g_log = atoi(e) > 0 ? atoi(e) : 0;
     memcpy(g_hslot, human_slots, sizeof g_hslot);
     for (size_t i = 0; i < sizeof k_cgames / sizeof *k_cgames; i++)
         if (k_cgames[i].title == title_id) g_cg = &k_cgames[i];
     g_za = title_id == 0x0100F43008C44000ull;
-    VLOG("collide: the hands %s%s\n", g_on ? "stop at people and Pokemon" : "go through bodies (LEGENDSVR_COLLIDE=0)",
-         g_on && g_pet ? "; petting on" : "");
+    VLOG("collide: the hands %s%s%s\n", g_on ? "stop at people and Pokemon" : "go through bodies (LEGENDSVR_COLLIDE=0)",
+         g_on && g_pet ? "; petting on" : "", g_on && g_punch ? "; punching on" : "");
 }

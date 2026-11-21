@@ -282,10 +282,14 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
 - **Other bodies.** Every skinned skeleton goes through the same palette maker: the ones that aren't the player's go to
   `src/collide.c` (bones, parents, inverse binds, palette slots, world matrix). The skeleton update's caller has the
   game object: Z-A's scene node (`x21` - 0x190 when called from `0x7001903ae8`: its name, and a Pokémon's component
-  `0x7003d2a0b0` with its species at +0x110), Arceus' model owner (`[sp + 8]`, from `0x70029abfec`). Those within
-  reach get a shape each time they're posed: Z-A's Pokémon a capsule per joint fitted once to their own mesh (species,
-  then romfs.c's catalog, then the `.trmdl`, `.trmsh` and `.trmbf`; each joint's vertices: main axis, ends at the 10th
-  and 90th percentiles, radius their median distance - 1.1 cm from Lucario's vertices on average); other creatures a
+  `0x7003d2a0b0` with its species at +0x110), Arceus' model owner (`[sp + 8]`, from `0x70029abfec`). Arceus' species
+  comes from the Pokémon's own scene object at the same place (found by its animation component, below): its
+  character component (`0x700413d130`) holds its PokemonParam at +0x730, whose `GetMonsNo` / `GetFormNo`
+  (`0x7002b5be48` / `0x7002b5be50`) are called once per Pokémon on a game thread. Those within reach get a shape each
+  time they're posed: Pokémon a capsule per joint fitted once to their own mesh (species, then romfs.c's catalog, then
+  the `.trmdl`, `.trmsh` and `.trmbf` - Arceus' out of the Pokémon's `bin/archive/pokemon/<pm>.gfpak`, through the
+  game's own Oodle; each joint's vertices: main axis, ends at the 10th and 90th percentiles, radius their median
+  distance - 1.1 cm from Lucario's vertices on average, in both games); other creatures a
   capsule per bone segment, its radius guessed from the bones (3.6 cm median off over 65 of Z-A's meshes); people of
   the player's rig a torso, head and limbs from its slots. The hand's wrist, middle and fingers are spheres: any of
   them inside a shape moves the wrist (the IK's target) out to the surface. Whatever stands where the player's body
@@ -298,7 +302,23 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   isn't reachable from the skeleton: they're page-aligned objects of vtable `0x7004147c18`, found by a thread of
   their own (the guest heap's resident pages, ~20 ms, off the game's frames) and matched to the petted body by their
   owner's place (`[[component + 0x1a8] + 0x18] - 0x50`, +0xa0). Both from the camera update (a game thread). Once per
-  3 s per Pokémon.
+  3 s per Pokémon. And the Pokémon's own cry (below, Z-A `GLAD1`, Arceus type 0).
+- **Punching.** A hand whose touch begins at more than 2 m/s into the surface (its wrist's speed relative to where the
+  player stands - your walking doesn't count; the touch's first 70 ms, the normal of each frame) punches: a hard buzz,
+  the body's own reaction, a Pokémon's cry - and nothing else (no damage, no battle, no aggression, no friendship
+  change). Z-A Pokémon and townspeople: `damage_int` 1 + `damage_trigger` on their blackboard (the Pokémon's motion
+  set's `00500_damage01`; a townsperson's net has the same parameters - one without them gets `move_to_bump`, the
+  stumble when walked into, for 0.6 s). Arceus Pokémon: `damage01_bool` + `damage01_trigger`, the bool off 0.5 s
+  later. Arceus people: `add_one_action_int` 2 + `add_one_action_trigger` (the upper-body head shake every person's
+  set has, `07002_no01`) on their animation component (`0x7004146210`, found by the same page scan). Once a second per
+  body; a punched body (and the punching hand) isn't petted for 1.5 s; a slow touch or a hand resting never punches.
+- **Cries.** The game's own calls, from the camera update: Z-A `0x7000ad029c(&place, species, form, voice type, 0)` (what
+  `Title/PokeVoice/PlayPokeVoice3D` calls: Wwise `PLAY_PV_<species>` with its `FORM` and `PV` switches - voice types 0
+  INDEX, 1 SAD, 2 ANGER, 3 ATK, 4 SPATK, 5-7 GLAD1-3, 8-11 EX1-4, 12 ENV, read from the game's table), at the Pokémon;
+  Arceus `0x7000f91160(species, form, type)` (`SoundCommand.PlayPokeVoice2d`: `PLAY_PV_<species>_<form>_<type>`,
+  types 0-4 in `PM_VOICE.bnk`, their names not in the game - a punch 2, assumed in Z-A's order). Arceus' field Pokémon
+  have no audio component of their own, so theirs is 2D (at arm's length, where it is anyway). A pet's cry is a
+  happy one, a punch's an angry one.
 - **Which image is which eye.** The time from a camera update to its image varies (2 to 3 presents). So the mod
   matches the view matrix each frame's draws read (the runtime's `cbuf_bound` hook, the per-view constants) to the
   setups it wrote. Every image goes to the eye, pose and field of view it was really drawn with.
@@ -337,7 +357,7 @@ Test switches: `LEGENDSVR_TEST_NOHEAD=1` (ignore the head pose: the simulated on
 latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame drew), `LEGENDSVR_LOG_EYES=<present>`,
 `LEGENDSVR_TEST_PITCH=<deg>` (look down: -45), `LEGENDSVR_TEST_SNAP=<present>` (one snap turn right then), `LEGENDSVR_TEST_CURL=1` (the made-up hands close and open), `LEGENDSVR_TEST_JOINTS=1` (the hand-tracking bends checked on a made-up hand), `LEGENDSVR_TEST_TRACK=1` (a made-up tracked hand through the whole tracking path), `LEGENDSVR_TEST_CAM=x,y,z` (the picture drawn from there, meters in the character's frame, -z ahead: a mirror to see the body, with `LEGENDSVR_TEST_YAW=165`), `LEGENDSVR_TEST_ONEHAND=0|1`, `LEGENDSVR_TEST_REACH=1` (the made-up hands through reach poses: high, wide, low, crossed, far, close), `LEGENDSVR_TEST_IPD=<k>` (the eyes k times as far apart: eye 1's artifacts show), `LEGENDSVR_TEST_THROW=<present>` (a made-up belt throw: the right hand to the hip, a grip, a swing ahead and right; with `LEGENDSVR_TEST_HOLD=1` the grip kept - the ball held out where the swing ended; `LEGENDSVR_TEST_AHEAD=1` that is a metre ahead), `LEGENDSVR_TEST_BALL_AT_GRIP=1` (the held ball at the controller, 3.5 cm ahead of the grip, as before the hand's socket), `LEGENDSVR_SOCKET_LOG=1` (where each hand's attach joint is from its controller), `LEGENDSVR_SC_SHOT=<present>[,<present>...]` (the headset's eye 0, balls drawn, to legendsvr_eye[_<present>].ppm), `LEGENDSVR_TEST_BIND=1` (the player in its bind pose), `LEGENDSVR_SKEL_LOG=1`, `LEGENDSVR_TEST_HANDS=1` (made-up controllers in front of you, waving
 slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to),
-`LEGENDSVR_COLLIDE=0` (the hands pass through other bodies - an A/B), `LEGENDSVR_COLLIDE_MESH=0` (Pokémon shaped from their bones only - an A/B), `LEGENDSVR_PET=0` (no petting), `LEGENDSVR_PET_PLA=1|2|3` (Arceus' petting reaction: 1 glad, the bool off the next frame - the default; 2 off two frames later; 3 the notice motion, idle_emotion 1 - a test's A/B), `LEGENDSVR_COLLIDE_LOG=<presents>` (every that many presents: the bodies near, their shapes, each hand's contact - where, how deep, how long, how fast across - the cost, and "pet:" lines as it happens), `LEGENDSVR_GIRDLE=<k>` (the shoulder girdle's limits x k: 0 off - an A/B), `LEGENDSVR_ARM_HELPERS=0` (the arms' helper joints left as they hang - an A/B), `LEGENDSVR_NEAR=0` (the game's own near plane - an A/B), `LEGENDSVR_TEST_POSES=<file>[@<present>]` (the IK pose sweep: the body seen from outside - made-up hands and head go
+`LEGENDSVR_COLLIDE=0` (the hands pass through other bodies - an A/B), `LEGENDSVR_COLLIDE_MESH=0` (Pokémon shaped from their bones only - an A/B), `LEGENDSVR_PET=0` (no petting), `LEGENDSVR_PUNCH=0` (no punching), `LEGENDSVR_CRY=0` (no cries), `LEGENDSVR_VEL_LOG=1` (each hand's speed and place, every frame), `LEGENDSVR_PET_PLA=1|2|3` (Arceus' petting reaction: 1 glad, the bool off the next frame - the default; 2 off two frames later; 3 the notice motion, idle_emotion 1 - a test's A/B), `LEGENDSVR_COLLIDE_LOG=<presents>` (every that many presents: the bodies near, their shapes, each hand's contact - where, how deep, how long, how fast across, how fast it came in - the cost, and "pet:" / "punch:" / "cry:" lines as they happen), `LEGENDSVR_GIRDLE=<k>` (the shoulder girdle's limits x k: 0 off - an A/B), `LEGENDSVR_ARM_HELPERS=0` (the arms' helper joints left as they hang - an A/B), `LEGENDSVR_NEAR=0` (the game's own near plane - an A/B), `LEGENDSVR_TEST_POSES=<file>[@<present>]` (the IK pose sweep: the body seen from outside - made-up hands and head go
 through the file's poses (`test/ikposes.txt`, made by `test/ikposes.py`; camera.c says the format) once the body has
 been posed for 5 s after that present; each pose is checked (`ikcheck` lines in the log: stretch, the elbow's bend and
 its side, the twists, the wrist, the shoulder, the hand in the chest - body.c's `ik_check` says what each number is)
@@ -345,7 +365,8 @@ and shot from each view to `legendsvr_pose_<n>_<name>_<view>.ppm`; with `LEGENDS
 `LEGENDSVR_TEST_POSE_VIEWS=eye,front,left,right,back,above`, `LEGENDSVR_TEST_POSE_SETTLE=<presents>` (24),
 `LEGENDSVR_TEST_POSE_HOLD=<presents>` (16 per view), `LEGENDSVR_TEST_POSE_FRAME=body` (the outside views at the hips
 from further away: the whole body, the feet too; the view `down` is the eye looking 65 degrees down; a pose line may end
-with a head roll, degrees, + to the left), `LEGENDSVR_TEST_HIDE_OUTSIDE=1` (the outside views keep the first person's folded head and neck - what's left of them seen from around), `LEGENDSVR_IK_CHECK=<presents>` (the same check every that many
+with a head roll, degrees, + to the left, and `m=<presents>`: the hands glide there from the pose before over that many
+presents - a punch, a slow touch), `LEGENDSVR_TEST_HIDE_OUTSIDE=1` (the outside views keep the first person's folded head and neck - what's left of them seen from around), `LEGENDSVR_IK_CHECK=<presents>` (the same check every that many
 presents, outside a sweep; with it the legs' check: "legcheck" lines - the knee's bend and its axis, its twist and where it
 points against the toes, the ankle, the heel, the foot over the ground and the game's own foot, the most a planted foot
 moved in a frame, the hips' line, the lean, the balance over the feet; body.c's `leg_check` says what each is; the leg
@@ -361,9 +382,10 @@ view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: be
 ## Not yet
 
 - Collision: only the hands (wrist, palm, fingers) stop at bodies - forearms and elbows still pass through, and nothing
-  is pushed (the bodies don't move for your hands). Legends: Arceus' Pokémon are shaped from their bones (their
-  species isn't known from the skeleton, so their mesh isn't read). Petting brings no cry yet (neither game's voice
-  call is known from here); it was checked with Monado's simulated headset and made-up hands only.
+  is pushed (the bodies don't move for your hands). Petting and punching were checked with Monado's simulated headset
+  and made-up hands only, the cries from their calls (the playing id Wwise gave back), not by ear; Arceus' voice types'
+  names aren't known (a punch's cry is type 2). Arceus people's head shake was seen set (the punch, their animation
+  component, its parameters) but only from behind - not yet seen to play.
 - Real hardware: first tried in a Steam Frame (SteamVR 2.19.1, streaming) on 2026-11-05 - cutscenes, the name entry,
   the controllers, culling and the cinema screen were fixed from it; throwing by letting go, crouching, hud_scale and
   the swapchain lock fix were checked with Monado's simulated headset and made-up controllers only so far, and so was
