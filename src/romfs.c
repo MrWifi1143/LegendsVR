@@ -10,7 +10,8 @@
 // OodleLZ_Decompress (Z-A 2.0.2: 0x7001a9c9e0), called on a game thread from a hook (vr_romfs_pump) - Oodle can't be
 // shipped; the player's game does it.
 //
-// Legends: Arceus's files (collide.c's Pokemon meshes): a loose file of its RomFS, else one inside the archive its
+// Legends: Arceus's files (collide.c's Pokemon meshes, outfit.c's clothes - bin/chara/data/pc/<body>/model/<kind>/<m>/... in
+// bin/archive/chara/data/pc/<body>/model/<kind>/<m>.gfpak): a loose file of its RomFS, else one inside the archive its
 // folder is packed in - bin/pokemon/<pm>/<pm_ff_vv>/... in bin/archive/pokemon/<pm_ff_vv>.gfpak (GFLXPACK: u32 files at
 // +0x10, u64 the entries' offset at +0x18 {u16, u16 compression (0 stored, 3..7 Oodle), u32 size, u32 packed, u32, u64
 // offset}, u64 their path hashes' at +0x20 - FNV-1a 64 of the whole path; as Legends Studio's gfpak.cpp), decompressed by
@@ -226,10 +227,16 @@ static uint8_t *read_file_pla(struct Cpu *c, const char *path, size_t *outn) {
     uint8_t *d = vr_game_file(path, outn);
     if (d) return d;
     char id[64], arc[160];
-    const char *s = !strncmp(path, "bin/pokemon/", 12) ? strchr(path + 12, '/') : NULL, *e = s ? strchr(s + 1, '/') : NULL;
-    if (!s || !e || e - s - 1 >= (long)sizeof id) return NULL;
-    snprintf(id, sizeof id, "%.*s", (int)(e - s - 1), s + 1);
-    snprintf(arc, sizeof arc, "bin/archive/pokemon/%s.gfpak", id);
+    if (!strncmp(path, "bin/chara/data/pc/", 18)) {  // (the player's clothes, outfit.c: bin/chara/data/pc/p1/model/dress/<m>/<file>
+        const char *f = strrchr(path, '/');          //  in bin/archive/chara/data/pc/p1/model/dress/<m>.gfpak)
+        if (!f || (f - path) + 16 >= (long)sizeof arc) return NULL;
+        snprintf(arc, sizeof arc, "bin/archive/%.*s.gfpak", (int)(f - path - 4), path + 4);
+    } else {
+        const char *s = !strncmp(path, "bin/pokemon/", 12) ? strchr(path + 12, '/') : NULL, *e = s ? strchr(s + 1, '/') : NULL;
+        if (!s || !e || e - s - 1 >= (long)sizeof id) return NULL;
+        snprintf(id, sizeof id, "%.*s", (int)(e - s - 1), s + 1);
+        snprintf(arc, sizeof arc, "bin/archive/pokemon/%s.gfpak", id);
+    }
     if (strcmp(arc, g_pak_name)) {
         free(g_pak_head), g_pak_head = NULL, g_pak_name[0] = 0;
         if (!src_open(&g_pak, arc) || g_pak.size < 0x28) return NULL;

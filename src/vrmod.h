@@ -360,6 +360,16 @@ void vr_collide_player_push(uint64_t body);
 bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);
 bool vr_trmsh_buffer(const uint8_t *msh, size_t n, char *out, size_t outn);
 bool vr_skin_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **pos, uint8_t **jnt, float **wt, uint32_t *nv);
+bool vr_skin_mesh_tagged(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **pos, uint8_t **jnt, float **wt, uint8_t **tag,
+                         uint32_t *nv);  // (tag: each vertex's shape - VR_TAG_*)
+#define VR_TAG_SHAPE 0x3f    // (its shape's index)
+#define VR_TAG_BELT 0x40     // (a belt / band / obi / sash by its name)
+#define VR_TAG_HIDDEN 0x80   // (a shape normally hidden by another part: "hide_")
+// outfit.c: the outfit worn now (the save's dress-up, live) - its body-shaped parts' vertices as modelled (bind pose, model
+// space; joints = palette slots); *gen changes with the outfit. false: not known / not read yet (body.c: the belt's band)
+void vr_outfit_install(uint64_t title_id);
+bool vr_outfit_mesh(uint64_t *gen, const float **pos, const uint8_t **jnt, const float **wt, const uint8_t **tag, uint32_t *nv,
+                    const char **desc);  // (tag: vr_skin_mesh_tagged's)
 // climb.c: pulling yourself along the world - a grip with a hand resting on it anchors that hand; the controller's move
 // moves the player the other way (its proxy's velocity before each step: camera.c's body hook)
 void vr_climb_install(uint64_t title_id);

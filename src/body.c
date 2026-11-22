@@ -219,6 +219,7 @@ typedef struct {
     const int16_t *parent;
     const float *inv;         // the inverse binds (n x 16)
     int slot_bone[MAXS];      // (-1: the skeleton has no such joint)
+    const int16_t *slots;     // (each bone's palette slot, the game's: -1 none)
     uint8_t under[MAXB];      // (scratch: which bones are under a given one)
 } Pose;
 
@@ -2700,6 +2701,151 @@ bool vr_body_belt(int k, float fru[3]) {
     memcpy(fru, g_belt.f[k], 12);
     return true;
 }
+// The band from the outfit's meshes (outfit.c: the worn lower, upper and one-piece parts, as modelled - the bind pose).
+// Its height: the outfit's belt where it has one - a shape named so (a belt, band, obi or sash), else a shape that rings the
+// body (in 9 or more of 12 directions round it) within 8 cm of height - between the hip joints and the chest (45% of the way
+// up to the head); none: midway between the hip joints and the waist joint, as before. (The narrowest ring of the clothes
+// was tried for it: a T-shirt or a crop top narrows toward the chest, so it lands there - not used.)
+// Its size: the belt's vertices, else theirs within BAND_H of that height, on the hips' / spine's / clothes' joints (not an arm's, the head's or
+// below a knee - the bind pose's hands hang by the hips), by their direction round the band's middle (BAND_N of them, from
+// ahead toward the right): the 85th percentile of their distance from it - the outfit's surface there, its loose bits and
+// pockets aside. Directions with too few are filled from their neighbours; then smoothed. Made again when the outfit or
+// the skeleton changes; until then (or with none readable) the band goes by the skeleton as before.
+#define BAND_N 36
+#define BAND_H 0.05f
+#define BAND_GAP 0.01f  // (the balls off the outfit)
+static struct { uint64_t gen; uint32_t sig; bool ok; float r[BAND_N], dy; } g_band;  // (dy: the band's height over the skeleton's, bind pose)
+static float band_at(float phi) {  // (the surface's distance toward phi - radians from ahead toward the right)
+    float u = phi / (2.0f * 3.14159265f) * BAND_N - 0.5f;
+    u -= floorf(u / BAND_N) * BAND_N;
+    int i = (int)u % BAND_N, j = (i + 1) % BAND_N;
+    float f = u - floorf(u);
+    return g_band.r[i] * (1 - f) + g_band.r[j] * f;
+}
+static int cmp_f(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
+static void band_from_mesh(const Pose *ps, int wa, int tl, int tr, uint32_t sig) {
+    uint64_t gen;
+    const float *pos, *wt;
+    const uint8_t *jnt, *tag;
+    uint32_t nv;
+    const char *desc;
+    if (!vr_outfit_mesh(&gen, &pos, &jnt, &wt, &tag, &nv, &desc)) { g_band.ok = false, g_band.gen = 0; return; }
+    if (gen == g_band.gen && sig == g_band.sig) return;
+    g_band.gen = gen, g_band.sig = sig, g_band.ok = false, g_band.dy = 0;
+    // (the band in the bind pose, its axes as belt_place takes them on the posed hips)
+    V3 bl = bind_pos(ps, tl), br_ = bind_pos(ps, tr), bw = bind_pos(ps, wa), bm = mul(add(bl, br_), 0.5f), bc = add(bm, mul(sub(bw, bm), 0.5f));
+    V3 up = v3(0, 1, 0), xr = sub(br_, bl);
+    xr = norm(sub(xr, mul(up, dot(xr, up))));
+    V3 fb = norm(cross(xr, up));
+    if (fb.z < 0) fb = mul(fb, -1.0f);
+    xr = mul(cross(up, fb), -1.0f);
+    // (each palette slot's bone; the joints not to count: the arms', the head's, below the knees)
+    static int16_t sb[256];
+    static uint8_t skip[MAXB];
+    for (int k = 0; k < 256; k++) sb[k] = -1;
+    for (int b = 0; b < ps->n; b++) if (ps->slots && ps->slots[b] >= 0 && ps->slots[b] < 256 && sb[ps->slots[b]] < 0) sb[ps->slots[b]] = (int16_t)b;
+    int roots[5] = {bone_at(ps, S_ARM_01), bone_at(ps, S_ARM_01 + 1), bone_at(ps, S_NECK), leg_at(ps, G_KNEE), leg_at(ps, G_KNEE + 1)};
+    for (int b = 0; b < ps->n; b++) {
+        skip[b] = 0;
+        for (int d = 0, j = b; d < 96 && j >= 0 && j < ps->n; d++, j = ps->parent[j])
+            for (int r = 0; r < 5; r++) if (roots[r] >= 0 && j == roots[r]) skip[b] = 1;
+    }
+    // (the vertices to go by: shown shapes, those joints)
+    static uint8_t keep[65536];
+    int offj = 0;
+    uint32_t nk = nv < 65536 ? nv : 65536;
+    for (uint32_t v = 0; v < nk; v++) {
+        keep[v] = 0;
+        if (tag[v] & VR_TAG_HIDDEN) continue;
+        int k = 0;
+        for (int c = 1; c < 4; c++) if (wt[4 * v + c] > wt[4 * v + k]) k = c;
+        int b = sb[jnt[4 * v + k]];
+        if (b < 0) { offj++; continue; }
+        keep[v] = !skip[b];
+    }
+    // (its height: the belt's)
+    int hd = bone_at(ps, S_HEAD);
+    float ylo = bm.y + 0.02f, yhi = bm.y + 0.45f * ((hd >= 0 ? bind_pos(ps, hd).y : bm.y + 0.9f) - bm.y);
+    static float ys[VR_TAG_SHAPE + 1][4096];
+    int ny[VR_TAG_SHAPE + 1] = {0}, belt_name[VR_TAG_SHAPE + 1] = {0};
+    unsigned dirs[VR_TAG_SHAPE + 1] = {0};
+    for (uint32_t v = 0; v < nk; v++) {
+        if (!keep[v]) continue;  // (each shape whole: a garment reaching into the range isn't a ring because it's cut there)
+        int sh = tag[v] & VR_TAG_SHAPE;
+        V3 q = sub(v3(pos[3 * v], pos[3 * v + 1], pos[3 * v + 2]), bc);
+        float x = dot(q, xr), z = dot(q, fb);
+        if (x * x + z * z < 0.02f * 0.02f) continue;
+        float phi = atan2f(x, z) + 3.14159265f;
+        dirs[sh] |= 1u << ((int)(phi / (2.0f * 3.14159265f) * 12) % 12);
+        if (ny[sh] < 4096) ys[sh][ny[sh]++] = pos[3 * v + 1];
+        if (tag[v] & VR_TAG_BELT) belt_name[sh] = 1;
+    }
+    int best = -1, best_score = 0;
+    float best_y = 0;
+    for (int sh = 0; sh <= VR_TAG_SHAPE; sh++) {
+        if (ny[sh] < 8) continue;
+        qsort(ys[sh], (size_t)ny[sh], sizeof(float), cmp_f);
+        int cov = __builtin_popcount(dirs[sh]);
+        float span = ys[sh][(ny[sh] * 9) / 10] - ys[sh][ny[sh] / 10], ym = ys[sh][ny[sh] / 2];
+        if (ym < ylo || ym > yhi) continue;
+        bool ring = ny[sh] >= 12 && cov >= 9 && span <= 0.08f;
+        if (!ring && !(belt_name[sh] && cov >= 6)) continue;
+        int score = (belt_name[sh] ? 1000 : 0) + cov * 10 - (int)(span * 100.0f);  // (a named one; round; thin)
+        if (getenv("LEGENDSVR_BELT_DEBUG"))
+            VLOG("belt debug: shape %d - %d vertices, %d of 12 directions, %.1f cm high at %.3f m%s: score %d\n", sh, ny[sh], cov, span * 100, ym,
+                 belt_name[sh] ? " (named a belt)" : "", score);
+        if (score > best_score) best_score = score, best = sh, best_y = ym;
+    }
+    if (best >= 0) g_band.dy = best_y - bc.y, bc.y = best_y;
+    static float rad[BAND_N][2048];
+    int cnt[BAND_N] = {0}, used = 0;
+    for (uint32_t v = 0; v < nk; v++) {  // (with a belt: its own vertices - the balls hang on it, not on what sticks out by it)
+        if (!keep[v] || (best >= 0 && (tag[v] & VR_TAG_SHAPE) != best)) continue;
+        V3 q = sub(v3(pos[3 * v], pos[3 * v + 1], pos[3 * v + 2]), bc);
+        if (fabsf(q.y) > BAND_H) continue;
+        float x = dot(q, xr), z = dot(q, fb), r = sqrtf(x * x + z * z);
+        if (r < 0.02f || r > 0.45f) continue;
+        float phi = atan2f(x, z);
+        if (phi < 0) phi += 2.0f * 3.14159265f;
+        int bin = (int)(phi / (2.0f * 3.14159265f) * BAND_N) % BAND_N;
+        if (cnt[bin] < 2048) rad[bin][cnt[bin]++] = r;
+        used++;
+    }
+    float r85[BAND_N];
+    int have = 0;
+    for (int i = 0; i < BAND_N; i++) {
+        r85[i] = -1;
+        if (cnt[i] < (best >= 0 ? 1 : 3)) continue;  // (a belt: a few vertices round it - each counts)
+        qsort(rad[i], (size_t)cnt[i], sizeof(float), cmp_f);
+        r85[i] = rad[i][(int)(0.85f * (float)(cnt[i] - 1) + 0.5f)], have++;
+    }
+    if (have < (best >= 0 ? BAND_N / 4 : BAND_N / 2)) {
+        VLOG("belt: the outfit's meshes (%s) give the band too little - %d of %d directions (%d vertices near it, %d on joints the "
+             "skeleton hasn't): the skeleton's band\n", desc, have, BAND_N, used, offj);
+        g_band.dy = 0;
+        return;
+    }
+    for (int i = 0; i < BAND_N; i++) {  // (gaps: between the nearest on either side)
+        if (r85[i] >= 0) { g_band.r[i] = r85[i]; continue; }
+        int a = 1, b = 1;
+        while (r85[(i - a + BAND_N) % BAND_N] < 0) a++;
+        while (r85[(i + b) % BAND_N] < 0) b++;
+        g_band.r[i] = (r85[(i - a + BAND_N) % BAND_N] * (float)b + r85[(i + b) % BAND_N] * (float)a) / (float)(a + b);
+    }
+    float sm[BAND_N];
+    for (int i = 0; i < BAND_N; i++) sm[i] = 0.25f * g_band.r[(i + BAND_N - 1) % BAND_N] + 0.5f * g_band.r[i] + 0.25f * g_band.r[(i + 1) % BAND_N];
+    memcpy(g_band.r, sm, sizeof sm);
+    g_band.ok = true;
+    float hw = 0.5f * len(sub(br_, bl));
+    VLOG("belt: the band from the outfit's meshes (%s): at %s %.1f cm %s the skeleton's band (%.2f m up in the bind pose); %d "
+         "vertices near it (%d on joints the skeleton hasn't), %d of %d directions - the surface %.1f cm ahead, %.1f right, %.1f "
+         "left, %.1f behind, %.1f / %.1f at 45 degrees ahead right / left (the skeleton's band: %.1f at the side, %.1f ahead)\n",
+         desc, best < 0 ? "the skeleton's height -" : belt_name[best] ? "its belt (named)," : "its belt (a ring of the clothes),",
+         fabsf(g_band.dy) * 100, g_band.dy >= 0 ? "over" : "under", bc.y, used, offj, have, BAND_N, band_at(0) * 100,
+         band_at(1.5708f) * 100, band_at(-1.5708f) * 100, band_at(3.14159f) * 100, band_at(0.7854f) * 100, band_at(-0.7854f) * 100,
+         1.9f * hw * 100, 1.35f * hw * 100);
+}
+
 static void belt_place(const Pose *ps, const float *game, const float *wm, const VrBody *vb) {
     const float *B = g_mode == BODY_ARMS ? ps->b : game;
     int wa = leg_at(ps, G_WAIST), tl = leg_at(ps, G_THIGH), tr = leg_at(ps, G_THIGH + 1);
@@ -2717,7 +2863,21 @@ static void belt_place(const Pose *ps, const float *game, const float *wm, const
     xr = cross(up, fb);
     xr = mul(xr, -1.0f);  // (right = ahead x up)
     float a = 1.9f * hw + 0.035f * ts, b = 1.35f * hw + 0.035f * ts, sd = vr_throw_dominant_right() ? 1.0f : -1.0f;
-    {   // (the outfit: a coat's, a skirt's, a robe's cloth joints round the hips (the bind pose: joints within 12 cm of the band's
+    float msc = len(at3(wm));  // (model units to world)
+    uint32_t bsig = (uint32_t)ps->n * 2654435761u ^ (uint32_t)wa;
+    band_from_mesh(ps, wa, tl, tr, bsig);
+    if (g_band.ok && g_band.dy != 0) {  // (the band up at the outfit's belt: carried by the spine's joint just under it, as
+        // the clothes' skin is - a crouch bends the spine forward and the pelvis back; the belt goes with the spine)
+        V3 L0 = bind_pos(ps, tl), R0 = bind_pos(ps, tr), W0 = bind_pos(ps, wa), m0 = mul(add(L0, R0), 0.5f), c0 = add(m0, mul(sub(W0, m0), 0.5f));
+        c0.y += g_band.dy;
+        int j = wa;
+        for (int k = bone_at(ps, S_SPINE), d = 0; k >= 0 && k < ps->n && k != wa && d < 16; k = ps->parent[k], d++)
+            if (bind_pos(ps, k).y <= c0.y && (j == wa || bind_pos(ps, k).y > bind_pos(ps, j).y)) j = k;
+        M3 rn = m3_cols(norm(at3(B + j * 16)), norm(at3(B + j * 16 + 4)), norm(at3(B + j * 16 + 8))), rb = bind_rot(ps, j), rbt = m3_t(&rb);
+        M3 rel = m3_mul(&rn, &rbt);
+        C = to_world(wm, add(at3(B + j * 16 + 12), m3v(&rel, sub(c0, bind_pos(ps, j)))));
+    }
+    if (!g_band.ok) {   // (no outfit read: the skeleton's - the outfit: a coat's, a skirt's, a robe's cloth joints round the hips (the bind pose: joints within 12 cm of the band's
         // height, off the legs and the spine) - the band reaches past the outermost of them, a ball's radius and 2 cm more;
         // once a skeleton)
         static uint32_t said_sig;
@@ -2743,7 +2903,6 @@ static void belt_place(const Pose *ps, const float *game, const float *wm, const
             VLOG("belt: the band on the hips - %d joints round it (an outfit's cloth): out to %.1f cm at the side, %.1f in front "
                  "(the hips' half-width %.1f cm)\n", ncl, ex * 100, ez * 100, hw / ts * 100 / fmaxf(len(at3(wm)) / ts, 1e-4f));
         }
-        float msc = len(at3(wm));  // (model units to world)
         if (ncl) a = fmaxf(a, (ex + 0.02f) * msc + 0.035f * ts), b = fmaxf(b, (ez + 0.02f) * msc + 0.035f * ts);
     }
     V3 hf = at3(vb->head_fwd), H = at3(vb->head);
@@ -2751,7 +2910,13 @@ static void belt_place(const Pose *ps, const float *game, const float *wm, const
     V3 hr = v3(-hf.z, 0, hf.x);
     for (int k = 0; k < 6; k++) {
         float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f;
-        V3 P = add(C, add(mul(fb, cosf(th) * b), mul(xr, sinf(th) * a * sd))), d = mul(sub(P, H), 1.0f / ts);
+        V3 P = add(C, add(mul(fb, cosf(th) * b), mul(xr, sinf(th) * a * sd)));
+        if (g_band.ok) {  // (on the outfit's surface: a ball's radius and BAND_GAP off it)
+            float phi = atan2f(sinf(th) * sd, cosf(th)), r = band_at(phi);
+            r = fminf(fmaxf(r, 0.05f), 0.35f);
+            P = add(C, mul(add(mul(fb, cosf(phi)), mul(xr, sinf(phi))), (r + BAND_GAP) * msc + 0.035f * ts));
+        }
+        V3 d = mul(sub(P, H), 1.0f / ts);
         g_belt.f[k][0] = dot(d, hf), g_belt.f[k][1] = dot(d, hr), g_belt.f[k][2] = d.y;
     }
     g_belt.arms = false;
@@ -2771,8 +2936,9 @@ static void belt_place(const Pose *ps, const float *game, const float *wm, const
     g_belt.ok = true, g_belt.present = vr_present_count;
     if (getenv("LEGENDSVR_BELT_DEBUG") && vr_present_count % 120 == 0)
         VLOG("belt debug: hips L %.3f %.3f %.3f R %.3f %.3f %.3f waist %.3f %.3f %.3f centre %.3f %.3f %.3f ahead %+.2f %+.2f right %+.2f %+.2f "
-             "a %.3f b %.3f head %.3f %.3f %.3f slot0 f %.2f r %.2f u %.2f\n", L.x, L.y, L.z, R.x, R.y, R.z, W.x, W.y, W.z, C.x, C.y, C.z,
-             fb.x, fb.z, xr.x, xr.z, a, b, H.x, H.y, H.z, g_belt.f[0][0], g_belt.f[0][1], g_belt.f[0][2]);
+             "a %.3f b %.3f head %.3f %.3f %.3f slot0 f %.2f r %.2f u %.2f slot2 f %.2f r %.2f (mesh band %d, scale %.3f)\n", L.x, L.y, L.z, R.x, R.y, R.z, W.x, W.y, W.z, C.x, C.y, C.z,
+             fb.x, fb.z, xr.x, xr.z, a, b, H.x, H.y, H.z, g_belt.f[0][0], g_belt.f[0][1], g_belt.f[0][2], g_belt.f[2][0],
+             g_belt.f[2][1], g_band.ok, msc);
 }
 
 static int palette_maker(struct Cpu *c, uint64_t addr) {
@@ -2855,6 +3021,7 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
     ps.parent = (const int16_t *)(uintptr_t)*(const uint64_t *)(uintptr_t)(sk + g_game->parents_off);
     ps.inv = (const float *)(uintptr_t)XREG(c, 1);
     const int16_t *slots = (const int16_t *)(uintptr_t)XREG(c, 3);
+    ps.slots = slots;
     for (int s = 0; s < MAXS; s++) ps.slot_bone[s] = -1;
     for (int i = 0; i < n; i++) if (slots[i] >= 0 && slots[i] < MAXS) ps.slot_bone[slots[i]] = i;
     VrBody vb;
@@ -2959,6 +3126,7 @@ void vr_body_install(uint64_t title_id) {
                     sl[S_HAND + 1], lg[G_WAIST], lg[G_THIGH], lg[G_THIGH + 1], lg[G_KNEE], lg[G_KNEE + 1], lg[G_FOOT], lg[G_FOOT + 1]};
         vr_collide_install(title_id, hs);
     }
+    vr_outfit_install(title_id);  // (the worn outfit's meshes: the belt's band)
     if (g_mode == BODY_HANDS) VLOG("body: in first person just the hands, at the controllers (the drawn pose still)\n");
     else VLOG("body: %s (arms %s, head %s)\n", g_mode == BODY_GAME ? "as the game animates it" : "the player's skeleton posed",
               g_ik && g_mode == BODY_ARMS ? "to the controllers" : "the game's", g_hide_head ? "hidden in first person" : "kept");

@@ -327,8 +327,26 @@ bool vr_trmsh_buffer(const uint8_t *msh, size_t n, char *out, size_t outn) {
     return true;
 }
 // Every shape's vertices: positions (3 floats), the 4 joints (palette slots) and their 4 weights - malloc'd; false: none
+// (and, with tag, each vertex's shape: bits 0-5 its index (to 63), bit 6 a belt's by its name - "belt", "band", "obi",
+// "sash" -, bit 7 one hidden by others - "hide_" -; VR_TAG_* in vrmod.h)
 bool vr_skin_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **pos, uint8_t **jnt, float **wt, uint32_t *nv) {
+    return vr_skin_mesh_tagged(msh, mn, mbf, bn, pos, jnt, wt, NULL, nv);
+}
+static uint8_t shape_tag(Fb m, size_t sh) {
+    size_t s = fb_deref(m, fb_field(m, sh, 0));
+    uint32_t l = s ? u32(m, s) : 0;
+    char nm[96];
+    if (!s || !l || s + 4 + l > m.n) return 0;
+    if (l >= sizeof nm) l = sizeof nm - 1;
+    memcpy(nm, m.b + s + 4, l), nm[l] = 0;
+    for (char *c = nm; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 32;
+    if (strstr(nm, "hide_")) return VR_TAG_HIDDEN;
+    return strstr(nm, "belt") || strstr(nm, "band") || strstr(nm, "obi") || strstr(nm, "sash") ? VR_TAG_BELT : 0;
+}
+bool vr_skin_mesh_tagged(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **pos, uint8_t **jnt, float **wt, uint8_t **tag,
+                         uint32_t *nv) {
     *pos = NULL, *jnt = NULL, *wt = NULL, *nv = 0;
+    if (tag) *tag = NULL;
     if (!msh || !mbf) return false;
     Fb m = {msh, mn}, bf = {mbf, bn};
     size_t sh0 = 0, bu0 = 0;
@@ -364,7 +382,9 @@ bool vr_skin_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t 
         if (*nv + count > cap) {
             cap = (*nv + count) * 2;
             *pos = realloc(*pos, (size_t)cap * 12), *jnt = realloc(*jnt, (size_t)cap * 4), *wt = realloc(*wt, (size_t)cap * 16);
+            if (tag) *tag = realloc(*tag, cap);
         }
+        if (tag) memset(*tag + *nv, shape_tag(m, sh) | (s < VR_TAG_SHAPE ? s : VR_TAG_SHAPE), count);
         for (uint32_t v = 0; v < count; v++) {
             float t4[4];
             uint32_t i = *nv + v;
@@ -381,6 +401,10 @@ bool vr_skin_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t 
         }
         *nv += count;
     }
-    if (!*nv) { free(*pos), free(*jnt), free(*wt); *pos = NULL, *jnt = NULL, *wt = NULL; return false; }
+    if (!*nv) {
+        free(*pos), free(*jnt), free(*wt), *pos = NULL, *jnt = NULL, *wt = NULL;
+        if (tag) free(*tag), *tag = NULL;
+        return false;
+    }
     return true;
 }
