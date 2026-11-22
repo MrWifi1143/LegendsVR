@@ -1938,6 +1938,10 @@ static void bends_apply(const Bends *B, const int16_t *par, int n, float *o, con
 // (record, g_lock held: the body's shapes as drawn against the player's - each overlap turns the joints it hangs from away)
 static void bends_solve(Body *b, const Info *in, const float *bones, const float *wm, const int16_t *par, int n) {
     if (!g_react || !b->ncap) return;
+    if (vr_body_mounted()) {  // (riding: you sit in your mount's shapes - nothing yields, nothing is pushed off; what's bent springs back)
+        for (int i = 0; i < NBODY; i++) if (g_bend[i].sk == b->sk) g_bend[i].off = v3(0, 0, 0), g_bend[i].nb = 0, g_bend[i].sk = 0;
+        return;
+    }
     double t = now_s(), t0 = t;
     Bends *B = NULL;
     for (int i = 0; i < NBODY; i++) if (g_bend[i].sk == b->sk) B = &g_bend[i];
@@ -2164,6 +2168,7 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
             else if (B->b[i].limb && tl > BEND_LIMBS) B->b[i].th = mul(B->b[i].th, BEND_LIMBS / tl);
     }
     if (campen > 0) B->off = add(B->off, mul(camn, campen)), B->off_t = t;
+    if (len(B->off) > 0.5f) B->off = mul(norm(B->off), 0.5f);  // (never drawn more than half a metre from where it is)
     {   // (... and then it steps back that far through its own mover, at a walk (you aren't moved): the drawn offset shrinks as
         // it goes - it stands off the camera where it really is)
         V3 oh = v3(B->off.x, 0, B->off.z);
