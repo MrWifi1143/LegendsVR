@@ -667,8 +667,14 @@ static int wait_of(uint64_t bb) {  // (0 not known)
     return v;
 }
 static bool g_battles = true;  // (LEGENDSVR_ZA_BATTLES=0: battles not looked at - the old way, a test's A/B)
+// The player's own wait_int isn't always set in a first-person fight (one ended by a single hit, no lock-on): a Pokemon
+// fighting within BATTLE_NEAR of the player - your partner at your side, or the one it fights - counts as the player's
+// battle too (vr_collide_player keeps it, once a present)
+#define BATTLE_NEAR 12.0f
+static volatile bool g_near_battle;
+static bool player_battle(void) { return g_za && g_battles && (g_za_battle || g_near_battle); }
 static bool in_battle(const Body *b) {  // (no taking hold, petting or punching: the player's battle, or its own)
-    return g_za && g_battles && (g_za_battle || (b && b->species > 0 && wait_of(b->bb) == 3));
+    return player_battle() || (g_za && g_battles && b && b->species > 0 && wait_of(b->bb) == 3);
 }
 
 void vr_collide_player(const float pos[3], uint64_t present, uint64_t owner) {  // (body.c: where the player's body is - its feet; each pose)
@@ -676,6 +682,26 @@ void vr_collide_player(const float pos[3], uint64_t present, uint64_t owner) {  
     static uint64_t tried;
     if (!g_za && owner && owner != g_player_owner && rd64(owner) == PLA_OWNER_VT) g_player_owner = owner;  // (Arceus: the player's model
     // owner - its attach component tells the mount while riding: pla_is_mount)
+    static uint64_t near_p;
+    if (g_za && g_battles && present != near_p) {  // (a Pokemon fighting near: the player's battle too - once a present)
+        near_p = present;
+        int found = -1;
+        float best = 1e30f;
+        pthread_mutex_lock(&g_lock);
+        V3 pl = v3(pos[0], pos[1], pos[2]);
+        for (int i = 0; i < NBODY; i++) {
+            const Body *b = &g_bodies[i];
+            if (!b->sk || b->kind != K_POKE || !b->bb || present - b->present > 30) continue;
+            float d = len(sub(b->root, pl));
+            if (d > BATTLE_NEAR || d >= best || wait_of(b->bb) != 3) continue;
+            best = d, found = b->species;
+        }
+        pthread_mutex_unlock(&g_lock);
+        if ((found >= 0) != g_near_battle)
+            VLOG("battle: %s\n", found >= 0 ? "a Pokemon fights near the player - a battle (no Pokemon picked up, petted or punched)" : "no Pokemon fights near the player now");
+        if (found >= 0 && !g_near_battle) VLOG("battle: the nearest fighter #%d\n", found);
+        g_near_battle = found >= 0;
+    }
     if (g_za && owner && owner != g_player_owner && present >= tried + 60) {  // (Z-A: the player's node - its blackboard: battles)
         tried = present;
         // (the player's node by its name - whatever stands at the player's place (one held, the ride) comes here too)
@@ -1044,7 +1070,7 @@ static bool grab_can(const Contact *c, double t) {  // (the hand on a Pokemon th
 }
 static bool vr_collide_battle_sk(uint64_t sk) {  // (Z-A: a battle on that this body can't be taken in)
     if (!g_za || !g_battles) return false;
-    if (g_za_battle) return true;
+    if (player_battle()) return true;
     uint64_t bb = 0;
     for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == sk) bb = g_bodies[i].bb;
     return bb && wait_of(bb) == 3;
@@ -1058,7 +1084,7 @@ bool vr_collide_busy(int h) {
     pthread_mutex_unlock(&g_ct_lock);
     return on;
 }
-bool vr_collide_in_battle(void) { return g_za && g_battles && g_za_battle; }
+bool vr_collide_in_battle(void) { return player_battle(); }
 uint64_t vr_collide_mask(uint64_t buttons) {
     static bool keep[2], was[2], was_hold[2];
     uint64_t m = 0;
@@ -1326,7 +1352,7 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
     g_grip_used[h] = g_grip_on[h];
     if (pb->kind == K_POKE && in_battle(pb)) {  // (Z-A: a battle on - the player's, or its own)
         vr_haptic(h, 0.3f, 0.05f);
-        VLOG("hold: hand %d grips #%d - %s: not taken\n", h, pb->species, g_za_battle ? "the player is in a battle" : "it's in a battle");
+        VLOG("hold: hand %d grips #%d - %s: not taken\n", h, pb->species, player_battle() ? "the player is in a battle" : "it's in a battle");
         return;
     }
     if (vr_throw_holding(h)) return;  // (a ball in that hand)
@@ -1454,7 +1480,7 @@ static Shove *shove_slot(const Body *pb, double t) {  // (g_lock held)
 }
 static bool shove_can(const Body *pb) {
     return g_shove && g_on && g_hold_can && pb && pb->sk && (g_hold.state == HOLD_NONE || pb->sk != g_hold.sk) && !(pb->kind == K_POKE && in_battle(pb)) &&
-           !(g_za && g_za_battle) && (pb->kind == K_HUMAN || pb->kind == K_POKE);
+           !player_battle() && (pb->kind == K_HUMAN || pb->kind == K_POKE);
 }
 // (g_lock held) nrm: the body's surface's outward normal there; depth: how far the hand / arm is asked in; vin: how fast it
 // comes in (m/s); dt: since this pusher's last

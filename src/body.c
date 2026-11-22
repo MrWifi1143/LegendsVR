@@ -2941,6 +2941,151 @@ static void belt_place(const Pose *ps, const float *game, const float *wm, const
              g_belt.f[2][1], g_band.ok, msc);
 }
 
+// ---- The Mega Ring (Legends Z-A; mega.c taps it): the ring is a prop of its own - ik_chara/model_ob/ob0001_00_bangle
+// (bones chara_root, origin, loc_attach, waist, obj_stone_eff, obj_stone_mesh, obj_bangle_mesh; 7) - the game hangs on
+// the player's left hand. Its skeleton comes through the palette maker like any other: found as a 7-bone one within
+// 25 cm of where the game has the left hand (the fingers' root bone), its middle - the bones' mean, the ring and its
+// stone - kept in that hand's frame. The posed left hand carries it: where the ring is drawn on your wrist (the prop
+// itself is moved there too, below), the index fingertip of the right hand as drawn: mega.c's tap.
+#define RING_BONES 7
+static struct {
+    bool ok;
+    uint64_t present;
+    V3 gp, pp;   // (the left hand: the game's, as drawn - world)
+    M3 gr, pr;
+    float s;     // (world units per model unit)
+} g_lh;
+static struct {
+    bool ok;
+    uint64_t present, sk;
+    V3 loc;      // (the ring's middle in the game's left hand's frame, world units)
+    uint32_t sig;
+} g_ring;
+static struct {
+    bool ok;
+    uint64_t present;
+    float ring[3], axis[3], tip[3];
+} g_mega;
+static pthread_mutex_t g_mega_lk = PTHREAD_MUTEX_INITIALIZER;
+// (LEGENDSVR_MEGA_LOG=<presents>: the ring's and the fingertip's places that often; 0 never)
+static int g_mega_log = -1;
+
+// mega.c: the ring's middle as drawn on your left wrist, the wrist's axis there (the forearm's way), the right index
+// fingertip (world); false while either isn't known this second
+bool vr_body_mega(float ring[3], float axis[3], float tip[3]) {
+    pthread_mutex_lock(&g_mega_lk);
+    bool ok = g_mega.ok && vr_present_count - g_mega.present < 30;
+    if (ok) memcpy(ring, g_mega.ring, 12), memcpy(axis, g_mega.axis, 12), memcpy(tip, g_mega.tip, 12);
+    pthread_mutex_unlock(&g_mega_lk);
+    return ok;
+}
+
+static V3 w_of(const float *wm, V3 p) { return add(at3(wm + 12), add(mul(at3(wm), p.x), add(mul(at3(wm + 4), p.y), mul(at3(wm + 8), p.z)))); }
+static M3 wr_of(const float *wm, const M3 *r) {
+    M3 w = m3_cols(norm(at3(wm)), norm(at3(wm + 4)), norm(at3(wm + 8)));
+    return m3_mul(&w, r);
+}
+
+// After the posing (the player's skeleton): the left hand as the game has it and as drawn; the right index fingertip;
+// the ring's place from them
+static void mega_update(Pose *ps, const float *game, const float *wm, const VrBody *vb) {
+    float scale = vb->scale;
+    if (g_mega_log < 0) g_mega_log = getenv("LEGENDSVR_MEGA_LOG") ? atoi(getenv("LEGENDSVR_MEGA_LOG")) : 0;
+    int bl = bone_at(ps, S_HAND), br = bone_at(ps, S_HAND + 1);
+    if (bl < 0 || br < 0) return;
+    int hl = finger_root(ps, bl), hr = finger_root(ps, br);
+    const float *gb = game + hl * 16;
+    M3 gr = m3_cols(norm(at3(gb)), norm(at3(gb + 4)), norm(at3(gb + 8))), pr = bone_rot(ps, hl);
+    pthread_mutex_lock(&g_mega_lk);
+    g_lh.ok = true, g_lh.present = vr_present_count, g_lh.s = len(at3(wm));
+    g_lh.gp = w_of(wm, at3(gb + 12)), g_lh.gr = wr_of(wm, &gr);
+    g_lh.pp = w_of(wm, bpos(ps, hl)), g_lh.pr = wr_of(wm, &pr);
+    // (the index fingertip: its chain's last joint and most of the segment before it again, as the finger IK has it)
+    Chain ch[5];
+    bool tip = hr >= 0 && ps->parent[hr] >= 0 && finger_chains(ps, hr, norm(sub(bind_pos(ps, hr), bind_pos(ps, ps->parent[hr]))), ch) >= 2 && ch[1].n >= 2;
+    if (tip) {
+        V3 a = bpos(ps, ch[1].b[ch[1].n - 2]), b = bpos(ps, ch[1].b[ch[1].n - 1]);
+        V3 t = w_of(wm, add(b, mul(sub(b, a), 0.85f)));
+        g_mega.tip[0] = t.x, g_mega.tip[1] = t.y, g_mega.tip[2] = t.z;
+    }
+    // (the ring: its place in the hand's frame, as the game hangs it there, carried by the drawn hand; the forearm's
+    // way from the hand toward its parent - the ring's axis)
+    bool ring = g_ring.ok && vr_present_count - g_ring.present < 60;
+    if (ring) {
+        V3 r = add(g_lh.pp, m3v(&g_lh.pr, g_ring.loc));
+        g_mega.ring[0] = r.x, g_mega.ring[1] = r.y, g_mega.ring[2] = r.z;
+        int fa = ps->parent[hl];
+        V3 ax = fa >= 0 ? norm(sub(w_of(wm, bpos(ps, fa)), g_lh.pp)) : v3(0, 1, 0);
+        g_mega.axis[0] = ax.x, g_mega.axis[1] = ax.y, g_mega.axis[2] = ax.z;
+    }
+    g_mega.ok = tip && ring;
+    if (g_mega.ok) g_mega.present = vr_present_count;
+    float mr[3], ma[3], mt[3];
+    bool step = g_mega.ok;
+    if (step) memcpy(mr, g_mega.ring, 12), memcpy(ma, g_mega.axis, 12), memcpy(mt, g_mega.tip, 12);
+    pthread_mutex_unlock(&g_mega_lk);
+    if (step) vr_mega_step(mr, ma, mt, scale);
+    if (g_mega_log > 0 && vr_present_count % (uint64_t)g_mega_log == 0) {
+        if (g_mega.ok) {
+            V3 d = sub(v3(g_mega.tip[0], g_mega.tip[1], g_mega.tip[2]), v3(g_mega.ring[0], g_mega.ring[1], g_mega.ring[2]));
+            // (from the head: right, up, ahead - meters - the ring, and the fingertip from the ring: for the tests' poses)
+            V3 hf = norm(v3(vb->head_fwd[0], 0, vb->head_fwd[2])), hr = v3(-hf.z, 0, hf.x), H = at3(vb->head);
+            V3 rg = mul(sub(v3(g_mega.ring[0], g_mega.ring[1], g_mega.ring[2]), H), 1.0f / scale), dd = mul(d, 1.0f / scale);
+            VLOG("mega: the ring %.3f %.3f %.3f from the head (right, up, ahead), the right index tip %.3f %.3f %.3f from the ring - %.1f cm; "
+                 "the drawn left hand %.1f cm from the game's\n", dot(rg, hr), rg.y, dot(rg, hf), dot(dd, hr), dd.y, dot(dd, hf), len(dd) * 100,
+                 len(sub(g_lh.pp, g_lh.gp)) * 100 / scale);
+        } else VLOG("mega: ring %s, fingertip %s\n", ring ? "known" : "not seen", tip ? "known" : "not found");
+    }
+}
+
+// A skeleton not the player's: the ring prop? (7 bones, its place within 25 cm of the game's left hand) - its middle in
+// that hand's frame kept; and the prop drawn where the posed hand carries it (the hand moved by the IK: the ring with it).
+// Returns true when it drew it (moved).
+static bool mega_ring_skeleton(struct Cpu *c, uint64_t addr, uint64_t sk, int n, const float *gb, const float *wm, const int16_t *par) {
+    if (n != RING_BONES || !g_lh.ok || vr_present_count - g_lh.present > 2) return false;
+    float s = len(at3(wm));
+    V3 m = v3(0, 0, 0);
+    for (int i = 0; i < n; i++) m = add(m, w_of(wm, at3(gb + i * 16 + 12)));
+    m = mul(m, 1.0f / (float)n);
+    if (len(sub(m, g_lh.gp)) > 0.25f) return false;
+    pthread_mutex_lock(&g_mega_lk);
+    M3 gt = m3_t(&g_lh.gr);
+    V3 loc = m3v(&gt, sub(m, g_lh.gp));
+    uint32_t sig = skel_sig(par, n);
+    if (!g_ring.ok || g_ring.sk != sk) VLOG("mega: the ring prop - skeleton %llx (%d bones, signature %08x), its middle %.3f %.3f %.3f from the game's left hand (its frame)\n",
+                                            (unsigned long long)sk, n, sig, loc.x, loc.y, loc.z);
+    g_ring.ok = true, g_ring.present = vr_present_count, g_ring.sk = sk, g_ring.loc = loc, g_ring.sig = sig;
+    // the hand's move (game -> drawn), applied to the prop's bones: R = pr * gr^T about the game hand, then to the drawn one
+    M3 R = m3_mul(&g_lh.pr, &gt);
+    V3 gp = g_lh.gp, pp = g_lh.pp;
+    pthread_mutex_unlock(&g_mega_lk);
+    if (getenv("LEGENDSVR_MEGA_RING_MOVE") && !atoi(getenv("LEGENDSVR_MEGA_RING_MOVE"))) return false;
+    if (len(sub(pp, gp)) < 1e-4f) return false;
+    // (model space: the bones are the prop's own; the move in world turned into its model space: wm^-1 (R (w - gp) + pp))
+    static float mb[RING_BONES * 16];
+    M3 W = m3_cols(norm(at3(wm)), norm(at3(wm + 4)), norm(at3(wm + 8))), Wt = m3_t(&W);
+    M3 Rm = m3_mul(&Wt, &R);
+    Rm = m3_mul(&Rm, &W);  // (the rotation in model space)
+    for (int i = 0; i < n; i++) {
+        const float *b = gb + i * 16;
+        float *o2 = mb + i * 16;
+        memcpy(o2, b, 64);
+        for (int cc = 0; cc < 3; cc++) {
+            V3 col = m3v(&Rm, at3(b + cc * 4));
+            o2[cc * 4] = col.x, o2[cc * 4 + 1] = col.y, o2[cc * 4 + 2] = col.z;
+        }
+        V3 w = w_of(wm, at3(b + 12)), nw = add(pp, m3v(&R, sub(w, gp)));
+        V3 d = m3v(&Wt, sub(nw, at3(wm + 12)));
+        float k = s > 0 ? 1.0f / s : 1.0f;
+        o2[12] = d.x * k, o2[13] = d.y * k, o2[14] = d.z * k;
+    }
+    uint64_t game = XREG(c, 2);
+    XREG(c, 2) = (uint64_t)(uintptr_t)mb;
+    vr_api->call_original(c, addr);
+    XREG(c, 2) = game;
+    return true;
+}
+
 static int palette_maker(struct Cpu *c, uint64_t addr) {
     uint64_t sk = t_skel, body = vr_player_body();
     if (vr_event_active()) return 0;  // (an event on the virtual screen: the player as the game draws it)
@@ -2993,6 +3138,7 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
                 pthread_mutex_unlock(&hl);
                 return moved;
             }
+            if (g_game->title == 0x0100F43008C44000ull && n == RING_BONES && mega_ring_skeleton(c, addr, sk, n, gb, wm, par)) return 1;
             vr_collide_record(sk, t_owner, n, gb, par, (const float *)(uintptr_t)XREG(c, 1), (const int16_t *)(uintptr_t)XREG(c, 3), wm,
                               vr_present_count);
             return 0;
@@ -3087,6 +3233,7 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
         posed[0] = posed[1] = g_ik && vb.valid && bone_at(&ps, S_HEAD) >= 0;
     }
     socket_update(&ps, wm, &vb, posed);
+    if (g_game->title == 0x0100F43008C44000ull && vb.first) mega_update(&ps, (const float *)(uintptr_t)XREG(c, 2), wm, &vb);
     if (vb.first) player_shape(&ps, (const float *)(uintptr_t)XREG(c, 2), wm, &vb);
     if (vb.first) belt_place(&ps, (const float *)(uintptr_t)XREG(c, 2), wm, &vb);
     else g_belt.ok = false;
