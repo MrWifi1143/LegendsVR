@@ -79,6 +79,20 @@ once - and while a Legends Z-A battle is on (yours: in the field, no screen of i
 petted or punched. The grip stays the game's L / R (Arceus' throw wheel...) except while it takes hold of a Pokémon or
 holds one.
 
+**Climbing.** Squeeze the grip with a hand resting on the world - a rock, a wall, a fence, a ledge - and that hand holds
+on where it is; now moving the controller moves *you* the other way, as in Boneworks or Blade & Sorcery: pull down and
+you go up, pull back and you go toward it, push and you go away along it. Both hands together share the pull; hand over
+hand you go along a railing or up a rock, the other hand taking hold in the air. With your eyes over a ledge's top (a
+surface facing up) and that hand pushing down on it, you mantle - up over its edge and on over onto it (if the game
+has ground there with room to stand), and you're standing on it. Hold still and you hang; let go of everything and the
+game has you back - its gravity, its fall, its landing. Your view moves exactly as your hands say: the hand you hold with
+stays where it took hold (the arms reach it), the player's own collision keeps you out of the world, and a buzz says a
+hand took hold. Only on foot - not riding (Arceus' rides, Sneasler's wall climb and Braviary's glide included), not in
+a menu, a cutscene, a talk or a battle, not out of first person; the first hand only with the ground under your feet
+(not falling, not on one of the game's own climbs). A Pokémon or a person under your hand is picking up's, not climbing's.
+While a hand holds on the grip isn't the game's L / R and the left stick doesn't walk; any of the above, or the game
+moving you itself (a knockback, a warp), lets go at once. Nothing is saved but your place, as the game saves it.
+
 **Close enough to touch (Legends Z-A).** The game keeps you a body's width from a Pokémon - a metre from Gardevoir,
 nearly two from Charizard: out of arm's reach. In first person you walk right up to it and stop at its body (its own
 shape, a hand's breadth off), close enough to pet it; outside first person the game's distance as before.
@@ -366,6 +380,26 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   foot plants or steps on, asked once (a thin ray 0.6 m over to 0.6 m under it), its height against the ground under
   the character's root and its slope (30 degrees at most) - the hips lower so the lower foot still reaches; both feet within
   1.5 cm of the model's ground on under 4 degrees: nothing changed (a paving's unevenness isn't followed).
+- **Climbing.** `src/climb.c`: a squeeze (as picking up's: past 0.6) while world.c has that hand resting on a surface
+  anchors it - drawn there from then on (world.c asks nothing for it), the controller's place at that moment kept as its
+  target. Each camera update the move wanted is the anchored controllers' whole miss of their targets plus their last
+  frame's motion again (the step comes a frame after the frame is set up), at most 3 m/s; camera.c's body hook (the
+  player's character proxy, Arceus hkpCharacterProxy vtable 0x7004187048 / Z-A hknpCharacterProxy 0x7003be6218, just
+  before the game integrates it) runs the step itself with the proxy's velocity (+0xc0) set to that move over the step's
+  dt (its info's +0x8) - the game's own integration and collision move the player. After the step the velocity is left
+  up by the gravity the game adds before its next look (Arceus: a fixed 9.8 / 30, measured as it happens), so the game
+  never sees a fall - Arceus otherwise lands a falling player on ground near under it at once. Arceus still snaps the
+  player down (as the feet pass ~0.35 m over the ground under them) or up (onto a sloped rock beside them) between steps:
+  set as a position in the game's proxy job just before the step, undone there (up to 0.7 m, 0.3 m across) while lifted.
+  From the ground the climb stands until a pull lifts it 7 cm clear (the game's snap would put a smaller lift back down -
+  a bounce), keeping the game's own hold on the ground under the pull meanwhile. While climbing the eyes stay where they
+  are on the body and the controllers' places are reckoned from them (the game's fall and landing poses move its head on
+  its feet by 10-15 cm); body.c's standing stance is off (the legs hang as the game animates them). A mantle: an anchored
+  surface facing up 41 degrees or more, the eyes 5 cm over it and the hand 4 cm under its target; the ground 0.3 m (then
+  0.18, 0.45) past the edge, at most 0.3 m over it, with room for a body from 0.5 to 1.5 m over it - risen to 5 cm over
+  the edge, then over at 1.4 m/s, then the game's. Let go: the velocity zeroed once at the next step. Measured 1:1: a
+  0.5 m pull moves the view 0.5 m (times the arms' scale); the controller's miss of its anchor under a millimetre pulling
+  (0.5 and 1.5 m/s) and holding still.
 - **The arms.** Each frame body.c hands world.c the arm as posed (shoulder, elbow, wrist, world) and where the elbow
   would be with nothing in the way; world.c sweeps the upper arm (from the shoulder) and the forearm (from the wrist)
   toward both elbows - spheres of the arm's thickness - and keeps what they meet as planes for 0.6 s, only surfaces facing
@@ -479,7 +513,13 @@ latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame 
 slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to),
 `LEGENDSVR_WORLD=0` (the hands pass into the world, the held Pokémon too - an A/B), `LEGENDSVR_ARM_WORLD=0` (the
 forearms and elbows pass into the world and bodies, as before - their depth still measured: the IK check's `apen=`),
-`LEGENDSVR_SHOVE=0` (nothing shoved), `LEGENDSVR_WORLD_ZACAST=0` (Z-A: spheres as rays, not the game's sphere cast),
+`LEGENDSVR_SHOVE=0` (nothing shoved), `LEGENDSVR_CLIMB=0` (no climbing - an A/B), `LEGENDSVR_CLIMB_LOG=<presents>` (the
+climb's state every that many presents - the hands holding, the feet, the move, the controllers' miss of their anchors in
+room meters, the steps, the queries, the cost - and why a squeeze took nothing), `LEGENDSVR_CLIMB_TRACE=1` (each step of
+the player while climbing: where, the game's velocity, the gravity it adds), `LEGENDSVR_CLIMB_TAU=<s>` (the pull followed
+with that time constant instead of all at once - an A/B), `LEGENDSVR_CLIMB_PREDICT=0` (no frame of the controllers'
+motion ahead - an A/B), `LEGENDSVR_WORLD_PROBE=6` (once: the heights around, a grid 3 m across every 0.25 m - "world
+heights" lines; `LEGENDSVR_WORLD_PROBE_R=<cells>` a square that many cells each way: where to climb), `LEGENDSVR_WORLD_ZACAST=0` (Z-A: spheres as rays, not the game's sphere cast),
 `LEGENDSVR_WORLD_RAYS=1|5` (... with its middle's ray only, as in phase 6, or that and four around it),
 `LEGENDSVR_WORLD_PROBE=5` with `LEGENDSVR_WORLD_PROBE_AT=x,y,z` (once: a hand's sphere swept past that spot in 1 cm steps
 across, then up - with one ray, five, the game's cast: "world rays" lines), `LEGENDSVR_WORLD_PROBE_FROM=<present>` (the
@@ -518,7 +558,12 @@ view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: be
 ## Not yet
 
 - The world: the hands and arms meet it, not the rest of the body (the torso leaning into a wall); Z-A's benches and
-  props (FieldGimmick) weren't tried. Climbing (pulling yourself along what you hold) isn't there.
+  props (FieldGimmick) weren't tried for the hands (Lumiose benches were climbed).
+- Climbing: checked with made-up hands only (the thresholds - the squeeze's 0.6, the 7 cm lift off the ground, the
+  mantle's push - not felt in a headset). Z-A won't stand the player on a bench's narrow seat (a mantle onto it goes on
+  over it); its ladders and any ledge grabs of its own weren't found as a state - the first hand needs ground under the
+  feet, which keeps them out. No limit on how high you climb: the game's own walls (and its invisible ones, which hands
+  don't meet) still stop the player.
 - Collision: shoving only moves bodies across (not up); a shoved Pokémon's own AI isn't paused (it may walk back). In
   Z-A the arms' and hands' world queries cost about 30 µs a frame near walls (the game's sphere cast is ~60 µs a query).
   Riding was checked on Wyrdeer only; the mount is recognised by the riding state (the attach component's reference to it

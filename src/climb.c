@@ -92,7 +92,7 @@ static int g_mantle;           // (0 none, 1 rising, 2 over)
 static V3 g_mt;                // (the mantle's end: the feet on the top)
 static float g_mt_up;          // (... the height its rise goes to)
 static float g_mt_best;        // (going over: the nearest it came, and when it last came nearer)
-static double g_mt_prog;
+static double g_mt_prog, g_mt_fail_t;  // (... and when a mantle was last refused)
 static double g_mt_t0, g_mt_t1, g_last_end, g_step_t;
 static uint64_t g_pbody;       // (the player's body when the climb began)
 static float g_grip_prev[2];
@@ -109,7 +109,7 @@ static bool g_left_v;            // (a velocity left after the last step - its y
 static float g_left_vy;
 static uint64_t g_left_o;
 static V3 g_left_p;              // (... and where that step left the player)
-static int g_undone;             // (the game's snaps down undone - the log)
+static volatile int g_undone;    // (the game's snaps undone - the log)
 static int g_nsteps, g_nq;       // (steps given a climb velocity, queries asked - since the last log)
 static double g_cost, g_cost_max, g_body_cost;
 static V3 g_feet_prev;
@@ -334,7 +334,7 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
         // over a ledge: the eyes over an up-facing anchor's surface, its hand pushing down on it
         for (int h = 0; h < 2 && !busy; h++) {
             const Anchor *A = &g_an[h];
-            if (!A->on || A->n.y < LEDGE_NY || !ok[h]) continue;
+            if (!A->on || A->n.y < LEDGE_NY || !ok[h] || t - g_mt_fail_t < 0.3) continue;  // (refused lately: not asked again yet)
             float top = A->a.y - 0.035f;
             if (b->head[1] < top + 0.05f || want[h][1] > A->at.y - 0.04f) continue;
             V3 mt;
@@ -347,6 +347,7 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
                 D = v3(0, 0, 0);
                 break;
             } else {
+                g_mt_fail_t = t;
                 static double said;
                 if (t - said > 1.0) said = t, VLOG("climb: over a ledge - not onto it: %s - climbing on\n", g_mt_why ? g_mt_why : "?");
             }
@@ -363,12 +364,12 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
     if (d > g_cost_max) g_cost_max = d;
     if (g_log && vr_present_count % (uint64_t)g_log == 0) {
         VLOG("climb: present %llu - %s%s%s, feet %.3f %.3f %.3f (%+.3f m), the pull %+.4f %+.4f %+.4f, the controllers' miss %.4f m (max %.4f; room m, "
-             "scale %.3f x arms %.3f), %d steps (dt %.4f), %d queries, %.1f us a frame (max %.1f), the steps %.1f us; can %d\n",
+             "scale %.3f x arms %.3f), %d steps (dt %.4f), %d queries, %.1f us a frame (max %.1f), the steps %.1f us, %d snaps undone; can %d\n",
              (unsigned long long)vr_present_count, g_an[0].on ? "L" : "-", g_an[1].on ? "R" : "-",
              g_mantle == 1 ? " mantle: up" : g_mantle == 2 ? " mantle: over" : "", feet.x, feet.y, feet.z, g_rise, D.x, D.y, D.z,
              g_miss_n ? g_miss / g_miss_n : 0, g_miss_max, b->scale, vr_arm_scale_now(), g_nsteps, g_step_dt,
-             g_nq, g_cost / g_log * 1e6, g_cost_max * 1e6, g_body_cost / g_log * 1e6, can);
-        g_nsteps = g_nq = 0, g_cost = g_cost_max = g_body_cost = 0, g_miss = g_miss_max = 0, g_miss_n = 0;
+             g_nq, g_cost / g_log * 1e6, g_cost_max * 1e6, g_body_cost / g_log * 1e6, g_undone, can);
+        g_nsteps = g_nq = g_undone = 0, g_cost = g_cost_max = g_body_cost = 0, g_miss = g_miss_max = 0, g_miss_n = 0;
     }
 }
 
@@ -381,7 +382,11 @@ bool vr_climb_body(struct Cpu *c, uint64_t o) {
     float dt = 0;
     uint64_t si = c ? *(const uint64_t *)((const uint8_t *)c + 8) : 0;  // (x1: the step's info - its dt at +0x8)
     float f = 0;
-    if (si > 0x10000 && rd(si + 8, &f, 4) && f > 0.0005f && f < 0.1f) dt = f;
+    static int si_ok;  // (the step's info read safely once - a dt there: read directly from then on, in the same memory; 0 not
+    static uint64_t si_hi;  // known, -1 not one)
+    if (si > 0x10000 && si_ok == 1 && si >> 32 == si_hi) f = *(const float *)(uintptr_t)(si + 8);
+    else if (si > 0x10000 && si_ok >= 0 && rd(si + 8, &f, 4) && !si_ok) si_ok = f > 0.0005f && f < 0.1f ? 1 : -1, si_hi = si >> 32;
+    if (f > 0.0005f && f < 0.1f) dt = f;
     static double tl;
     if (dt <= 0) dt = tl > 0 ? (float)fmin(fmax(t0 - tl, 0.004), 0.05) : 1.0f / 60;
     tl = t0;
