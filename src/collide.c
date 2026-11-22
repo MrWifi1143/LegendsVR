@@ -197,10 +197,11 @@ static bool g_cry = true;   // (LEGENDSVR_CRY=0: no cries - a test's A/B)
 static int g_log;           // (LEGENDSVR_COLLIDE_LOG=<presents>: the bodies near and each hand's contact, every that many)
 
 // ---- the shapes: capsules (a to b, radius r; an elliptic one wider along e by k - a torso)
-typedef struct { V3 a, b; float r, k; V3 e; int16_t bone; uint8_t part; float ro; int16_t mc; } Cap;  // (ro: the farthest of its vertices from a..b - a crest, hair; 0: r)
+typedef struct { V3 a, b; float r, k; V3 e; int16_t bone; uint8_t part; float ro; int16_t mc; float rh; } Cap;  // (rh: the hands' radius - the
+// mesh's visible surface (85% of its vertices within), not its middle; 0: r)  // (ro: the farthest of its vertices from a..b - a crest, hair; 0: r)
 enum { PART_BODY, PART_HEAD, PART_LIMB };
 // a joint's capsule from the mesh: its ends in that joint's frame (the bind's inverse applied), its radius (model units)
-typedef struct { int16_t bone; float a[3], b[3], r, ro; int np; float (*pt)[3]; } MCap;  // (ro: its farthest vertex from a..b; pt: its vertices
+typedef struct { int16_t bone; float a[3], b[3], r, ro; int np; float (*pt)[3]; float rh; } MCap;  // (ro: its farthest vertex from a..b; pt: its vertices
 // outside the capsule, up to 64 spread over them, in the joint's frame - a face's eyes, a crest: the camera keeps off them)
 
 // ---- what's known of a skeleton (by its inverse binds - the model's - and bone count): kind, size, shapes
@@ -404,7 +405,7 @@ static void shape_mesh(Info *in, const float *pos, const uint8_t *jnt, const flo
         V3 A = add(c, mul(u, t[m / 10])), B = add(c, mul(u, t[m - 1 - m / 10]));
         for (int i = 0; i < m; i++) d[i] = seg_dist(pv[i], A, B);
         qsort(d, (size_t)m, sizeof(float), cmpf);
-        float r = d[m / 2], L = len(sub(B, A));
+        float r = d[m / 2], L = len(sub(B, A)), rh = d[(m * 85) / 100];
         if (L > 2 * r) A = add(A, mul(u, 0.5f * r)), B = sub(B, mul(u, 0.5f * r));  // (a capsule's ends round past A, B)
         float ro = r;  // (its farthest vertex: a crest, a blade of hair, an ear's tip - what the eyes must keep off)
         int nout = 0;
@@ -412,7 +413,7 @@ static void shape_mesh(Info *in, const float *pos, const uint8_t *jnt, const flo
         int b = sbone[j];
         const float *iv = in->inv + b * 16;  // (into the joint's frame: the skinning's palette = bone x inverse bind)
         V3 la = xform(iv, A), lb = xform(iv, B);
-        MCap mcp = {(int16_t)b, {la.x, la.y, la.z}, {lb.x, lb.y, lb.z}, r, ro, 0, NULL};
+        MCap mcp = {(int16_t)b, {la.x, la.y, la.z}, {lb.x, lb.y, lb.z}, r, ro, 0, NULL, rh};
         if (nout) {  // (the vertices outside it: every (nout / 64)th, the farthest kept first of each run)
             int every = (nout + 63) / 64, seen = 0;
             mcp.pt = malloc(64 * sizeof *mcp.pt);
@@ -795,7 +796,7 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
             const MCap *mc = &in->mc[k];
             const float *bm = bones + mc->bone * 16;
             V3 A = xform(wm, xform(bm, at3(mc->a))), B = xform(wm, xform(bm, at3(mc->b)));
-            b->cap[b->ncap++] = (Cap){A, B, mc->r * sc, 1, v3(1, 0, 0), mc->bone, PART_BODY, mc->ro * sc, (int16_t)k};
+            b->cap[b->ncap++] = (Cap){A, B, mc->r * sc, 1, v3(1, 0, 0), mc->bone, PART_BODY, mc->ro * sc, (int16_t)k, mc->rh * sc};
         }
     } else if (in->rad) {
         for (int i = 0; i < n && b->ncap < MAXCAP; i++) {
@@ -808,7 +809,7 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
     V3 lo = v3(1e9f, 1e9f, 1e9f), hi = v3(-1e9f, -1e9f, -1e9f);
     for (int k = 0; k < b->ncap; k++) {
         const Cap *c = &b->cap[k];
-        float r = c->r * fmaxf(c->k, 1);
+        float r = fmaxf(c->r * fmaxf(c->k, 1), c->rh);  // (the hands reach the visible surface)
         lo = v3(fminf(lo.x, fminf(c->a.x, c->b.x) - r), fminf(lo.y, fminf(c->a.y, c->b.y) - r), fminf(lo.z, fminf(c->a.z, c->b.z) - r));
         hi = v3(fmaxf(hi.x, fmaxf(c->a.x, c->b.x) + r), fmaxf(hi.y, fmaxf(c->a.y, c->b.y) + r), fmaxf(hi.z, fmaxf(c->a.z, c->b.z) + r));
     }
@@ -1538,7 +1539,9 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
                 if (p.x < b->lo.x - m || p.y < b->lo.y - m || p.z < b->lo.z - m || p.x > b->hi.x + m || p.y > b->hi.y + m || p.z > b->hi.z + m) continue;
                 for (int ci = 0; ci < b->ncap; ci++) {
                     V3 o, nrm;
-                    float dep = cap_out(&b->cap[ci], p, m, &o, &nrm);
+                    Cap ch = b->cap[ci];  // (the hands meet the mesh's visible surface)
+                    if (ch.rh > ch.r) ch.r = ch.rh;
+                    float dep = cap_out(&ch, p, m, &o, &nrm);
                     if (dep <= 0) continue;
                     if (it == 0 && dep > cbest) {  // (the contact: the deepest)
                         cbest = dep, csk = b->sk, ckind = b->kind, cpart = b->cap[ci].part, cbone = b->cap[ci].bone, cn = nrm, cspecies = b->species;
@@ -1660,11 +1663,11 @@ static int caps_near(const float c[3], float rad, VrCapsule *out, int max, bool 
         if (p.x < b->lo.x - rad || p.y < b->lo.y - rad || p.z < b->lo.z - rad || p.x > b->hi.x + rad || p.y > b->hi.y + rad || p.z > b->hi.z + rad) continue;
         for (int ci = 0; ci < b->ncap && n < max; ci++) {
             const Cap *k = &b->cap[ci];
-            float r = k->r * fmaxf(k->k, 1) + rad;
+            float r = fmaxf(k->r * fmaxf(k->k, 1), k->rh) + rad;
             if (seg_dist(p, k->a, k->b) > r) continue;
             VrCapsule *o = &out[n++];
             o->a[0] = k->a.x, o->a[1] = k->a.y, o->a[2] = k->a.z, o->b[0] = k->b.x, o->b[1] = k->b.y, o->b[2] = k->b.z;
-            o->e[0] = k->e.x, o->e[1] = k->e.y, o->e[2] = k->e.z, o->r = k->r, o->k = k->k, o->sk = b->sk;
+            o->e[0] = k->e.x, o->e[1] = k->e.y, o->e[2] = k->e.z, o->r = fmaxf(k->r, k->rh), o->k = k->k, o->sk = b->sk;
         }
     }
     pthread_mutex_unlock(&g_lock);
@@ -1773,6 +1776,11 @@ static float seg_seg(V3 p1, V3 q1, V3 p2, V3 q2, V3 *c1, V3 *c2) {
     *c1 = add(p1, mul(d1, s)), *c2 = add(p2, mul(d2, t));
     return len(sub(*c1, *c2));
 }
+static int kids(const int16_t *par, int n, int b) {
+    int k = 0;
+    for (int i = 0; i < n; i++) k += par[i] == b;
+    return k;
+}
 static int bone_depth(const int16_t *par, int n, int b) {
     int d = 0;
     while (b >= 0 && b < n && d < 64) b = par[b], d++;
@@ -1869,7 +1877,49 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
             if (held && pc[j].arm >= 0 && (g_hold.hands >> pc[j].arm & 1)) continue;  // (the hand holding it, and its arm: they bend round it)
             V3 cb, cp;
             float d = seg_seg(c->a, c->b, pc[j].a, pc[j].b, &cb, &cp), pen = cr + pc[j].r - d, ccr = cr;
-            if (pc[j].hand >= 0) pen -= SHOVE_DEAD;  // (a hand resting on it, petting it, doesn't make it give - one pressed in does)
+            // (soft: an ear, a tail, hair, an antenna - a thin shape (under 2.2 cm) or a thin one on a joint with nothing under it:
+            // it gives to a hand at once, bends far and along its own chain only. Else a hand resting on it, petting it, doesn't
+            // make it give - one pressed in does)
+            bool soft = c->bone >= 0 && c->bone < n && pc[j].hand >= 0 && (cr < 0.022f || (cr < 0.04f && kids(par, n, c->bone) == 0));
+            // (stiff: a chain of at most 3 joints from where it leaves the body to its tip - an ear, an antenna, a horn: it turns
+            // at its root and stays straight; a longer one - a tail, hair, cloth - bends along its length)
+            int sbase = -1, slen = 0;
+            if (soft) {
+                int x = c->bone;
+                for (int k2 = 0; k2 < 8 && par[x] >= 0 && par[x] < n && kids(par, n, par[x]) == 1; k2++) x = par[x];
+                sbase = x;
+                for (int y = x, k2 = 0; y >= 0 && k2 < 12; k2++) {
+                    slen++;
+                    int ch = -1;
+                    for (int i = 0; i < n; i++) if (par[i] == y) { ch = i; break; }
+                    y = ch;
+                }
+            }
+            bool stiff = soft && sbase >= 0 && slen <= 3;
+            if (stiff && pen > -0.15f) {  // (a hand coming down on it slowly, from above, within 15 cm: it's pinned back before
+                // the hand lands - folded back from its root toward the body's back, 60 degrees - and springs up once the hand goes)
+                int hh = pc[j].hand;
+                float sp = len(g_vel[hh].v[g_vel[hh].k]);
+                if (sp < 0.6f && cp.y > cb.y + 0.02f) {
+                    V3 bp0 = xform(wm, at3(bones + sbase * 16 + 12)), tip = len(sub(c->a, bp0)) > len(sub(c->b, bp0)) ? c->a : c->b;
+                    V3 ed = norm(sub(tip, bp0)), back = mul(norm(at3(wm + 8)), -1.0f), ax = cross(ed, back);
+                    if (len(ax) > 0.1f) {
+                        V3 want = mtv(&R0, mul(norm(ax), 1.05f));  // (model space, as the turns are kept)
+                        int e = -1;
+                        for (int i = 0; i < B->nb; i++) if (B->b[i].bone == sbase) e = i;
+                        if (e < 0 && B->nb < NBEND) e = B->nb++, B->b[e] = (Bend){(int16_t)sbase, (int16_t)bone_depth(par, n, sbase), v3(0, 0, 0), v3(0, 0, 0), 0, true};
+                        if (e >= 0) {
+                            Bend *be = &B->b[e];
+                            V3 d0 = sub(want, be->th);
+                            float l0 = len(d0), mvr = 8.0f * (dt > 0 ? dt : 0.011f);
+                            V3 th = l0 > mvr ? add(be->th, mul(d0, mvr / l0)) : want;
+                            if (dt > 0) be->w = mul(sub(th, be->th), 1.0f / dt);
+                            be->th = th, be->touch = t;
+                        }
+                    }
+                }
+            }
+            if (pc[j].hand >= 0 && !soft) pen -= SHOVE_DEAD;
             bool comfort = false;
             if (pc[j].hand == -3) {
                 // (the camera's sphere, just ahead of the eyes: against the shape and the mesh outside it - its vertices there (a
@@ -1893,12 +1943,20 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
             V3 surf = sub(cb, mul(nrm, ccr));  // (its surface where it meets)
             // the joints it hangs from: a mesh shape's own joint; a bone segment's - from its parent - that parent
             int j0 = mesh ? c->bone : c->bone >= 0 && c->bone < n ? par[c->bone] : -1;
-            bool limb = c->part == PART_LIMB && pc[j].hand != -3;
-            static const float share[3] = {0.5f, 0.3f, 0.2f};
+            bool limb = (c->part == PART_LIMB && pc[j].hand != -3) || soft;
+            static const float share[3] = {0.5f, 0.3f, 0.2f}, sshare[3] = {0.7f, 0.5f, 0.4f};
             int jj = j0, took = 0;
             for (int q = 0; q < 3 && jj >= 0 && jj < n; q++, jj = par[jj]) {
+                if (stiff) {  // (a stiff one: turned at its root - and the joint under it a little)
+                    if (q > 1) break;
+                    int ch = -1;
+                    if (q == 1) for (int i = 0; i < n; i++) if (par[i] == sbase) { ch = i; break; }
+                    jj = q == 0 ? sbase : ch;
+                    if (jj < 0) break;
+                }
                 int dep = bone_depth(par, n, jj);
                 if (dep < 3 || (held && anc[jj])) break;  // (the root and the joint under it: the body as a whole)
+                if (soft && q > 0 && kids(par, n, jj) > 1) break;  // (an ear's chain: not the head it hangs from)
                 int e = -1;
                 for (int i = 0; i < B->nb; i++) if (B->b[i].bone == jj) e = i;
                 if (e < 0 && B->nb < NBEND) e = B->nb++, B->b[e] = (Bend){(int16_t)jj, (int16_t)dep, v3(0, 0, 0), v3(0, 0, 0), 0, limb};
@@ -1910,10 +1968,11 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
                 if (limb) push = mul(norm(add(nrm, v3(0, -0.8f, 0))), pen);  // (an arm on you: swung down and out, not rested on you)
                 float r2 = dot(r, r);
                 if (r2 < 1e-6f) continue;
-                V3 dw = mul(cross(r, push), share[q] * 0.8f / r2);  // (the turn moving that point out by its share, world)
+                static const float tshare[3] = {0.85f, 0.15f, 0};
+                V3 dw = mul(cross(r, push), (stiff ? tshare[q] : soft ? sshare[q] : share[q] * 0.8f) / r2);  // (the turn moving that point out by its share, world)
                 V3 th = add(be->th, mtv(&R0, dw));
-                float a = len(th);
-                if (a > lim) th = mul(th, lim / a);
+                float a = len(th), lm = soft ? 1.05f : lim;  // (soft: up to 60 degrees a joint)
+                if (a > lm) th = mul(th, lm / a);
                 else took++;
                 if (dt > 0) be->w = mul(sub(th, be->th), 1.0f / dt);
                 be->th = th;
