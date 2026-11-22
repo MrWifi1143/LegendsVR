@@ -562,6 +562,26 @@ bool vr_sweep_shot(uint64_t present, char *name, size_t n) {
     long t0 = g_sw.t0;
     if (!g_sw.n || !t0 || (long)present < t0) return false;
     long dur = g_sw.settle + (long)g_sw.nview * g_sw.hold;
+    {   // (LEGENDSVR_TEST_POSE_BURST=<pose>,<n>,<every>: that pose's settling shot n times, every that many presents from its start -
+        // the first view's camera; a frame strip of what happens as the pose begins: a release, a spring back)
+        static int bp = -2, bn, be, bk;
+        if (bp == -2) {
+            bp = -1;
+            const char *e = getenv("LEGENDSVR_TEST_POSE_BURST");
+            char nm[48];
+            if (e && sscanf(e, "%47[^,],%d,%d", nm, &bn, &be) == 3 && bn > 0 && be > 0)
+                for (int i = 0; i < g_sw.n; i++) if (!strcmp(g_sw.p[i].name, nm)) bp = i;
+        }
+        if (bp >= 0 && bk < bn) {
+            long due = t0 + bp * dur + (long)bk * be + 2;
+            if ((long)present >= due && (long)present < due + be) {
+                snprintf(name, n, "legendsvr_pose_%03d_%s_b%02d.ppm", bp, g_sw.p[bp].name, bk);
+                bk++;
+                return true;
+            }
+            if ((long)present >= due + be) bk++;
+        }
+    }
     while (next < (long)g_sw.n * g_sw.nview) {
         long pi = next / g_sw.nview, vi = next % g_sw.nview, due = t0 + pi * dur + g_sw.settle + vi * g_sw.hold + 6;
         if ((long)present < due) return false;

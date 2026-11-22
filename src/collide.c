@@ -1504,10 +1504,11 @@ typedef struct { V3 a, b; float r; int hand, arm; } PCap;
 #define NBEND 10
 #define BEND_ALL 0.30f  // (rad: 17 degrees - a body's trunk, neck and head joints together)
 #define BEND_LIMBS 1.2f // (rad: its arms' and legs' together)
-typedef struct { int16_t bone, depth; V3 th, w; double touch; bool limb; } Bend;  // (limb: turned for an arm or a leg - its own budget)  // (th: its turn, a rotation vector in the model's space)
-typedef struct { uint64_t sk, present; int nb; Bend b[NBEND]; double t; V3 off; double off_t; } Bends;  // (off: drawn moved off the camera, world)
+typedef struct { int16_t bone, depth; V3 th, w; double touch; bool limb, stiff; } Bend;  // (stiff: an ear's root - its spring back wobbles)  // (limb: turned for an arm or a leg - its own budget)  // (th: its turn, a rotation vector in the model's space)
+typedef struct { uint64_t sk, present; int nb; Bend b[NBEND]; double t, t0s; V3 off; double off_t; } Bends;  // (off: drawn moved off the camera, world)
 #define BUSY(B) ((B)->nb || dot((B)->off, (B)->off) > 1e-8f)
 static bool g_react = true;
+static int g_bendlog;  // (LEGENDSVR_BEND_LOG=1: each stiff joint's turn every present - an ear's spring back)
 static PCap g_pcap[NPCAP], g_hcap[2];
 static int g_npcap;
 static uint64_t g_pcap_present, g_hcap_present[2];
@@ -1961,6 +1962,7 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
         memset(B, 0, sizeof *B), B->sk = b->sk;
     }
     float dt = B->t > 0 ? (float)fmin(t - B->t, 0.05) : 0;
+    B->t0s = B->t > 0 ? B->t : t;
     B->t = t, B->present = vr_present_count;
     float kg = b->kind == K_HUMAN ? PERSON_KG : b->species > 0 ? weight_kg(b->species, b->form) : 30.0f;
     if (kg <= 0) kg = 30.0f;
@@ -2022,7 +2024,7 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
                         V3 want = mtv(&R0, mul(norm(ax), 1.05f));  // (model space, as the turns are kept)
                         int e = -1;
                         for (int i = 0; i < B->nb; i++) if (B->b[i].bone == sbase) e = i;
-                        if (e < 0 && B->nb < NBEND) e = B->nb++, B->b[e] = (Bend){(int16_t)sbase, (int16_t)bone_depth(par, n, sbase), v3(0, 0, 0), v3(0, 0, 0), 0, true};
+                        if (e < 0 && B->nb < NBEND) e = B->nb++, B->b[e] = (Bend){(int16_t)sbase, (int16_t)bone_depth(par, n, sbase), v3(0, 0, 0), v3(0, 0, 0), 0, true, true};
                         if (e >= 0) {
                             Bend *be = &B->b[e];
                             V3 d0 = sub(want, be->th);
@@ -2074,7 +2076,7 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
                 if (soft && q > 0 && kids(par, n, jj) > 1) break;  // (an ear's chain: not the head it hangs from)
                 int e = -1;
                 for (int i = 0; i < B->nb; i++) if (B->b[i].bone == jj) e = i;
-                if (e < 0 && B->nb < NBEND) e = B->nb++, B->b[e] = (Bend){(int16_t)jj, (int16_t)dep, v3(0, 0, 0), v3(0, 0, 0), 0, limb};
+                if (e < 0 && B->nb < NBEND) e = B->nb++, B->b[e] = (Bend){(int16_t)jj, (int16_t)dep, v3(0, 0, 0), v3(0, 0, 0), 0, limb, stiff};
                 if (e < 0) break;
                 Bend *be = &B->b[e];
                 be->touch = t;
@@ -2133,7 +2135,23 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
     int m = 0;
     for (int i = 0; i < B->nb; i++) {
         Bend *be = &B->b[i];
-        if (t - be->touch > 0.12 && dt > 0) spring(&be->th, &be->w, v3(0, 0, 0), wb, dt);
+        if (t - be->touch > 0.12 && dt > 0) {
+            if (be->stiff) {  // (an ear, an antenna: cartilage, not a hinge - underdamped (zeta 0.53, omega 14 rad/s): one overshoot
+                // about 13 % past upright, settled in about 0.43 s)
+                const float zw = 2 * 0.53f * 14.0f, w2 = 14.0f * 14.0f;
+                float tdt = dt;  // (the frame's time, at most 0.05 s - a frame held up (a screenshot) doesn't jump it)
+                int ns = (int)ceilf(tdt / 0.004f);
+                for (int k = 0; k < ns; k++) {  // (4 ms steps: stable whatever the frame)
+                    float h4 = tdt / (float)ns;
+                    V3 a = sub(mul(be->th, -w2), mul(be->w, zw));
+                    be->w = add(be->w, mul(a, h4)), be->th = add(be->th, mul(be->w, h4));
+                }
+            } else spring(&be->th, &be->w, v3(0, 0, 0), wb, dt);
+        }
+        if (g_bendlog && be->stiff) {  // (t: this frame's step, as the spring took it)
+            VLOG("bendlog: present %llu t %.4f bone %d th %.5f %.5f %.5f touched %.3f s ago\n", (unsigned long long)vr_present_count, dt, be->bone,
+                 be->th.x, be->th.y, be->th.z, t - be->touch);
+        }
         if (t - be->touch > 0.12 && dot(be->th, be->th) < 1e-6f && dot(be->w, be->w) < 1e-4f) continue;
         B->b[m++] = *be;
     }
@@ -3290,6 +3308,7 @@ void vr_collide_install(uint64_t title_id, const int *human_slots) {
     g_holdtest = !(e = getenv("LEGENDSVR_HOLD")) || atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_HOLD_GRAB"))) g_grab = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_REACT"))) g_react = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_BEND_LOG"))) g_bendlog = atoi(e);
     if ((e = getenv("LEGENDSVR_HOLD_LOG"))) g_holdlog = atoi(e);
     g_wait_hash = vr_fnv64("wait_int", 8);
     if ((e = getenv("LEGENDSVR_PERSONAL_SPACE"))) g_personal = strcmp(e, "game") != 0;
