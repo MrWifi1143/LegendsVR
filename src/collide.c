@@ -197,10 +197,11 @@ static bool g_cry = true;   // (LEGENDSVR_CRY=0: no cries - a test's A/B)
 static int g_log;           // (LEGENDSVR_COLLIDE_LOG=<presents>: the bodies near and each hand's contact, every that many)
 
 // ---- the shapes: capsules (a to b, radius r; an elliptic one wider along e by k - a torso)
-typedef struct { V3 a, b; float r, k; V3 e; int16_t bone; uint8_t part; } Cap;
+typedef struct { V3 a, b; float r, k; V3 e; int16_t bone; uint8_t part; float ro; int16_t mc; } Cap;  // (ro: the farthest of its vertices from a..b - a crest, hair; 0: r)
 enum { PART_BODY, PART_HEAD, PART_LIMB };
 // a joint's capsule from the mesh: its ends in that joint's frame (the bind's inverse applied), its radius (model units)
-typedef struct { int16_t bone; float a[3], b[3], r; } MCap;
+typedef struct { int16_t bone; float a[3], b[3], r, ro; int np; float (*pt)[3]; } MCap;  // (ro: its farthest vertex from a..b; pt: its vertices
+// outside the capsule, up to 64 spread over them, in the joint's frame - a face's eyes, a crest: the camera keeps off them)
 
 // ---- what's known of a skeleton (by its inverse binds - the model's - and bone count): kind, size, shapes
 enum { K_NONE, K_HUMAN, K_POKE };
@@ -405,10 +406,29 @@ static void shape_mesh(Info *in, const float *pos, const uint8_t *jnt, const flo
         qsort(d, (size_t)m, sizeof(float), cmpf);
         float r = d[m / 2], L = len(sub(B, A));
         if (L > 2 * r) A = add(A, mul(u, 0.5f * r)), B = sub(B, mul(u, 0.5f * r));  // (a capsule's ends round past A, B)
+        float ro = r;  // (its farthest vertex: a crest, a blade of hair, an ear's tip - what the eyes must keep off)
+        int nout = 0;
+        for (int i = 0; i < m; i++) { float dd = seg_dist(pv[i], A, B); ro = fmaxf(ro, dd); nout += dd > r; }
         int b = sbone[j];
         const float *iv = in->inv + b * 16;  // (into the joint's frame: the skinning's palette = bone x inverse bind)
         V3 la = xform(iv, A), lb = xform(iv, B);
-        in->mc[in->nmc++] = (MCap){(int16_t)b, {la.x, la.y, la.z}, {lb.x, lb.y, lb.z}, r};
+        MCap mcp = {(int16_t)b, {la.x, la.y, la.z}, {lb.x, lb.y, lb.z}, r, ro, 0, NULL};
+        if (nout) {  // (the vertices outside it: every (nout / 64)th, the farthest kept first of each run)
+            int every = (nout + 63) / 64, seen = 0;
+            mcp.pt = malloc(64 * sizeof *mcp.pt);
+            V3 best = v3(0, 0, 0);
+            float bd = -1;
+            for (int i = 0; i < m && mcp.pt; i++) {
+                float dd = seg_dist(pv[i], A, B);
+                if (dd <= r) continue;
+                if (dd > bd) bd = dd, best = pv[i];
+                if (++seen % every == 0 || seen == nout) {
+                    if (mcp.np < 64) { V3 q = xform(iv, best); mcp.pt[mcp.np][0] = q.x, mcp.pt[mcp.np][1] = q.y, mcp.pt[mcp.np][2] = q.z, mcp.np++; }
+                    bd = -1;
+                }
+            }
+        }
+        in->mc[in->nmc++] = mcp;
     }
     // (how well it fits: the vertices' mean distance from the shape's surface, in the bind)
     double sum = 0;
@@ -492,6 +512,7 @@ static int info_of(const float *inv, int n, const int16_t *par, const int16_t *s
     }
     int k = free_at >= 0 ? free_at : old;
     Info *in = &g_info[k];
+    for (int i = 0; in->mc && i < in->nmc; i++) free(in->mc[i].pt);
     free(in->rad), free(in->part), free(in->mc);
     memset(in, 0, sizeof *in);
     in->inv = inv, in->n = n, in->used = present;
@@ -687,6 +708,7 @@ static bool pla_is_mount(uint64_t owner) {
     return false;
 }
 // A skeleton other than the player's being made a palette (body.c palette_maker): kept with its shape if near
+static void bends_solve(Body *b, const Info *in, const float *bones, const float *wm, const int16_t *par, int n);
 void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, const int16_t *par, const float *inv,
                        const int16_t *slots, const float *wm, uint64_t present) {
     if (!g_on || n <= 0 || n > MAXB || !g_player_present || present - g_player_present > 30) return;
@@ -773,7 +795,7 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
             const MCap *mc = &in->mc[k];
             const float *bm = bones + mc->bone * 16;
             V3 A = xform(wm, xform(bm, at3(mc->a))), B = xform(wm, xform(bm, at3(mc->b)));
-            b->cap[b->ncap++] = (Cap){A, B, mc->r * sc, 1, v3(1, 0, 0), mc->bone, PART_BODY};
+            b->cap[b->ncap++] = (Cap){A, B, mc->r * sc, 1, v3(1, 0, 0), mc->bone, PART_BODY, mc->ro * sc, (int16_t)k};
         }
     } else if (in->rad) {
         for (int i = 0; i < n && b->ncap < MAXCAP; i++) {
@@ -791,6 +813,7 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
         hi = v3(fmaxf(hi.x, fmaxf(c->a.x, c->b.x) + r), fmaxf(hi.y, fmaxf(c->a.y, c->b.y) + r), fmaxf(hi.z, fmaxf(c->a.z, c->b.z) + r));
     }
     b->lo = lo, b->hi = hi;
+    if (in->kind != K_NONE) bends_solve(b, in, bones, wm, par, n);  // (its joints yield where it meets you)
     if (g_log) g_t_rec += now_s() - t0, g_n_rec++;
     pthread_mutex_unlock(&g_lock);
 }
@@ -960,6 +983,10 @@ typedef struct {
     M3 hr[2];               // (... its turn: fingers, palm, their cross)
     V3 root, root_drawn;    // (the body's model origin where it's to be drawn; where its palette last put it)
     float lead;             // (the time between the spring's steps (a present): the mover leads by it)
+    V3 tilt, tilt_was;      // (bodies yield, the camera: the held body turned about its grab (about the line between the hands,
+    double tilt_t;          // held in two) so its head goes away from your eyes - a carry; rotation vector, world)
+    V3 rpush, rpush_was;    // (bodies yield: what its joints couldn't take of where it meets the player - the whole body moved off
+    double rpush_t;         // by it, last of all; let off over a moment once nothing presses)
     uint64_t solved;        // (the present the spring was stepped for)
     M3 rel_rb;              // (let go: the body's turn then - the game's own taken back over a moment)
     double rel_t;
@@ -987,7 +1014,7 @@ static V3 g_pc[2];                    // (each hand's grip point where its contr
 static M3 g_rc[2];
 static uint64_t g_pc_present[2];
 static V3 g_shd[2];                    // (each arm's reach: its shoulder (world), how far its grip point goes from it - 0: no arm (just the hands))
-static float g_reach[2];
+static float g_reach[2], g_rmin[2];  // (... and the least: an arm folded as far as it goes)
 static V3 g_dp[2];                    // (... and as it was drawn: on the surface it touches - a squeeze's grab is the body's point nearest it)
 static uint64_t g_dp_present[2];
 static V3 roty(V3 v, float a) { float c = cosf(a), s = sinf(a); return v3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z); }
@@ -1130,6 +1157,13 @@ static void hold_solve(Hold *H) {
         M3 tr = m3_axis(u, tw);
         Rd = mm(&tr, &Rd);
     }
+    if (dt > 0 && now_s() - H->tilt_t > 0.15) H->tilt = mul(H->tilt, expf(-2.0f * dt));  // (nothing at the camera: back as held)
+    if (dot(H->tilt, H->tilt) > 1e-8f) { M3 tr = m3_rotv(H->tilt); Rd = mm(&tr, &Rd); }
+    {   // (its change at once, not through the turn's spring - the camera never waits for it)
+        V3 dtl = sub(H->tilt, H->tilt_was);
+        if (dot(dtl, dtl) > 1e-10f) { M3 tr = m3_rotv(dtl); H->rb = mm(&tr, &H->rb); }
+        H->tilt_was = H->tilt;
+    }
     // (where its root would be: over its ground (its lowest point - a body turned in the hand reaches under its root), under
     // its lift; and its grab points where the arms reach - a body the hands can't be drawn on is pulled in to them)
     float ground = hold_ground(H), low = 0;
@@ -1144,24 +1178,19 @@ static void hold_solve(Hold *H) {
             V3 g = add(rt, mul(mv(&Rd, H->gm[k]), H->s)), d = sub(g, g_shd[k]);
             float l = len(d);
             if (l > g_reach[k]) pull = add(pull, mul(d, (g_reach[k] - l) / l)), np++;
+            else if (l < g_rmin[k] && l > 1e-3f) pull = add(pull, mul(d, (g_rmin[k] - l) / l)), np++;
         }
         if (np) T = add(T, mul(pull, 1.0f / (float)np));
-        {   // (never into the player: where it's held kept its thickness there and a chest's half depth off the chest - the
-            // shoulders' middle - across)
-            V3 ch = g_reach[0] > 0 && g_reach[1] > 0 ? mul(add(g_shd[0], g_shd[1]), 0.5f) : v3(g_player[0], g_player[1], g_player[2]);
-            V3 d = v3(T.x - ch.x, 0, T.z - ch.z);
-            float gr = H->hands == 3 ? 0.5f * (H->gr[0] + H->gr[1]) : H->gr[H->hands == 2];
-            float l = len(d), m = fminf(gr, H->rad) + 0.12f;  // (its trunk's thickness there, where it's held)
-            if (l < m) {
-                if (l < 1e-3f) d = v3(sinf(g_pyaw), 0, cosf(g_pyaw)), l = 1;  // (right in it: ahead)
-                T = add(T, mul(d, (m - l) / l));
-            }
-        }
         rt = sub(T, mul(mv(&Rd, gmid), H->s));
         if (rt.y + low < ground) T.y += ground - rt.y - low;
         if (H->lift >= 0 && rt.y > ground + H->lift) T.y -= rt.y - (ground + H->lift);
         if (!np) break;
     }
+    // (a present nothing pushed it (bodies yield): it eases back toward the hands' hold - what still presses pushes it out again,
+    // so it rests just off you and comes back as you move it away)
+    if (dt > 0 && now_s() - H->rpush_t > 0.03) H->rpush = mul(H->rpush, expf(-2.5f * dt));
+    T = add(T, H->rpush);  // (never into the player: what bending couldn't clear moves it all - at once, not through the spring)
+    H->x = add(H->x, sub(H->rpush, H->rpush_was)), H->rpush_was = H->rpush;
     if (dt > 0) {
         H->lead = dt;
         spring(&H->x, &H->v, sub(T, v3(0, H->sag, 0)), H->omega, dt);
@@ -1325,6 +1354,7 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
     {   // the grab points (both ways: the old one measured by them too)
         int bi = (int)(pb - g_bodies);
         H->rb0 = H->rb = m3_of(g_bwm[bi]), H->w = v3(0, 0, 0), H->s = len(at3(g_bwm[bi])), H->rel_t = 0, H->solved = 0;
+        H->rpush = H->rpush_was = v3(0, 0, 0), H->rpush_t = 0, H->tilt = H->tilt_was = v3(0, 0, 0), H->tilt_t = 0;
         for (int k = 0; k < 2; k++) if (H->hands >> k & 1) grab_point(H, k, pb, &g_ct[k]), H->rc0[k] = g_rc[k];
         if (both) {
             H->lineb = sub(H->gm[1], H->gm[0]);
@@ -1358,6 +1388,7 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
 #define NSHOVE 4
 #define SHOVE_DEAD 0.03f  // (m: the controller this far behind the surface before it shoves)
 #define SHOVE_MAX 2.0f    // (m/s: the fastest a shove moves a body)
+#define STEP_BACK 1.3f    // (m/s: a body stepping back from the camera - a walk)
 #define PLAYER_BACK 0.6f  // (m/s: the fastest the player is pushed back)
 #define PERSON_KG 60.0f
 typedef struct {
@@ -1403,7 +1434,9 @@ static bool shove_can(const Body *pb) {
 }
 // (g_lock held) nrm: the body's surface's outward normal there; depth: how far the hand / arm is asked in; vin: how fast it
 // comes in (m/s); dt: since this pusher's last
-static void shove_add(const Body *pb, V3 nrm, float depth, float vin, float dt, double t) {
+static void shove_add2(const Body *pb, V3 nrm, float depth, float vin, float dt, double t, bool back);
+static void shove_add(const Body *pb, V3 nrm, float depth, float vin, float dt, double t) { shove_add2(pb, nrm, depth, vin, dt, t, true); }
+static void shove_add2(const Body *pb, V3 nrm, float depth, float vin, float dt, double t, bool back) {
     if (!shove_can(pb) || dt <= 0 || dt > 0.1f) return;
     V3 nh = v3(nrm.x, 0, nrm.z);
     float l = len(nh);
@@ -1413,9 +1446,10 @@ static void shove_add(const Body *pb, V3 nrm, float depth, float vin, float dt, 
     if (de <= 0 && vi <= 0) return;
     Shove *s = shove_slot(pb, t);
     if (!s) return;
-    float sp = fminf(s->mob * (vi + de / 0.15f), SHOVE_MAX);
+    // (the camera's: it steps back of its own accord - at a walk whatever it weighs, by how far in the camera is)
+    float sp = back ? fminf(s->mob * (vi + de / 0.15f), SHOVE_MAX) : fminf(de / 0.08f, STEP_BACK);
     s->pend = add(s->pend, mul(nh, -sp * dt)), s->last = t;
-    float pp = fminf((1 - s->mob) * de / 0.3f, PLAYER_BACK);
+    float pp = back ? fminf((1 - s->mob) * de / 0.3f, PLAYER_BACK) : 0;  // (the camera's: the player never moved - the view is the headset's)
     if (pp > 0) g_ppend = add(g_ppend, mul(nh, pp * dt));
 }
 void vr_collide_arm_push(int arm, uint64_t sk, const float n[3], float depth) {  // (body.c: an arm into a body as you hold it)
@@ -1439,6 +1473,22 @@ void vr_collide_arm_push(int arm, uint64_t sk, const float n[3], float depth) { 
 #define PUNCH_EVERY 1.0    // (per body)
 #define PUNCH_NO_PET 1.5   // (a punched body / the hand that punched: no petting for this long)
 #define PUNCH_WINDOW 0.07  // (s: a touch's first moments, its speed into the surface taken then)
+// (bodies yield - below: the player's shape, each body's turned joints)
+typedef struct { V3 a, b; float r; int hand, arm; } PCap;
+// (hand: that hand as held (0 / 1), -2 the eyes' capsule, -3 the camera's sphere, -1 the rest; arm: that arm's capsules)
+#define NPCAP 16
+#define NBEND 10
+#define BEND_ALL 0.30f  // (rad: 17 degrees - a body's trunk, neck and head joints together)
+#define BEND_LIMBS 1.2f // (rad: its arms' and legs' together)
+typedef struct { int16_t bone, depth; V3 th, w; double touch; bool limb; } Bend;  // (limb: turned for an arm or a leg - its own budget)  // (th: its turn, a rotation vector in the model's space)
+typedef struct { uint64_t sk, present; int nb; Bend b[NBEND]; double t; V3 off; double off_t; } Bends;  // (off: drawn moved off the camera, world)
+#define BUSY(B) ((B)->nb || dot((B)->off, (B)->off) > 1e-8f)
+static bool g_react = true;
+static PCap g_pcap[NPCAP], g_hcap[2];
+static int g_npcap;
+static uint64_t g_pcap_present, g_hcap_present[2];
+static Bends g_bend[NBODY];
+static double g_t_react; static int g_n_react, g_n_bent;
 bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, float shift[3]) {
     shift[0] = shift[1] = shift[2] = 0;
     if (!g_on || h < 0 || h > 1) return false;
@@ -1462,6 +1512,13 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
     if (vlog < 0) vlog = getenv("LEGENDSVR_VEL_LOG") != NULL;
     if (vlog) VLOG("vel: present %llu hand %d %.2f m/s at %.3f %.3f %.3f\n", (unsigned long long)vr_present_count, h, len(g_vel[h].v[g_vel[h].k]),
                    pts[0][0], pts[0][1], pts[0][2]);
+    {   // (the hand as you hold it - its wrist to its fingers, before anything moved it: the player's shape that bodies yield to)
+        float r = 0;
+        for (int k = 0; k < npts; k++) r = fmaxf(r, rads[k]);
+        pthread_mutex_lock(&g_lock);
+        g_hcap[h] = (PCap){at3(pts[0]), at3(pts[npts - 1]), r, h, h}, g_hcap_present[h] = vr_present_count;
+        pthread_mutex_unlock(&g_lock);
+    }
     V3 s = v3(0, 0, 0), cpoint = v3(0, 0, 0), cn = v3(0, 1, 0);
     float cdepth = 0, cbest = -1;
     uint64_t csk = 0;
@@ -1588,7 +1645,10 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
 }
 
 // The shapes near a place (body.c's arms: the elbow and forearm kept out of them) - not the held body's: the hands hold it
-int vr_collide_caps_near(const float c[3], float rad, VrCapsule *out, int max) {
+static int caps_near(const float c[3], float rad, VrCapsule *out, int max, bool with_held);
+int vr_collide_caps_near(const float c[3], float rad, VrCapsule *out, int max) { return caps_near(c, rad, out, max, false); }
+int vr_collide_caps_hand(const float c[3], float rad, VrCapsule *out, int max) { return caps_near(c, rad, out, max, true); }
+static int caps_near(const float c[3], float rad, VrCapsule *out, int max, bool with_held) {
     if (!g_on || max <= 0) return 0;
     V3 p = at3(c);
     int n = 0;
@@ -1596,7 +1656,7 @@ int vr_collide_caps_near(const float c[3], float rad, VrCapsule *out, int max) {
     uint64_t pc = vr_present_count;
     for (int bi = 0; bi < NBODY && n < max; bi++) {
         const Body *b = &g_bodies[bi];
-        if (!b->sk || pc - b->present > 4 || !b->ncap || (g_hold.state != HOLD_NONE && b->sk == g_hold.sk)) continue;
+        if (!b->sk || pc - b->present > 4 || !b->ncap || (!with_held && g_hold.state != HOLD_NONE && b->sk == g_hold.sk)) continue;
         if (p.x < b->lo.x - rad || p.y < b->lo.y - rad || p.z < b->lo.z - rad || p.x > b->hi.x + rad || p.y > b->hi.y + rad || p.z > b->hi.z + rad) continue;
         for (int ci = 0; ci < b->ncap && n < max; ci++) {
             const Cap *k = &b->cap[ci];
@@ -1665,16 +1725,294 @@ bool vr_collide_contact(int h, VrContact *out) {
     return ok;
 }
 
+// ---- bodies yield: geometry against geometry, both ways. The player's shape - its head, neck, chest and pelvis, its upper
+// arms and forearms (body.c, as posed) and its hands as you hold them (vr_collide_hand: before anything stopped them) -
+// against every shape of every body near (as drawn: held ones on the hands). Where two overlap, the body's side gives:
+// the joint its shape hangs from and up to two more toward its root turn it away (the nearest half of it, then 0.3, 0.2),
+// each within a limit by its weight (35 degrees a joint at 10 kg or less, down to 12 at 70 kg and over), and a critically
+// damped spring brings them back once nothing presses there (within 1 cm). The player's side gives as before: the hands
+// stop at the surface (vr_collide_hand), the arms bend around it (body.c's swivel), the head and chest follow the headset.
+// The root and the joint under it never turn (a body pushed whole: shoving, and a held one's trunk kept off the chest);
+// a held body never turns the joints its grab points hang from, nor gives to the hands holding it. Drawn only: the
+// bodies' palettes (vr_collide_palette) - their shapes as drawn (the hands meet the bent body), the game's movers as
+// they were. LEGENDSVR_REACT=0: nothing yields - a test's A/B.
+void vr_collide_player_shape(const VrCapsule *c, int n) {
+    pthread_mutex_lock(&g_lock);
+    g_npcap = 0;
+    for (int i = 0; i < n && g_npcap < NPCAP; i++) g_pcap[g_npcap++] = (PCap){at3(c[i].a), at3(c[i].b), c[i].r, c[i].sk == 2 ? -2 : c[i].sk == 3 ? -3 : c[i].sk == 4 ? -4 : -1, c[i].sk >= 10 && c[i].sk <= 11 ? (int)c[i].sk - 10 : -1};
+    g_pcap_present = vr_present_count;
+    pthread_mutex_unlock(&g_lock);
+}
+static Bends *bends_find(uint64_t sk) {
+    for (int i = 0; i < NBODY; i++) if (g_bend[i].sk == sk && BUSY(&g_bend[i])) return &g_bend[i];
+    return NULL;
+}
+bool vr_collide_shaped(uint64_t sk) {  // (its palette made here: held, or a joint turned)
+    if (!sk) return false;
+    if (sk == g_held_sk) return true;
+    for (int i = 0; i < NBODY; i++) if (g_bend[i].sk == sk && BUSY(&g_bend[i])) return true;
+    return false;
+}
+// (the closest points of two segments: the distance)
+static float seg_seg(V3 p1, V3 q1, V3 p2, V3 q2, V3 *c1, V3 *c2) {
+    V3 d1 = sub(q1, p1), d2 = sub(q2, p2), r = sub(p1, p2);
+    float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r), s, t;
+    if (a < 1e-10f && e < 1e-10f) s = t = 0;
+    else if (a < 1e-10f) s = 0, t = fminf(fmaxf(f / e, 0), 1);
+    else {
+        float c = dot(d1, r);
+        if (e < 1e-10f) t = 0, s = fminf(fmaxf(-c / a, 0), 1);
+        else {
+            float b = dot(d1, d2), den = a * e - b * b;
+            s = den > 1e-10f ? fminf(fmaxf((b * f - c * e) / den, 0), 1) : 0;
+            t = (b * s + f) / e;
+            if (t < 0) t = 0, s = fminf(fmaxf(-c / a, 0), 1);
+            else if (t > 1) t = 1, s = fminf(fmaxf((b - c) / a, 0), 1);
+        }
+    }
+    *c1 = add(p1, mul(d1, s)), *c2 = add(p2, mul(d2, t));
+    return len(sub(*c1, *c2));
+}
+static int bone_depth(const int16_t *par, int n, int b) {
+    int d = 0;
+    while (b >= 0 && b < n && d < 64) b = par[b], d++;
+    return d;
+}
+// (the turns put on a palette (model space), the joints nearest the root first - each about where its joint is then)
+static void bends_apply(const Bends *B, const int16_t *par, int n, float *o, const float *wm) {
+    static uint8_t mk[MAXB];
+    int ord[NBEND], no = 0;
+    for (int i = 0; i < B->nb; i++) {
+        int j = no++;
+        while (j > 0 && B->b[ord[j - 1]].depth > B->b[i].depth) ord[j] = ord[j - 1], j--;
+        ord[j] = i;
+    }
+    for (int q = 0; q < no; q++) {
+        const Bend *e = &B->b[ord[q]];
+        if (dot(e->th, e->th) < 1e-8f || e->bone < 0 || e->bone >= n) continue;
+        M3 R = m3_rotv(e->th);
+        V3 pv = at3(o + e->bone * 16 + 12);
+        // (every joint under it, however the skeleton orders them - its eyes' joints come before their parents in some: two
+        // passes in index order left them behind and their skin stretched into ribbons as the head turned)
+        memset(mk, 0, (size_t)n);
+        for (int i = 0; i < n; i++)
+            for (int j = i, d = 0; j >= 0 && j < n && d < 64; j = par[j], d++)
+                if (j == e->bone) { mk[i] = 1; break; }
+        for (int i = 0; i < n; i++) {
+            if (!mk[i]) continue;
+            float *m = o + i * 16;
+            for (int c = 0; c < 3; c++) { V3 v = mv(&R, at3(m + c * 4)); m[c * 4] = v.x, m[c * 4 + 1] = v.y, m[c * 4 + 2] = v.z; }
+            V3 p = add(pv, mv(&R, sub(at3(m + 12), pv)));
+            m[12] = p.x, m[13] = p.y, m[14] = p.z;
+        }
+    }
+    if (dot(B->off, B->off) > 1e-8f) {  // (moved off the camera: every bone, by the offset in the model's space)
+        V3 X = at3(wm), Y = at3(wm + 4), Z = at3(wm + 8);
+        float s2 = dot(X, X);
+        V3 om = s2 > 1e-12f ? mul(v3(dot(B->off, X), dot(B->off, Y), dot(B->off, Z)), 1.0f / s2) : v3(0, 0, 0);
+        for (int i = 0; i < n; i++) o[i * 16 + 12] += om.x, o[i * 16 + 13] += om.y, o[i * 16 + 14] += om.z;
+    }
+}
+// (record, g_lock held: the body's shapes as drawn against the player's - each overlap turns the joints it hangs from away)
+static void bends_solve(Body *b, const Info *in, const float *bones, const float *wm, const int16_t *par, int n) {
+    if (!g_react || !b->ncap) return;
+    double t = now_s(), t0 = t;
+    Bends *B = NULL;
+    for (int i = 0; i < NBODY; i++) if (g_bend[i].sk == b->sk) B = &g_bend[i];
+    if (B && B->present == vr_present_count) return;  // (once a present)
+    // the player's shape now: body.c's, and the hands as held
+    PCap pc[NPCAP + 2];
+    int np = 0;
+    if (vr_present_count - g_pcap_present < 4) for (int i = 0; i < g_npcap; i++) pc[np++] = g_pcap[i];
+    for (int h = 0; h < 2; h++) if (vr_present_count - g_hcap_present[h] < 4) pc[np++] = g_hcap[h];
+    bool held = g_hold.state == HOLD_ON && g_hold.sk == b->sk;
+    V3 lo = v3(1e9f, 1e9f, 1e9f), hi = v3(-1e9f, -1e9f, -1e9f);
+    for (int j = 0; j < np; j++) {
+        float r = pc[j].r + 0.01f + (pc[j].hand == -3 ? 0.25f : 0);  // (the camera: against the mesh past the shapes - a crest, a face)
+        lo = v3(fminf(lo.x, fminf(pc[j].a.x, pc[j].b.x) - r), fminf(lo.y, fminf(pc[j].a.y, pc[j].b.y) - r), fminf(lo.z, fminf(pc[j].a.z, pc[j].b.z) - r));
+        hi = v3(fmaxf(hi.x, fmaxf(pc[j].a.x, pc[j].b.x) + r), fmaxf(hi.y, fmaxf(pc[j].a.y, pc[j].b.y) + r), fmaxf(hi.z, fmaxf(pc[j].a.z, pc[j].b.z) + r));
+    }
+    bool near = np && !(b->hi.x < lo.x || b->lo.x > hi.x || b->hi.y < lo.y || b->lo.y > hi.y || b->hi.z < lo.z || b->lo.z > hi.z);
+    if (!near && !B) return;
+    if (!B) {  // (a slot: a free one, or the stalest)
+        for (int i = 0; i < NBODY && !B; i++) if (!BUSY(&g_bend[i])) B = &g_bend[i];
+        if (!B) return;
+        memset(B, 0, sizeof *B), B->sk = b->sk;
+    }
+    float dt = B->t > 0 ? (float)fmin(t - B->t, 0.05) : 0;
+    B->t = t, B->present = vr_present_count;
+    float kg = b->kind == K_HUMAN ? PERSON_KG : b->species > 0 ? weight_kg(b->species, b->form) : 30.0f;
+    if (kg <= 0) kg = 30.0f;
+    float lim = fminf(fmaxf(35.0f - (kg - 10.0f) * (23.0f / 60.0f), 12.0f), 35.0f) * 3.14159265f / 180.0f;
+    float wb = fminf(fmaxf(30.0f * sqrtf(10.0f / fmaxf(kg, 1)), 9.0f), 30.0f);  // (its spring back: rad/s - light ones snap back quicker)
+    M3 R0 = m3_of(wm);
+    static uint8_t anc[MAXB];  // (a held body's joints its grab points hang from: never turned)
+    if (held) {
+        memset(anc, 0, (size_t)n);
+        for (int k = 0; k < 2; k++)
+            if (g_hold.hands >> k & 1)
+                for (int j = g_hold.gj[k], d = 0; j >= 0 && j < n && d < 64; j = par[j], d++) anc[j] = 1;
+    }
+    bool mesh = in->mesh == 4 && in->kind != K_HUMAN;
+    float tot0 = 0;  // (its trunk's joints already turned as far as all of them may: what presses now moves it whole)
+    for (int i = 0; i < B->nb; i++) if (!B->b[i].limb) tot0 += len(B->b[i].th);
+    bool capped = tot0 >= 0.9f * BEND_ALL;
+    float eyegap = 9, eyept = 9, campen = 0;
+    V3 camn = v3(0, 0, 0);  // (LEGENDSVR_HOLD_LOG: the eyes' clearance from this body - their capsule's, the eye point's own)
+    for (int k = 0; near && k < b->ncap; k++) {
+        const Cap *c = &b->cap[k];
+        float cr = c->r * fmaxf(c->k, 1), cro = fmaxf(cr, c->ro);
+        V3 clo = v3(fminf(c->a.x, c->b.x) - cro, fminf(c->a.y, c->b.y) - cro, fminf(c->a.z, c->b.z) - cro);
+        V3 chi = v3(fmaxf(c->a.x, c->b.x) + cro, fmaxf(c->a.y, c->b.y) + cro, fmaxf(c->a.z, c->b.z) + cro);
+        if (chi.x < lo.x || clo.x > hi.x || chi.y < lo.y || clo.y > hi.y || chi.z < lo.z || clo.z > hi.z) continue;
+        for (int j = 0; j < np; j++) {
+            if (held && pc[j].arm >= 0 && (g_hold.hands >> pc[j].arm & 1)) continue;  // (the hand holding it, and its arm: they bend round it)
+            V3 cb, cp;
+            float d = seg_seg(c->a, c->b, pc[j].a, pc[j].b, &cb, &cp), pen = cr + pc[j].r - d, ccr = cr;
+            bool comfort = false;
+            if (pc[j].hand == -3) {
+                // (the camera's sphere, just ahead of the eyes: against the shape and the mesh outside it - its vertices there (a
+                // face's eyes, a crest) as the body is drawn - the deepest of them; so the near plane never cuts into anything)
+                V3 C = pc[j].a;
+                comfort = true;
+                if (mesh && c->mc >= 0 && c->mc < in->nmc && in->mc[c->mc].np && c->bone >= 0 && c->bone < n) {
+                    const MCap *mc = &in->mc[c->mc];
+                    const float *bm = bones + c->bone * 16;
+                    for (int q = 0; q < mc->np; q++) {
+                        V3 w = xform(wm, xform(bm, at3(mc->pt[q])));
+                        float dq = len(sub(w, C));
+                        eyept = fminf(eyept, dq);
+                        if (pc[j].r - dq > pen) pen = pc[j].r - dq, d = dq, cb = w, cp = C, ccr = 0;
+                    }
+                }
+                eyegap = fminf(eyegap, -pen), eyept = fminf(eyept, d - ccr);
+            }
+            if (pen < -0.01f) continue;
+            V3 nrm = d > 1e-5f ? mul(sub(cb, cp), 1.0f / d) : v3(0, 1, 0);
+            V3 surf = sub(cb, mul(nrm, ccr));  // (its surface where it meets)
+            // the joints it hangs from: a mesh shape's own joint; a bone segment's - from its parent - that parent
+            int j0 = mesh ? c->bone : c->bone >= 0 && c->bone < n ? par[c->bone] : -1;
+            bool limb = c->part == PART_LIMB && pc[j].hand != -3;
+            static const float share[3] = {0.5f, 0.3f, 0.2f};
+            int jj = j0, took = 0;
+            for (int q = 0; q < 3 && jj >= 0 && jj < n; q++, jj = par[jj]) {
+                int dep = bone_depth(par, n, jj);
+                if (dep < 3 || (held && anc[jj])) break;  // (the root and the joint under it: the body as a whole)
+                int e = -1;
+                for (int i = 0; i < B->nb; i++) if (B->b[i].bone == jj) e = i;
+                if (e < 0 && B->nb < NBEND) e = B->nb++, B->b[e] = (Bend){(int16_t)jj, (int16_t)dep, v3(0, 0, 0), v3(0, 0, 0), 0, limb};
+                if (e < 0) break;
+                Bend *be = &B->b[e];
+                be->touch = t;
+                if (pen <= 0) continue;
+                V3 pw = xform(wm, at3(bones + jj * 16 + 12)), r = sub(surf, pw), push = mul(nrm, pen);
+                if (limb) push = mul(norm(add(nrm, v3(0, -0.8f, 0))), pen);  // (an arm on you: swung down and out, not rested on you)
+                float r2 = dot(r, r);
+                if (r2 < 1e-6f) continue;
+                V3 dw = mul(cross(r, push), share[q] * 0.8f / r2);  // (the turn moving that point out by its share, world)
+                V3 th = add(be->th, mtv(&R0, dw));
+                float a = len(th);
+                if (a > lim) th = mul(th, lim / a);
+                else took++;
+                if (dt > 0) be->w = mul(sub(th, be->th), 1.0f / dt);
+                be->th = th;
+            }
+            // (held, and its joints couldn't take it - at their limits, or its trunk: the whole body moved off, half of it a present)
+            // (the eyes: moved off whatever the joints took - as a body is carried: its head beside yours and lower, not
+            // face to face - across (the side its head is already on) and down, as much as clears it)
+            if (capped) took = 0;
+            bool eye = comfort && pen > 0, face = pc[j].hand <= -2;  // (the camera, the eyes, the head)
+            // (not held, your head or trunk pressed on with its own turning used up - or an arm of it resting on you: it steps back)
+            if (!held && !comfort && pc[j].arm < 0 && pc[j].hand < 0 && (capped || limb) && pen > 0.005f)
+                shove_add2(b, mul(nrm, -1.0f), pen + SHOVE_DEAD, 0, dt, t, false);
+            (void)face;
+            if (!held && eye && pen > campen) campen = pen, camn = nrm;  // (not held: drawn off the camera at once - the deepest of its shapes)
+            if (held && pen > 0 && (!took || eye) && pc[j].arm < 0) {  // (the head, the eyes, the trunk: never into them)
+                V3 pu = mul(nrm, 0.5f * pen);
+                if (eye) {  // (turned about its grab first - the hands stay on it; only past 50 degrees moved off them)
+                    V3 r = sub(surf, g_hold.x), dth = mul(cross(r, mul(nrm, pen)), 0.5f / fmaxf(dot(r, r), 1e-4f));
+                    float full = len(dth);
+                    if (g_hold.hands == 3) { V3 ax = norm(sub(g_hold.hx[1], g_hold.hx[0])); dth = mul(ax, dot(dth, ax)); }
+                    V3 tl = add(g_hold.tilt, dth);
+                    if (len(tl) < 0.87f && len(dth) > 1e-5f) {
+                        g_hold.tilt = tl, g_hold.tilt_t = t;
+                        if (len(dth) > 0.5f * full) continue;  // (the turn clears it; held in two hands, the turn about their line
+                        pen *= 1 - len(dth) / fmaxf(full, 1e-6f);  // may only do part: the rest moved off as below)
+                    }
+                }
+                if (eye) {
+                    V3 fw = v3(sinf(g_pyaw), 0, cosf(g_pyaw)), rt = v3(fw.z, 0, -fw.x), lat = mul(rt, dot(nrm, rt));
+                    if (len(lat) < 0.3f) lat = mul(rt, dot(sub(cb, cp), rt) < 0 ? -1.0f : 1.0f);
+                    V3 dir = norm(add(mul(norm(lat), 0.8f), v3(0, -0.6f, 0)));
+                    pu = mul(dir, 0.5f * pen / fmaxf(dot(dir, nrm), 0.35f));
+                } else pu.y *= 0.5f;
+                g_hold.rpush = add(g_hold.rpush, pu), g_hold.rpush_t = t;
+            }
+        }
+    }
+    if (held && len(g_hold.rpush) > 0.45f) g_hold.rpush = mul(norm(g_hold.rpush), 0.45f);  // (at most 45 cm)
+    if (g_holdlog && eyegap < 1)
+        VLOG("react: present %llu skeleton %llx the camera's sphere %.2f cm clear (its middle %.2f cm from its mesh), residual push %.1f cm\n", (unsigned long long)vr_present_count,
+             (unsigned long long)b->sk, eyegap * 100, eyept * 100, held ? len(g_hold.rpush) * 100 : 0.0f);
+    // back: a joint nothing pressed for 0.12 s springs back; one at rest dropped
+    int m = 0;
+    for (int i = 0; i < B->nb; i++) {
+        Bend *be = &B->b[i];
+        if (t - be->touch > 0.12 && dt > 0) spring(&be->th, &be->w, v3(0, 0, 0), wb, dt);
+        if (t - be->touch > 0.12 && dot(be->th, be->th) < 1e-6f && dot(be->w, be->w) < 1e-4f) continue;
+        B->b[m++] = *be;
+    }
+    {   // (all its joints together turn at most BEND_ALL - a body leans away a little, then steps back (the camera's shove) -
+        // not a limbo dancer's back bend)
+        float tot = 0, tl = 0;
+        for (int i = 0; i < B->nb; i++) *(B->b[i].limb ? &tl : &tot) += len(B->b[i].th);
+        for (int i = 0; i < B->nb; i++)
+            if (!B->b[i].limb && tot > BEND_ALL) B->b[i].th = mul(B->b[i].th, BEND_ALL / tot);
+            else if (B->b[i].limb && tl > BEND_LIMBS) B->b[i].th = mul(B->b[i].th, BEND_LIMBS / tl);
+    }
+    if (campen > 0) B->off = add(B->off, mul(camn, campen)), B->off_t = t;
+    {   // (... and then it steps back that far through its own mover, at a walk (you aren't moved): the drawn offset shrinks as
+        // it goes - it stands off the camera where it really is)
+        V3 oh = v3(B->off.x, 0, B->off.z);
+        float l = len(oh);
+        if (!held && l > 0.002f && dt > 0 && shove_can(b)) {
+            shove_add2(b, mul(oh, -1.0f / l), l + SHOVE_DEAD, 0, dt, t, false);
+            B->off = sub(B->off, mul(oh, fminf(fminf(l / 0.08f, STEP_BACK) * dt, l) / l)), B->off_t = t;
+        }
+    }
+    B->nb = m;
+    if (t - B->off_t > 0.15 && dt > 0) B->off = mul(B->off, expf(-4.0f * dt));  // (nothing at the camera: drawn where it is again)
+    if (dot(B->off, B->off) < 1e-8f) B->off = v3(0, 0, 0);
+    if (!BUSY(B)) B->sk = 0;
+    else g_n_bent++;
+    if (g_log) g_t_react += now_s() - t0, g_n_react++;
+}
+// a body's palette (body.c, its palette maker - before vr_collide_record): held, its bones moved onto the hands
+// (vr_collide_held_palette); any joints turned away from the player (bends_apply) - true: out has them
+bool vr_collide_held_palette(uint64_t sk, int n, const float *bones, const float *wm, float *out);
+bool vr_collide_palette(uint64_t sk, int n, const float *bones, const int16_t *par, const float *wm, float *out) {
+    if (!g_on || !sk || n <= 0 || n > MAXB) return false;
+    bool moved = vr_collide_held_palette(sk, n, bones, wm, out);
+    pthread_mutex_lock(&g_lock);
+    Bends *B = bends_find(sk);
+    if (B && g_react) {
+        if (!moved) memcpy(out, bones, (size_t)n * 64);
+        bends_apply(B, par, n, out, wm), moved = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return moved;
+}
+
 // ---- holding: the hands drawn on the body, the body drawn on the hands
 // body.c, each posed hand (before it's placed): its grip point (the palm's middle, world) and turn (fingers, palm) as the
 // controller puts it - kept (a squeeze's grab point is the body's surface nearest it); a hand holding the body: where to
 // draw it instead (true) - on its grab point, turned with the body
-bool vr_collide_hold_hand(int h, const float p[3], const float f[3], const float pa[3], const float sh[3], float reach, float op[3], float of[3],
+bool vr_collide_hold_hand(int h, const float p[3], const float f[3], const float pa[3], const float sh[3], float reach, float rmin, float op[3], float of[3],
                           float opa[3]) {
     if (!g_on || h < 0 || h > 1) return false;
     pthread_mutex_lock(&g_lock);
     g_pc[h] = at3(p), g_rc[h] = m3_frame(at3(f), at3(pa)), g_pc_present[h] = vr_present_count;
-    g_shd[h] = at3(sh), g_reach[h] = reach;
+    g_shd[h] = at3(sh), g_reach[h] = reach, g_rmin[h] = rmin;
     Hold *H = &g_hold;
     bool held = g_grab && H->state == HOLD_ON && (H->hands >> h & 1);
     if (held) {
@@ -2742,6 +3080,17 @@ void vr_collide_frame(uint64_t present) {
              "other bodies stepped meanwhile %d (inside it %d, within 4 m %d)\n", g_pstep_n, g_pstep_push, g_pstep_t * 1e6 / g_log, g_pstep_overlap,
              g_pstep_nested, g_pstep_near);
     g_pstep_n = g_pstep_push = g_pstep_overlap = g_pstep_nested = g_pstep_near = 0, g_pstep_t = 0;
+    if (g_n_react) VLOG("react: %d bodies' joints asked (%.1f us a frame), %d bodies bent; %s\n", g_n_react, g_t_react * 1e6 / g_log, g_n_bent,
+                        g_npcap ? "the player's shape known" : "no player shape");
+    for (int i = 0; i < NBODY; i++) {
+        const Bends *B = &g_bend[i];
+        if (!BUSY(B)) continue;
+        char buf[400];
+        int k = 0;
+        for (int j = 0; j < B->nb && k < 360; j++) k += snprintf(buf + k, sizeof buf - k, " %d:%.0f", B->b[j].bone, len(B->b[j].th) * 57.29578f);
+        VLOG("react: skeleton %llx turned (joint:degrees)%s\n", (unsigned long long)B->sk, buf);
+    }
+    g_t_react = 0, g_n_react = g_n_bent = 0;
     g_t_rec = g_t_push = g_game_max = g_hold_cost = 0, g_n_rec = g_n_calls = 0, g_nearest = 99;
     pthread_mutex_unlock(&g_lock);
     for (int h = 0; h < 2; h++) {
@@ -2765,6 +3114,7 @@ void vr_collide_install(uint64_t title_id, const int *human_slots) {
     if ((e = getenv("LEGENDSVR_COLLIDE_LOG"))) g_log = atoi(e) > 0 ? atoi(e) : 0;
     g_holdtest = !(e = getenv("LEGENDSVR_HOLD")) || atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_HOLD_GRAB"))) g_grab = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_REACT"))) g_react = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_HOLD_LOG"))) g_holdlog = atoi(e);
     g_wait_hash = vr_fnv64("wait_int", 8);
     if ((e = getenv("LEGENDSVR_PERSONAL_SPACE"))) g_personal = strcmp(e, "game") != 0;

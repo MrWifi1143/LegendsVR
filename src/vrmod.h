@@ -290,8 +290,8 @@ bool vr_collide_contact(int h, VrContact *out);
 // holding (collide.c): each hand's grip point (the palm's middle) and turn (fingers, palm; world) as its controller puts it -
 // a hand holding a body is drawn where this says instead (true); the drawn grip point after (the gap check); the held body's
 // palette made from its bones turned and moved onto the hands (true: out has them); the grabbed shape's radius (the fingers)
-bool vr_collide_hold_hand(int h, const float p[3], const float f[3], const float pa[3], const float sh[3], float reach, float op[3], float of[3],
-                          float opa[3]);  // (sh, reach: the arm's shoulder (world) and how far the grip point goes from it; 0 no arm)
+bool vr_collide_hold_hand(int h, const float p[3], const float f[3], const float pa[3], const float sh[3], float reach, float rmin, float op[3], float of[3],
+                          float opa[3]);  // (sh, reach, rmin: the arm's shoulder (world), the most and least the grip point goes from it; 0 no arm)
 void vr_collide_hand_drawn(int h, const float p[3]);
 bool vr_collide_held(uint64_t sk);
 bool vr_collide_held_palette(uint64_t sk, int n, const float *bones, const float *wm, float *out);
@@ -329,6 +329,14 @@ int vr_world_arm_planes(int arm, float (*p)[3], float (*n)[3], int max);
 // times wider along e (a torso)
 typedef struct { float a[3], b[3], e[3], r, k; uint64_t sk; } VrCapsule;
 int vr_collide_caps_near(const float c[3], float rad, VrCapsule *out, int max);
+int vr_collide_caps_hand(const float c[3], float rad, VrCapsule *out, int max);  // (... the held one's too, as drawn: the fingers)
+// the surface under a hand resting on the world or anchored to it (world.c, sampled once at rest): points and normals, world
+int vr_world_hand_surface(int h, float (*p)[3], float (*n)[3], int max);
+// bodies yield (collide.c): the player's shape (body.c: head, neck, chest, pelvis, arms - world capsules, each pose); a body
+// whose palette collide.c makes (held, or joints turned away from the player): vr_collide_palette's out has its bones
+void vr_collide_player_shape(const VrCapsule *c, int n);
+bool vr_collide_shaped(uint64_t sk);
+bool vr_collide_palette(uint64_t sk, int n, const float *bones, const int16_t *par, const float *wm, float *out);
 // shoving (collide.c): an arm (body.c: as you hold it) into a body - that body pushed; the player's body pushed back by a
 // heavy one it leans on (camera.c's body hook, before the player's step: its place +0x90)
 void vr_collide_arm_push(int arm, uint64_t sk, const float n[3], float depth);

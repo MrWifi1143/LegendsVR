@@ -678,6 +678,12 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (g_first && sweep_at(present, &pi, &vi, &off)) {
             sp = &g_sw.p[pi], sview = g_sw.view[vi < 0 ? 0 : vi], sw_head = view_origin(), sw_pi = pi, sw_off = off;
             tlo[0] = sp->lean[0], tlo[1] = -sp->crouch, tlo[2] = -sp->lean[1];
+            if (sp->move > 0 && pi > 0 && off < sp->move) {  // (m=: the head glides from the pose before too - a real head moves, it doesn't jump)
+                const SweepPose *pp = &g_sw.p[pi - 1];
+                float u = (float)off / (float)sp->move;
+                tlo[0] = pp->lean[0] + (tlo[0] - pp->lean[0]) * u, tlo[1] = -pp->crouch + (tlo[1] + pp->crouch) * u;
+                tlo[2] = -pp->lean[1] + (tlo[2] + pp->lean[1]) * u;
+            }
             float e[3] = {sp->yaw, sp->pitch, sp->roll};
             euler_q(e, s.pose.q);
             s.pose.p[0] = sw_head.x + tlo[0], s.pose.p[1] = sw_head.y + tlo[1], s.pose.p[2] = sw_head.z + tlo[2];

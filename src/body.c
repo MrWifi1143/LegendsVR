@@ -601,15 +601,15 @@ static bool g_holding[2];
 static V3 dir_world(const float *wm, V3 d) { return norm(add(add(mul(at3(wm), d.x), mul(at3(wm + 4), d.y)), mul(at3(wm + 8), d.z))); }
 // (the arm's reach - its shoulder S, the most the wrist goes from it, rmax; 0: none - the hand's grip point handed over as far as
 // the arm reaches: a body held past it is held where the hand can be drawn)
-static bool hold_override(int h, const float *wm, V3 *wrist, V3 *fingers, V3 *palm, float bl, V3 S, float rmax) {
+static bool hold_override(int h, const float *wm, V3 *wrist, V3 *fingers, V3 *palm, float bl, V3 S, float rmax, float rmin) {
     V3 w0 = *wrist, sw = sub(w0, S);
     if (rmax > 0 && len(sw) > rmax) w0 = add(S, mul(norm(sw), rmax));
     V3 gp = add(w0, add(mul(*fingers, g_hand_lp * bl), mul(*palm, g_hand_tp * bl)));
     V3 P = to_world(wm, gp), F = dir_world(wm, *fingers), A = dir_world(wm, *palm), Sw = to_world(wm, S);
     float p[3] = {P.x, P.y, P.z}, f[3] = {F.x, F.y, F.z}, a[3] = {A.x, A.y, A.z}, sw3[3] = {Sw.x, Sw.y, Sw.z}, op[3], of[3], oa[3];
     // (the grip point's reach: the wrist's, less a little for the hand's turn moving it)
-    float gr = rmax > 0 ? fmaxf(rmax - 0.1f * bl, 0.5f * rmax) * len(at3(wm)) : 0;
-    if (!vr_collide_hold_hand(h, p, f, a, sw3, gr, op, of, oa)) return false;
+    float gr = rmax > 0 ? fmaxf(rmax - 0.1f * bl, 0.5f * rmax) * len(at3(wm)) : 0, gn = rmax > 0 ? (rmin + 0.25f * bl) * len(at3(wm)) : 0;
+    if (!vr_collide_hold_hand(h, p, f, a, sw3, gr, gn, op, of, oa)) return false;
     *fingers = dir_model(wm, at3(of)), *palm = dir_model(wm, at3(oa));
     *wrist = sub(sub(to_model(wm, at3(op)), mul(*fingers, g_hand_lp * bl)), mul(*palm, g_hand_tp * bl));
     sw = sub(*wrist, S);
@@ -1594,8 +1594,10 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
             {
                 int hs0 = bone_at(ps, S_ARM_01 + h);
                 float ra = hs0 >= 0 && he0 >= 0 ? len(sub(bind_pos(ps, he0), bind_pos(ps, hs0))) : 0, rb = hb0 >= 0 && he0 >= 0 ? len(sub(bind_pos(ps, hb0), bind_pos(ps, he0))) : 0;
+                // (the least: the arm folded as far as arm_ik folds it, 145 degrees)
+                float rmn = sqrtf(fmaxf(ra * ra + rb * rb + 2 * ra * rb * cosf(145.0f * 3.14159265f / 180.0f), 0));
                 g_holding[h] = hb0 >= 0 && he0 >= 0 && hold_override(h, wm, &wrist, &fingers, &palm, rb, hs0 >= 0 ? bpos(ps, hs0) : wrist,
-                                                                     hs0 >= 0 ? (ra + rb) * 0.95f : 0);
+                                                                     hs0 >= 0 ? (ra + rb) * 0.95f : 0, rmn);
             }
             {   // (LEGENDSVR_ARM_LOG=<presents>: the arms' IK time - the swivel against the world and bodies in it)
                 static int alog = -1;
@@ -1866,7 +1868,7 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
         }
         // the bind pose's hand: pointing on from the forearm, its palm (forearm x forward) x side - turned as held
         V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
-        g_holding[h] = hold_override(h, wm, &wrist, &fingers, &palm, len(sub(bind_pos(ps, bh), bind_pos(ps, be))), wrist, 0);  // (holding: on the body)
+        g_holding[h] = hold_override(h, wm, &wrist, &fingers, &palm, len(sub(bind_pos(ps, bh), bind_pos(ps, be))), wrist, 0, 0);  // (holding: on the body)
         g_pose_wm = wm;
         wrist = hand_out(h, wrist, fingers, len(sub(bind_pos(ps, bh), bind_pos(ps, be))));  // (into someone else: out to their surface)
         M3 hand = m3_frames(bf, bp, fingers, palm);
@@ -2345,6 +2347,54 @@ static uint32_t skel_sig(const int16_t *par, int n) {
     return h;
 }
 
+// The player's shape for the bodies near to yield to (collide.c): the pelvis, chest, neck and head - as posed (the arms'
+// body) or as the game has them (just the hands: the rest is folded away) - and, posed, the upper arms and forearms; capsules
+// as wide as a person's of that shoulder width (the same shares collide.c gives people); world
+static void player_shape(const Pose *ps, const float *game, const float *wm, const VrBody *vb) {
+    static uint64_t done;
+    if (done == vr_present_count) return;
+    done = vr_present_count;
+    const float *B = g_mode == BODY_ARMS ? ps->b : game;
+#define BP(i) to_world(wm, at3(B + (i) * 16 + 12))
+    int hd = bone_at(ps, S_HEAD), nk = bone_at(ps, S_NECK), sp = bone_at(ps, S_SPINE), wa = leg_at(ps, G_WAIST);
+    int a1 = bone_at(ps, S_ARM_01), a1r = bone_at(ps, S_ARM_01 + 1);
+    if (hd < 0 || nk < 0 || sp < 0 || a1 < 0 || a1r < 0) return;
+    float hs = 0.5f * len(sub(BP(a1), BP(a1r)));
+    if (hs < 0.05f) return;
+    VrCapsule cp[14];
+    int n = 0;
+#define CAP(p, q, rr) do { V3 P_ = (p), Q_ = (q); cp[n] = (VrCapsule){{P_.x, P_.y, P_.z}, {Q_.x, Q_.y, Q_.z}, {1, 0, 0}, (rr), 1, 0}; n++; } while (0)
+    V3 H = BP(hd), N = BP(nk), S = BP(sp), up = norm(sub(H, N));
+    if (wa >= 0) CAP(BP(wa), S, 0.62f * hs);
+    CAP(S, sub(N, mul(up, 0.2f * hs)), 0.68f * hs);
+    CAP(N, H, 0.32f * hs);
+    CAP(add(H, mul(up, 0.25f * hs)), add(H, mul(up, 0.45f * hs)), 0.55f * hs);
+    cp[n - 1].sk = 4;  // (the head)
+    if (vb->valid) {  // (the eyes: where the headset is drawn from)
+        CAP(add(H, mul(up, 0.35f * hs)), at3(vb->head), 0.35f * hs);
+        cp[n - 1].sk = 2;
+    }
+    if (vb->valid && dot(at3(vb->head_fwd), at3(vb->head_fwd)) > 0.5f) {  // (the camera's sphere: 9 cm, its middle 4 cm ahead of the eyes - the
+        // near plane (3 cm) never reaches past it; bodies keep their mesh off it: their joints turn, a held one moves, others are pushed)
+        float mw = len(at3(wm));  // (meters to world: the player's own model is in meters)
+        V3 C = add(at3(vb->head), mul(norm(at3(vb->head_fwd)), 0.04f * mw));
+        CAP(C, C, 0.09f * mw);
+        cp[n - 1].sk = 3;
+    }
+    if (g_mode == BODY_ARMS)
+        for (int h = 0; h < 2; h++) {
+            int u = bone_at(ps, S_ARM_01 + h), e = bone_at(ps, S_ARM_02 + h), w = bone_at(ps, S_HAND + h);
+            if (u < 0 || e < 0 || w < 0) continue;
+            CAP(BP(u), BP(e), 0.26f * hs);
+            cp[n - 1].sk = 10 + (uint64_t)h;
+            CAP(BP(e), BP(w), 0.21f * hs);
+            cp[n - 1].sk = 10 + (uint64_t)h;
+        }
+#undef CAP
+#undef BP
+    vr_collide_player_shape(cp, n);
+}
+
 static int palette_maker(struct Cpu *c, uint64_t addr) {
     uint64_t sk = t_skel, body = vr_player_body();
     if (vr_event_active()) return 0;  // (an event on the virtual screen: the player as the game draws it)
@@ -2381,11 +2431,11 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
             // (someone else: collide.c keeps those near the player - the hands stop at them)
             if (g_mode == BODY_GAME) return 0;
             const float *gb = (const float *)(uintptr_t)XREG(c, 2);
-            if (vr_collide_held(sk)) {  // (held: drawn on the hands - its bones turned and moved onto them)
+            if (vr_collide_shaped(sk)) {  // (held: drawn on the hands - its bones turned and moved onto them; joints turned away from you)
                 static pthread_mutex_t hl = PTHREAD_MUTEX_INITIALIZER;
                 static float hb[MAXB * 16];
                 pthread_mutex_lock(&hl);
-                bool moved = vr_collide_held_palette(sk, n, gb, wm, hb);
+                bool moved = vr_collide_palette(sk, n, gb, par, wm, hb);
                 vr_collide_record(sk, t_owner, n, moved ? hb : gb, par, (const float *)(uintptr_t)XREG(c, 1), (const int16_t *)(uintptr_t)XREG(c, 3),
                                   wm, vr_present_count);
                 if (moved) {
@@ -2490,6 +2540,7 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
         posed[0] = posed[1] = g_ik && vb.valid && bone_at(&ps, S_HEAD) >= 0;
     }
     socket_update(&ps, wm, &vb, posed);
+    if (vb.first) player_shape(&ps, (const float *)(uintptr_t)XREG(c, 2), wm, &vb);
     uint64_t game = XREG(c, 2);
     XREG(c, 2) = (uint64_t)(uintptr_t)bones;  // (the palette made from the posed copy)
     vr_api->call_original(c, addr);
