@@ -287,6 +287,15 @@ void vr_collide_record(uint64_t sk, uint64_t skinning, int n, const float *bones
                        const int16_t *slots, const float *wm, uint64_t present);
 bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, float shift[3]);
 bool vr_collide_contact(int h, VrContact *out);
+// holding (collide.c): each hand's grip point (the palm's middle) and turn (fingers, palm; world) as its controller puts it -
+// a hand holding a body is drawn where this says instead (true); the drawn grip point after (the gap check); the held body's
+// palette made from its bones turned and moved onto the hands (true: out has them); the grabbed shape's radius (the fingers)
+bool vr_collide_hold_hand(int h, const float p[3], const float f[3], const float pa[3], const float sh[3], float reach, float op[3], float of[3],
+                          float opa[3]);  // (sh, reach: the arm's shoulder (world) and how far the grip point goes from it; 0 no arm)
+void vr_collide_hand_drawn(int h, const float p[3]);
+bool vr_collide_held(uint64_t sk);
+bool vr_collide_held_palette(uint64_t sk, int n, const float *bones, const float *wm, float *out);
+float vr_collide_hold_wrap(int h);
 bool vr_collide_aim(float mid[3], float half[3]);  // (tests - the pose sweep's at=: the nearest Pokemon's middle and half size, world)
 void vr_collide_frame(uint64_t present);
 void vr_collide_game(struct Cpu *c);  // (camera.c, a game thread: petting / punching reactions run)

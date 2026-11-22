@@ -87,6 +87,60 @@ static V3 at3(const float *f) { return v3(f[0], f[1], f[2]); }
 static V3 xform(const float *m, V3 p) {  // (a 4x4 column-major matrix on a point)
     return add(at3(m + 12), add(mul(at3(m), p.x), add(mul(at3(m + 4), p.y), mul(at3(m + 8), p.z))));
 }
+// rotations: 3x3, columns (a frame's axes in the world)
+typedef struct { V3 c[3]; } M3;
+static V3 mv(const M3 *m, V3 v) { return add(add(mul(m->c[0], v.x), mul(m->c[1], v.y)), mul(m->c[2], v.z)); }
+static V3 mtv(const M3 *m, V3 v) { return v3(dot(m->c[0], v), dot(m->c[1], v), dot(m->c[2], v)); }  // (the transpose's)
+static M3 mm(const M3 *a, const M3 *b) { M3 r; for (int i = 0; i < 3; i++) r.c[i] = mv(a, b->c[i]); return r; }
+static M3 mt(const M3 *m) {
+    M3 r = {{v3(m->c[0].x, m->c[1].x, m->c[2].x), v3(m->c[0].y, m->c[1].y, m->c[2].y), v3(m->c[0].z, m->c[1].z, m->c[2].z)}};
+    return r;
+}
+static M3 m3_id(void) { M3 r = {{v3(1, 0, 0), v3(0, 1, 0), v3(0, 0, 1)}}; return r; }
+static M3 m3_axis(V3 ax, float a) {  // (about a unit axis)
+    float c = cosf(a), s = sinf(a), t = 1 - c;
+    M3 r = {{v3(t * ax.x * ax.x + c, t * ax.x * ax.y + s * ax.z, t * ax.x * ax.z - s * ax.y),
+             v3(t * ax.x * ax.y - s * ax.z, t * ax.y * ax.y + c, t * ax.y * ax.z + s * ax.x),
+             v3(t * ax.x * ax.z + s * ax.y, t * ax.y * ax.z - s * ax.x, t * ax.z * ax.z + c)}};
+    return r;
+}
+static M3 m3_rotv(V3 w) { float a = len(w); return a > 1e-7f ? m3_axis(mul(w, 1.0f / a), a) : m3_id(); }  // (a rotation vector's)
+static V3 m3_log(const M3 *m) {  // (its rotation vector)
+    float tr = m->c[0].x + m->c[1].y + m->c[2].z, ca = fminf(fmaxf((tr - 1) * 0.5f, -1), 1), a = acosf(ca);
+    V3 v = v3(m->c[1].z - m->c[2].y, m->c[2].x - m->c[0].z, m->c[0].y - m->c[1].x);
+    if (a < 1e-4f) return mul(v, 0.5f);
+    if (a > 3.14f) {  // (near a half turn: the axis from the diagonal)
+        V3 d = v3(sqrtf(fmaxf((m->c[0].x + 1) * 0.5f, 0)), sqrtf(fmaxf((m->c[1].y + 1) * 0.5f, 0)), sqrtf(fmaxf((m->c[2].z + 1) * 0.5f, 0)));
+        if (m->c[1].x < 0) d.y = -d.y;
+        if (m->c[2].x < 0) d.z = -d.z;
+        return mul(norm(d), a);
+    }
+    return mul(v, a / (2 * sinf(a)));
+}
+static M3 m3_between(V3 a, V3 b, float maxa) {  // (the least turn taking direction a to b - at most maxa)
+    V3 ax = cross(a, b);
+    float s = len(ax), c = dot(a, b), ang = atan2f(s, c);
+    if (s < 1e-6f) return m3_id();
+    return m3_axis(mul(ax, 1.0f / s), fminf(ang, maxa));
+}
+static M3 m3_frame(V3 f, V3 p) {  // (a hand's: fingers, palm, their cross - kept square)
+    f = norm(f);
+    p = norm(sub(p, mul(f, dot(p, f))));
+    M3 r = {{f, p, cross(f, p)}};
+    return r;
+}
+static M3 m3_of(const float *m) {  // (a 4x4's rotation, its scale taken out)
+    M3 r = {{norm(at3(m)), norm(at3(m + 4)), norm(at3(m + 8))}};
+    r.c[1] = norm(sub(r.c[1], mul(r.c[0], dot(r.c[1], r.c[0]))));
+    r.c[2] = cross(r.c[0], r.c[1]);
+    return r;
+}
+static V3 xinv(const float *m, V3 p) {  // (a 4x4's inverse on a point: any 3x3, by its adjugate)
+    V3 a = at3(m), b = at3(m + 4), c = at3(m + 8), d = sub(p, at3(m + 12));
+    float det = dot(a, cross(b, c));
+    if (fabsf(det) < 1e-12f) return v3(0, 0, 0);
+    return mul(v3(dot(d, cross(b, c)), dot(d, cross(c, a)), dot(d, cross(a, b))), 1.0f / det);
+}
 static double now_s(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -193,6 +247,8 @@ typedef struct {
     uint64_t pres_tried;   // (the present they were last looked for)
 } Body;
 static Body g_bodies[NBODY];
+static float g_bm[NBODY][MAXB * 16], g_bwm[NBODY][16];  // (each body's bones (model space) and world matrix as last recorded: a grab's joint)
+static int g_bn[NBODY];
 static volatile uint64_t g_held_sk;  // (the body held in the hands (picking up, below): kept however close it comes)
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile float g_player[3];
@@ -662,6 +718,8 @@ void vr_collide_record(uint64_t sk, uint64_t owner, int n, const float *bones, c
     if (fresh) bi = body_slot(sk, present), memset(&g_bodies[bi], 0, sizeof g_bodies[bi]);
     Body *b = &g_bodies[bi];
     b->sk = sk, b->present = present, b->info = ii, b->root = root, b->scale = sc, b->ncap = 0;
+    if (in->kind != K_HUMAN) memcpy(g_bm[bi], bones, (size_t)n * 64), memcpy(g_bwm[bi], wm, 64), g_bn[bi] = n;
+    else g_bn[bi] = 0;
     b->fwd = norm(v3(wm[8], 0, wm[10]));
     if (owner && owner != b->checked) b->owner = owner, owner_read(b, in);
     if (b->name[0] && !strcmp(b->name, "Player")) { b->sk = 0; pthread_mutex_unlock(&g_lock); return; }
@@ -886,6 +944,32 @@ typedef struct {
     bool pres_done;
     uint8_t ctrl_was;
     double game_t, resolve_t0;
+    // the grab: each holding hand's point on the body - a point of one of its joints (gj: the bone, gl: the point in its frame) -
+    // and the hand's turn against the body's; the body drawn so those points are where the hands are, the hands drawn on them
+    int gj[2];
+    V3 gl[2], gm[2];        // (gm: that point in the model's space, its joint as last posed)
+    M3 ql[2], rrel[2];      // (ql: the drawn hand's turn against the controller's - its palm onto the surface; rrel: the body's against that hand)
+    float gr[2];            // (the grabbed shape's radius there, world units: the fingers wrap it)
+    V3 ga[2];               // (... its axis, in the body's frame as taken)
+    M3 rb, rb0;             // (the body's turn (its model's axes in the world) - the spring's - and as taken)
+    V3 w;                   // (... its spin: the spring's velocity, a rotation vector a second)
+    V3 lineb;               // (both hands: from the left grab point to the right one, model space)
+    M3 rc0[2];              // (... each controller's turn as taken: their turn about that line tips the body forward / back)
+    float s;                // (world units per model unit)
+    V3 hx[2];               // (each holding hand where it's drawn: its grip point - on the body)
+    M3 hr[2];               // (... its turn: fingers, palm, their cross)
+    V3 root, root_drawn;    // (the body's model origin where it's to be drawn; where its palette last put it)
+    float lead;             // (the time between the spring's steps (a present): the mover leads by it)
+    uint64_t solved;        // (the present the spring was stepped for)
+    M3 rel_rb;              // (let go: the body's turn then - the game's own taken back over a moment)
+    double rel_t;
+    V3 rel_p, rel_gp, rel_o;  // (... the grab point (their middle) drawn then (world), in the model's space; how far it was drawn from the
+    bool rel_init;            // game's pose's (the first palette after: the turn and that undone together - no jump)
+    float res_d, res_a, res_dmax, res_amax;  // (the palette's change from the game's pose: how far its root was moved (world), how far turned
+                                             // (degrees) - each present / the most since the last log)
+    V3 rg[2];               // (the gap check: the grab points as the body was last drawn, and the drawn hands' grip points - each present)
+    uint64_t rg_present, dh_present[2], gap_said[2];
+    V3 dh[2];
 } Hold;
 static Hold g_hold;
 static volatile float g_grip[2];
@@ -896,6 +980,16 @@ static volatile bool g_hold_can;
 static V3 g_hp[2];                    // (each hand's middle, world, as last posed)
 static double g_hp_t[2];
 static int g_holdtest = -1;           // (LEGENDSVR_HOLD=0: no picking up - a test's A/B)
+static bool g_grab = true;            // (LEGENDSVR_HOLD_GRAB=0: held by the old relation - the root kept where it was from the hands,
+                                      // turned only with the view, the hands shifted by the body's lag - a test's A/B)
+static int g_holdlog;                 // (LEGENDSVR_HOLD_LOG=1: each present's gap between a holding hand and its grab point)
+static V3 g_pc[2];                    // (each hand's grip point where its controller puts it, world; its turn - body.c, each pose)
+static M3 g_rc[2];
+static uint64_t g_pc_present[2];
+static V3 g_shd[2];                    // (each arm's reach: its shoulder (world), how far its grip point goes from it - 0: no arm (just the hands))
+static float g_reach[2];
+static V3 g_dp[2];                    // (... and as it was drawn: on the surface it touches - a squeeze's grab is the body's point nearest it)
+static uint64_t g_dp_present[2];
 static V3 roty(V3 v, float a) { float c = cosf(a), s = sinf(a); return v3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z); }
 
 void vr_collide_input(const float grip[2], float yaw, bool can) {
@@ -973,7 +1067,10 @@ static void spring(V3 *x, V3 *v, V3 T, float w, float dt) {
     *x = add(T, mul(add(y, mul(k, dt)), e));
     *v = mul(sub(*v, mul(k, w * dt)), e);
 }
-static void hold_target(Hold *H) {
+static void hold_vel(Hold *H, double now) {  // (its velocity the last few presents: a toss)
+    H->vk = (H->vk + 1) % 8, H->vh[H->vk] = H->v, H->vt[H->vk] = now;
+}
+static void hold_target(Hold *H) {  // (LEGENDSVR_HOLD_GRAB=0: the old relation - its root at its place from the hands, the view's yaw)
     V3 a = H->hands == 3 ? mul(add(g_hp[0], g_hp[1]), 0.5f) : g_hp[H->hands == 2];
     float yaw = g_pyaw;
     V3 t = add(a, roty(H->off, yaw)), f = roty(H->face, yaw), want = t;
@@ -985,11 +1082,145 @@ static void hold_target(Hold *H) {
         float dt = H->sp_t > 0 ? (float)fmin(now - H->sp_t, 0.05) : 0;
         H->sp_t = now, H->sp_present = vr_present_count;
         if (dt > 0) spring(&H->x, &H->v, sub(t, v3(0, H->sag, 0)), H->omega, dt);
-        H->vk = (H->vk + 1) % 8, H->vh[H->vk] = H->v, H->vt[H->vk] = now;
+        hold_vel(H, now);
         if (H->x.y < ground) H->x.y = ground, H->v.y = fmaxf(H->v.y, 0);
     }
     H->dv = sub(H->x, want), H->dy = H->dv.y;
+    H->root = H->x;
     H->tgt[0] = H->x.x, H->tgt[1] = H->x.y, H->tgt[2] = H->x.z, H->fwd[0] = f.x, H->fwd[1] = 0, H->fwd[2] = f.z;
+}
+// The hold by its grab points (g_lock held; once a present - whichever of the player's pose (body.c) and the held body's own
+// palette (vr_collide_held_palette) comes first steps it, both draw from it): where the controllers want the grab points -
+// one hand: its grab point at the hand's grip point, the body turned as the hand is (rrel: the turn between them as taken);
+// both: their middle between the hands' grip points, the line between them turned to the hands' line (tipped 35 degrees at
+// most), upright otherwise - its root under the lift its weight allows and over its ground; then the spring (the place of
+// the grab point / their middle, and the turn: the same rate) after it. The drawn hands go on the body's grab points.
+#define TILT_MAX 0.61f  // (sin 37.5: both hands - their line tipped at most this)
+static void hold_solve(Hold *H) {
+    if (H->solved == vr_present_count) return;
+    double now = now_s();
+    float dt = H->sp_t > 0 ? (float)fmin(now - H->sp_t, 0.05) : 0;
+    H->sp_t = now, H->solved = H->sp_present = vr_present_count;
+    bool two = H->hands == 3;
+    int h1 = two ? 0 : H->hands == 2;
+    V3 T, gmid = two ? mul(add(H->gm[0], H->gm[1]), 0.5f) : H->gm[h1];
+    M3 Rd;
+    if (!two) {
+        M3 a = mm(&g_rc[h1], &H->ql[h1]);
+        T = g_pc[h1], Rd = mm(&a, &H->rrel[h1]);
+    } else {
+        T = mul(add(g_pc[0], g_pc[1]), 0.5f);
+        V3 u = sub(g_pc[1], g_pc[0]), hu = v3(u.x, 0, u.z);
+        u = norm(u);
+        if (fabsf(u.y) > TILT_MAX && len(hu) > 1e-4f) u = add(mul(norm(hu), sqrtf(1 - TILT_MAX * TILT_MAX)), v3(0, u.y > 0 ? TILT_MAX : -TILT_MAX, 0));
+        V3 u0 = mv(&H->rb0, H->lineb);
+        M3 b = m3_between(u0, u, 3.2f);
+        Rd = mm(&b, &H->rb0);
+        // (pitched as the hands turn about their line - the mean of the two, 25 degrees at most: it stays upright-ish)
+        float tw = 0;
+        for (int k = 0; k < 2; k++) {
+            M3 r0t = mt(&H->rc0[k]), rk = mm(&g_rc[k], &r0t);
+            V3 v0 = norm(cross(u, cross(H->rc0[k].c[0], u)));
+            if (len(cross(H->rc0[k].c[0], u)) < 0.2f) v0 = norm(cross(u, cross(H->rc0[k].c[1], u)));
+            V3 v1 = mv(&rk, v0);
+            v1 = sub(v1, mul(u, dot(v1, u)));
+            tw += 0.5f * atan2f(dot(cross(v0, v1), u), dot(v0, v1));
+        }
+        tw = fminf(fmaxf(tw, -25.0f * 3.14159265f / 180.0f), 25.0f * 3.14159265f / 180.0f);
+        M3 tr = m3_axis(u, tw);
+        Rd = mm(&tr, &Rd);
+    }
+    // (where its root would be: over its ground (its lowest point - a body turned in the hand reaches under its root), under
+    // its lift; and its grab points where the arms reach - a body the hands can't be drawn on is pulled in to them)
+    float ground = hold_ground(H), low = 0;
+    for (int i = 0; i < NBODY; i++)
+        if (g_bodies[i].sk == H->sk && vr_present_count - g_bodies[i].present < 4) low = fminf(g_bodies[i].lo.y - H->root_drawn.y, 0);
+    V3 want = T;
+    for (int it = 0; it < 3; it++) {
+        V3 rt = sub(T, mul(mv(&Rd, gmid), H->s)), pull = v3(0, 0, 0);
+        int np = 0;
+        for (int k = 0; k < 2; k++) {
+            if (!(H->hands >> k & 1) || g_reach[k] <= 0) continue;
+            V3 g = add(rt, mul(mv(&Rd, H->gm[k]), H->s)), d = sub(g, g_shd[k]);
+            float l = len(d);
+            if (l > g_reach[k]) pull = add(pull, mul(d, (g_reach[k] - l) / l)), np++;
+        }
+        if (np) T = add(T, mul(pull, 1.0f / (float)np));
+        {   // (never into the player: where it's held kept its thickness there and a chest's half depth off the chest - the
+            // shoulders' middle - across)
+            V3 ch = g_reach[0] > 0 && g_reach[1] > 0 ? mul(add(g_shd[0], g_shd[1]), 0.5f) : v3(g_player[0], g_player[1], g_player[2]);
+            V3 d = v3(T.x - ch.x, 0, T.z - ch.z);
+            float gr = H->hands == 3 ? 0.5f * (H->gr[0] + H->gr[1]) : H->gr[H->hands == 2];
+            float l = len(d), m = fminf(gr, H->rad) + 0.12f;  // (its trunk's thickness there, where it's held)
+            if (l < m) {
+                if (l < 1e-3f) d = v3(sinf(g_pyaw), 0, cosf(g_pyaw)), l = 1;  // (right in it: ahead)
+                T = add(T, mul(d, (m - l) / l));
+            }
+        }
+        rt = sub(T, mul(mv(&Rd, gmid), H->s));
+        if (rt.y + low < ground) T.y += ground - rt.y - low;
+        if (H->lift >= 0 && rt.y > ground + H->lift) T.y -= rt.y - (ground + H->lift);
+        if (!np) break;
+    }
+    if (dt > 0) {
+        H->lead = dt;
+        spring(&H->x, &H->v, sub(T, v3(0, H->sag, 0)), H->omega, dt);
+        M3 Rdt = mt(&Rd), e = mm(&H->rb, &Rdt);
+        V3 y = m3_log(&e);
+        spring(&y, &H->w, v3(0, 0, 0), H->omega, dt);
+        M3 ry = m3_rotv(y);
+        H->rb = mm(&ry, &Rd);
+    }
+    hold_vel(H, now);
+    V3 root = sub(H->x, mul(mv(&H->rb, gmid), H->s));
+    if (root.y + low < ground) H->x.y += ground - root.y - low, root.y = ground - low, H->v.y = fmaxf(H->v.y, 0);
+    H->root = root;
+    for (int k = 0; k < 2; k++) {
+        if (!(H->hands >> k & 1)) continue;
+        H->hx[k] = add(root, mul(mv(&H->rb, H->gm[k]), H->s));
+        M3 rt2 = mt(&H->rrel[k]);
+        H->hr[k] = mm(&H->rb, &rt2);
+    }
+    H->dv = sub(H->x, want), H->dy = H->dv.y;
+    V3 f = v3(H->rb.c[2].x, 0, H->rb.c[2].z);  // (its facing for the game: its model's forward, level)
+    H->tgt[0] = root.x, H->tgt[1] = root.y, H->tgt[2] = root.z;
+    if (len(f) > 0.2f) f = norm(f), H->fwd[0] = f.x, H->fwd[1] = 0, H->fwd[2] = f.z;
+}
+// a hand's grab on the body (taking hold; g_lock held): the point of its shapes' surface nearest the hand's grip point (the
+// palm's middle as the controller puts it), kept in that shape's joint's frame; the hand's turn so its palm faces into the
+// surface there (at most 100 degrees), and the body's turn against it
+static void grab_point(Hold *H, int k, const Body *pb, const Contact *c) {
+    int bi = (int)(pb - g_bodies);
+    const float *wm = g_bwm[bi], *bm = g_bm[bi];
+    int n = g_bn[bi];
+    // (where the hand touches it: the contact's point - the hand as you hold it, taken out to the surface; not the drawn hand,
+    // which an arm out of reach leaves short of it)
+    V3 P = c->on && c->sk == pb->sk ? c->point : vr_present_count - g_dp_present[k] < 4 ? g_dp[k] : g_pc[k], best = c->point, nrm = c->normal;
+    int bone = c->bone;
+    float bd = 1e9f, br = 0;
+    V3 bax = v3(0, 1, 0);
+    for (int i = 0; i < pb->ncap; i++) {
+        const Cap *cp = &pb->cap[i];
+        V3 ab = sub(cp->b, cp->a);
+        float L2 = dot(ab, ab), t = L2 > 1e-12f ? fminf(fmaxf(dot(sub(P, cp->a), ab) / L2, 0), 1) : 0;
+        V3 q = add(cp->a, mul(ab, t)), u = sub(P, q);
+        float l = len(u);
+        u = l > 1e-5f ? mul(u, 1.0f / l) : c->normal;
+        V3 sp = add(q, mul(u, cp->r));
+        float d = len(sub(P, sp));
+        if (d < bd && cp->bone >= 0 && cp->bone < n) bd = d, best = sp, nrm = u, bone = cp->bone, br = cp->r, bax = L2 > 1e-12f ? norm(ab) : u;
+    }
+    H->gj[k] = bone >= 0 && bone < n ? bone : 0;
+    V3 m = xinv(wm, best);
+    H->gm[k] = m, H->gl[k] = xinv(bm + H->gj[k] * 16, m), H->gr[k] = br, H->ga[k] = mtv(&H->rb0, bax);
+    M3 rc = vr_present_count - g_pc_present[k] < 4 ? g_rc[k] : m3_frame(v3(0, 0, -1), mul(nrm, -1));
+    M3 q = m3_between(rc.c[1], mul(nrm, -1.0f), 100.0f * 3.14159265f / 180.0f), rct = mt(&rc), a = mm(&q, &rc);
+    H->ql[k] = mm(&rct, &a);
+    M3 at = mt(&a);
+    H->rrel[k] = mm(&at, &H->rb0);
+    VLOG("hold: hand %d grabs bone %d at %.3f %.3f %.3f (normal %+.2f %+.2f %+.2f, the shape %.3f thick there, %.1f cm from the grip point; "
+         "the hand turned %.0f deg to lay its palm on it)\n", k, H->gj[k], best.x, best.y, best.z, nrm.x, nrm.y, nrm.z, br, bd * 100,
+         len(m3_log(&q)) * 57.29578f);
 }
 // One posed hand (vr_collide_hand, both locks held): a squeeze on a body takes hold of it - or doesn't, too heavy; holding,
 // letting go lowers it to the ground; the hands holding it shifted by what its weight / the ground keeps them from
@@ -1003,6 +1234,21 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
             V3 v = H->v;
             for (int k = 0; k < 8; k++) if (t - H->vt[k] < 0.12 && len(H->vh[k]) > len(v)) v = H->vh[k];
             float sp = len(v), cap = H->lift < 0 ? TOSS_SMALL : TOSS_MEDIUM;
+            if (g_grab) {  // (from here on its root: lowered or flying; its turn the game's again)
+                H->rel_gp = H->hands == 3 ? mul(add(H->gm[0], H->gm[1]), 0.5f) : H->gm[H->hands == 2];
+                H->rel_p = add(H->root, mul(mv(&H->rb, H->rel_gp), H->s));
+                // (the game's pose upright under the grab point - its root moved so: it turns upright about where it was held)
+                float yaw = atan2f(H->fwd[0], H->fwd[2]);
+                M3 ry = m3_axis(v3(0, 1, 0), yaw), r0 = m3_of(g_bwm[0]);
+                for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == H->sk) r0 = m3_of(g_bwm[i]);  // (its model's own axes, the yaw put on them)
+                V3 f0 = v3(r0.c[2].x, 0, r0.c[2].z);
+                if (len(f0) > 0.2f) { M3 b = m3_between(norm(f0), v3(sinf(yaw), 0, cosf(yaw)), 3.2f); ry = mm(&b, &r0); }
+                V3 up = sub(H->rel_p, mul(mv(&ry, H->rel_gp), H->s));
+                float g = hold_ground(H);
+                if (up.y < g) up.y = g;
+                H->root = up, H->tgt[0] = up.x, H->tgt[1] = up.y, H->tgt[2] = up.z, H->wprev = up;
+                H->x = H->root, H->rel_rb = H->rb, H->rel_t = t, H->rel_init = false;
+            }
             if (g_hold_can && sp > TOSS_MIN) {
                 if (sp > cap) v = mul(v, cap / sp);
                 if (v.y > TOSS_UP) v.y = TOSS_UP;
@@ -1015,7 +1261,9 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
             H->last = t;
             return;
         }
-        hold_target(H), H->last = t;
+        H->last = t;
+        if (g_grab) { hold_solve(H); *s = v3(0, 0, 0); return; }  // (the hand drawn on its grab point: body.c asked vr_collide_hold_hand)
+        hold_target(H);
         *s = add(*s, H->dv);  // (the hand where the body it holds is: its lag, its sag, its weight and the world)
         return;
     }
@@ -1074,7 +1322,24 @@ static void hold_hand(int h, const Contact *c, Body *pb, const float (*pts)[3], 
         V3 e = sub(pb->hi, pb->lo);
         H->rad = fminf(fmaxf(0.5f * fminf(e.x, e.z), 0.08f), 0.35f), H->hgt = fmaxf(e.y, 2 * H->rad);
     }
-    hold_target(H);
+    {   // the grab points (both ways: the old one measured by them too)
+        int bi = (int)(pb - g_bodies);
+        H->rb0 = H->rb = m3_of(g_bwm[bi]), H->w = v3(0, 0, 0), H->s = len(at3(g_bwm[bi])), H->rel_t = 0, H->solved = 0;
+        for (int k = 0; k < 2; k++) if (H->hands >> k & 1) grab_point(H, k, pb, &g_ct[k]), H->rc0[k] = g_rc[k];
+        if (both) {
+            H->lineb = sub(H->gm[1], H->gm[0]);
+            if (len(H->lineb) * H->s < 0.06f) {  // (both on one spot: its line from the hands' as they are)
+                VLOG("hold: both grab points %.1f cm apart - the line between the hands taken for theirs\n", len(H->lineb) * H->s * 100);
+                H->lineb = mtv(&H->rb0, sub(g_pc[1], g_pc[0]));
+            }
+            H->lineb = norm(H->lineb);
+            H->x = add(H->root0, mul(mv(&H->rb, mul(add(H->gm[0], H->gm[1]), 0.5f)), H->s));
+        } else H->x = add(H->root0, mul(mv(&H->rb, H->gm[h]), H->s));
+        if (!g_grab) H->x = pb->root;
+        H->root = pb->root;
+    }
+    if (g_grab) hold_solve(H);
+    else hold_target(H);
     H->state = HOLD_ON, g_held_sk = H->sk;
     vr_haptic(h, 0.45f, 0.1f);
     if (both) vr_haptic(o, 0.45f, 0.1f);
@@ -1398,6 +1663,137 @@ bool vr_collide_contact(int h, VrContact *out) {
     }
     pthread_mutex_unlock(&g_ct_lock);
     return ok;
+}
+
+// ---- holding: the hands drawn on the body, the body drawn on the hands
+// body.c, each posed hand (before it's placed): its grip point (the palm's middle, world) and turn (fingers, palm) as the
+// controller puts it - kept (a squeeze's grab point is the body's surface nearest it); a hand holding the body: where to
+// draw it instead (true) - on its grab point, turned with the body
+bool vr_collide_hold_hand(int h, const float p[3], const float f[3], const float pa[3], const float sh[3], float reach, float op[3], float of[3],
+                          float opa[3]) {
+    if (!g_on || h < 0 || h > 1) return false;
+    pthread_mutex_lock(&g_lock);
+    g_pc[h] = at3(p), g_rc[h] = m3_frame(at3(f), at3(pa)), g_pc_present[h] = vr_present_count;
+    g_shd[h] = at3(sh), g_reach[h] = reach;
+    Hold *H = &g_hold;
+    bool held = g_grab && H->state == HOLD_ON && (H->hands >> h & 1);
+    if (held) {
+        hold_solve(H);
+        V3 x = H->hx[h];
+        M3 r = H->hr[h];
+        op[0] = x.x, op[1] = x.y, op[2] = x.z, of[0] = r.c[0].x, of[1] = r.c[0].y, of[2] = r.c[0].z, opa[0] = r.c[1].x, opa[1] = r.c[1].y, opa[2] = r.c[1].z;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return held;
+}
+// the gap check (g_lock held): a holding hand's grip point as drawn against its grab point as the body is drawn - the same present;
+// and how far the grip point is from the drawn body's surface (its shapes as drawn)
+static void gap_check(Hold *H, int h) {
+    if (!g_holdlog || H->state != HOLD_ON || !(H->hands >> h & 1) || H->dh_present[h] != H->rg_present || H->gap_said[h] == H->rg_present) return;
+    H->gap_said[h] = H->rg_present;
+    float gap = len(sub(H->dh[h], H->rg[h])), surf = 1e9f;
+    for (int i = 0; i < NBODY; i++) {
+        const Body *b = &g_bodies[i];
+        if (b->sk != H->sk) continue;
+        for (int k = 0; k < b->ncap; k++) {
+            const Cap *cp = &b->cap[k];
+            V3 ab = sub(cp->b, cp->a);
+            float L2 = dot(ab, ab), t = L2 > 1e-12f ? fminf(fmaxf(dot(sub(H->dh[h], cp->a), ab) / L2, 0), 1) : 0;
+            float d = len(sub(H->dh[h], add(cp->a, mul(ab, t)))) - cp->r;
+            if (d < surf) surf = d;
+        }
+    }
+    V3 c = g_pc[h];
+    VLOG("grab: present %llu hand %d gap %.2f cm, surface %+.2f cm (the hand %.3f %.3f %.3f, its grab point %.3f %.3f %.3f; the controller's %.1f cm off; "
+         "asked %.1f cm from the drawn, the grab point %.1f cm from the asked; the palette %.1f cm %.0f deg off the game's pose)\n",
+         (unsigned long long)H->rg_present, h, gap * 100, surf < 1e8f ? surf * 100 : -99, H->dh[h].x, H->dh[h].y, H->dh[h].z, H->rg[h].x, H->rg[h].y,
+         H->rg[h].z, len(sub(c, H->dh[h])) * 100, len(sub(H->hx[h], H->dh[h])) * 100, len(sub(H->hx[h], H->rg[h])) * 100, H->res_d * 100, H->res_a);
+}
+// body.c: a hand's grip point as finally drawn (world) - the gap check
+void vr_collide_hand_drawn(int h, const float p[3]) {
+    if (h < 0 || h > 1) return;
+    pthread_mutex_lock(&g_lock);
+    g_dp[h] = at3(p), g_dp_present[h] = vr_present_count;
+    Hold *H = &g_hold;
+    if (H->state == HOLD_ON && (H->hands >> h & 1)) H->dh[h] = at3(p), H->dh_present[h] = vr_present_count, gap_check(H, h);
+    pthread_mutex_unlock(&g_lock);
+}
+// the held body's palette (body.c, its palette maker - before vr_collide_record): its bones turned and moved so its grab
+// points are where the hands hold them and it's turned as they hold it (true: out has them). The game's own mover has its
+// root near there already (hold_step): this is the rest - the game's lag behind the hands, its animation's moving the
+// grabbed joint, and the turns the game's mover can't make (pitch, roll). Let go, the turn it was held at goes over 0.15 s.
+bool vr_collide_held(uint64_t sk) { return sk && sk == g_held_sk; }
+bool vr_collide_held_palette(uint64_t sk, int n, const float *bones, const float *wm, float *out) {
+    if (!g_on || !sk || sk != g_held_sk || n <= 0 || n > MAXB) return false;
+    pthread_mutex_lock(&g_lock);
+    Hold *H = &g_hold;
+    if (H->sk != sk || H->state == HOLD_NONE) { pthread_mutex_unlock(&g_lock); return false; }
+    for (int k = 0; k < 2; k++) if ((H->hands >> k & 1) && H->gj[k] < n) H->gm[k] = xform(bones + H->gj[k] * 16, H->gl[k]);
+    M3 R0 = m3_of(wm), Rb = R0;
+    V3 t0 = at3(wm + 12), root = t0;
+    float s = len(at3(wm));
+    bool turn = false;
+    if (g_grab && H->state == HOLD_ON) {
+        hold_solve(H);
+        bool two = H->hands == 3;
+        V3 gmid = two ? mul(add(H->gm[0], H->gm[1]), 0.5f) : H->gm[H->hands == 2];
+        Rb = H->rb, root = sub(H->x, mul(mv(&Rb, gmid), H->s)), turn = true;
+    } else if (g_grab && H->rel_t > 0) {
+        // (let go: drawn from where it was - its turn about the grab point and that point's offset from the game's pose, both
+        // going to nothing over ~0.25 s)
+        // (its root where the hold puts it - lowered, flying - not where the game had it a present ago: the game follows)
+        V3 base = v3(H->tgt[0], H->tgt[1], H->tgt[2]), q = add(base, mul(mv(&R0, H->rel_gp), s));
+        if (!H->rel_init) H->rel_init = true, H->rel_o = sub(H->rel_p, q), H->rel_t = now_s();
+        float f = expf(-(float)(now_s() - H->rel_t) / 0.08f);
+        root = base, turn = true;
+        if (f > 0.01f) {
+            M3 r0t = mt(&R0), e = mm(&H->rel_rb, &r0t);
+            M3 ef = m3_rotv(mul(m3_log(&e), f));
+            Rb = mm(&ef, &R0);
+            V3 pv = add(q, mul(H->rel_o, f));  // (the grab point drawn here, the body turned about it)
+            root = sub(pv, mul(mv(&Rb, H->rel_gp), s));
+            if (g_holdlog && H->rg_present != vr_present_count)
+                VLOG("grab: present %llu let go - its grab point drawn at %.3f %.3f %.3f (%.1f cm from where it was held, %.1f cm off the game's pose)\n",
+                     (unsigned long long)vr_present_count, pv.x, pv.y, pv.z, len(sub(pv, H->rel_p)) * 100, len(mul(H->rel_o, f)) * 100);
+        }
+    }
+    {   // (how far the palette is from the game's own pose: the root moved, the turn)
+        M3 r0t = mt(&R0), e = mm(&Rb, &r0t);
+        H->res_d = len(sub(root, t0)), H->res_a = len(m3_log(&e)) * 57.29578f;
+        if (H->res_d > H->res_dmax) H->res_dmax = H->res_d;
+        if (H->res_a > H->res_amax) H->res_amax = H->res_a;
+    }
+    H->root_drawn = root;
+    for (int k = 0; k < 2; k++) if (H->hands >> k & 1) H->rg[k] = add(root, mul(mv(&Rb, H->gm[k]), s));
+    H->rg_present = vr_present_count;
+    gap_check(H, 0), gap_check(H, 1);
+    if (turn && s > 1e-5f) {
+        M3 r0t = mt(&R0), A = mm(&r0t, &Rb);
+        V3 tm = mul(mtv(&R0, sub(root, t0)), 1.0f / s);
+        for (int i = 0; i < n; i++) {
+            const float *b = bones + i * 16;
+            float *o = out + i * 16;
+            for (int c = 0; c < 3; c++) {
+                V3 v = mv(&A, at3(b + c * 4));
+                o[c * 4] = v.x, o[c * 4 + 1] = v.y, o[c * 4 + 2] = v.z, o[c * 4 + 3] = b[c * 4 + 3];
+            }
+            V3 p = add(mv(&A, at3(b + 12)), tm);
+            o[12] = p.x, o[13] = p.y, o[14] = p.z, o[15] = b[15];
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return turn;
+}
+// the shape a holding hand grabbed: its radius there (world units; 0 none) - body.c's fingers wrap it
+// (across the fingers: a shape's surface bends 1/r around its axis, none along it - the fingers lie along a curve of radius
+// r / sin^2 of their angle to the axis)
+float vr_collide_hold_wrap(int h) {
+    if (h < 0 || h > 1 || !g_grab || g_hold.state != HOLD_ON || !(g_hold.hands >> h & 1)) return 0;
+    pthread_mutex_lock(&g_lock);
+    V3 ax = mv(&g_hold.rb, g_hold.ga[h]);
+    float c = dot(ax, g_hold.hr[h].c[0]), s2 = fmaxf(1 - c * c, 0.05f), r = g_hold.gr[h] / s2;
+    pthread_mutex_unlock(&g_lock);
+    return r;
 }
 
 // ---- reactions, on a game thread (camera.c's scene camera update: its guest context)
@@ -1747,6 +2143,13 @@ static void pres_away(Hold *H, const uint64_t *recs, const uint64_t *ids, int n)
     }
     H->pres_done = true;
 }
+// (where the mover puts it: held, a present ahead along its velocity - the game's pose is drawn a present after it's moved,
+// the palette's correction is then only what the motion bends)
+static V3 hold_lead(const Hold *H) {
+    V3 t = v3(H->tgt[0], H->tgt[1], H->tgt[2]);
+    if (g_grab && H->state == HOLD_ON) t = add(t, mul(H->v, H->lead));
+    return t;
+}
 static void hold_game_end(struct Cpu *c, Hold *H, const char *why) {  // (the Pokemon its own again)
     if (H->game_on) {
         if (!g_za && H->cc && rd64(H->cc) == PLA_POKE_CC_VT) {
@@ -1785,7 +2188,8 @@ static void hold_step1(struct Cpu *c) {
     // first surface; tossed, its flight
     {
         V3 at = v3(H->tgt[0], H->tgt[1], H->tgt[2]);
-        float up[3] = {at.x, at.y + 0.8f, at.z}, dn[3] = {at.x, at.y - 3.0f, at.z}, gp[3], gn[3];
+        // (from over it - and never from under the player's feet level: a body turned in the hands has its root anywhere)
+        float up[3] = {at.x, fmaxf(at.y, g_player[1] + 0.5f) + 0.8f, at.z}, dn[3] = {at.x, fminf(at.y, g_player[1]) - 3.0f, at.z}, gp[3], gn[3];
         if (vr_world_cast(c, up, dn, 0.05f, gp, gn, NULL)) H->gw = gp[1] - 0.05f, H->gw_t = t;
         if (H->state == HOLD_TOSS) {
             V3 p0 = H->wprev, p1 = add(p0, mul(H->tv, (float)dt));
@@ -1827,7 +2231,9 @@ static void hold_step1(struct Cpu *c) {
                 if (g_log && t - said > 1.0) said = t, VLOG("hold: #%d meets the world (normal %+.2f %+.2f %+.2f) - held %.3f m short of the hands\n",
                                                           H->species, bn.x, bn.y, bn.z, len(sub(at, p1)));
                 pthread_mutex_lock(&g_lock);
-                H->x = p1, H->v = sub(H->v, mul(bn, fminf(dot(H->v, bn), 0)));
+                if (g_grab) H->x = add(H->x, sub(p1, at)), H->root = p1;  // (the grab point moved with it)
+                else H->x = p1;
+                H->v = sub(H->v, mul(bn, fminf(dot(H->v, bn), 0)));
                 H->tgt[0] = p1.x, H->tgt[1] = p1.y, H->tgt[2] = p1.z;
                 pthread_mutex_unlock(&g_lock);
             }
@@ -1904,7 +2310,8 @@ static void hold_step1(struct Cpu *c) {
         if (H->ctrl && rd64(H->ctrl) == PLA_CTRL_VT) *(volatile uint8_t *)(uintptr_t)(H->ctrl + 0x240) = 1;
         if (H->nav && rd64(H->nav) == PLA_NAV_VT && *(volatile uint8_t *)(uintptr_t)(H->nav + 0x240)) gcall(c, PLA_NAV_STOP, H->nav, 0, 0, 0, 0);
         float yaw = atan2f(H->fwd[0], H->fwd[2]);
-        g_warp[0] = H->tgt[0], g_warp[1] = H->tgt[1], g_warp[2] = H->tgt[2], g_warp[3] = 0;
+        V3 ld = hold_lead(H);
+        g_warp[0] = ld.x, g_warp[1] = ld.y, g_warp[2] = ld.z, g_warp[3] = 0;
         g_warp[4] = 0, g_warp[5] = sinf(yaw * 0.5f), g_warp[6] = 0, g_warp[7] = cosf(yaw * 0.5f);
         gcall(c, PLA_CC_WARP, H->cc, (uint64_t)(uintptr_t)g_warp, (uint64_t)(uintptr_t)(g_warp + 4), 0, 0);
         g_fwdv[0] = H->fwd[0], g_fwdv[1] = 0, g_fwdv[2] = H->fwd[2], g_fwdv[3] = 0;
@@ -1912,7 +2319,8 @@ static void hold_step1(struct Cpu *c) {
     } else if (H->node && !H->proxy) {
         if (rd64(H->node) != 0x7003be0d28ull) { hold_game_end(c, H, "its node gone"); return; }
         float *p = (float *)(uintptr_t)(H->node + 0xe0);
-        p[0] = H->tgt[0], p[1] = H->tgt[1], p[2] = H->tgt[2];
+        V3 ld = hold_lead(H);
+        p[0] = ld.x, p[1] = ld.y, p[2] = ld.z;
     } else if (!H->pres_done && H->proxy) {
         uint64_t recs[1], ids[1];
         recs[0] = za_presence(H->proxy, &ids[0]);
@@ -2240,7 +2648,8 @@ void vr_collide_body(uint64_t o) {
     if (!g_za || H->state == HOLD_NONE || o <= 0x10000 || rd64(o) != ZA_PROXY_VT) return;
     if (o == H->proxy) {
         float *p = (float *)(uintptr_t)(o + 0x90);
-        p[0] = H->tgt[0], p[1] = H->tgt[1], p[2] = H->tgt[2];
+        V3 ld = hold_lead(H);
+        p[0] = ld.x, p[1] = ld.y, p[2] = ld.z;
         memset((void *)(uintptr_t)(o + 0xc0), 0, 0x30);  // (its velocity (+0xc0: gravity's pull grew there, 2.45 m/s a quarter second -
         // left, it sank a little more each frame between the writes), and the two after it: still where it's held)
         return;
@@ -2324,6 +2733,9 @@ void vr_collide_frame(uint64_t present) {
              g_hold.state == HOLD_ON ? "holding" : g_hold.state == HOLD_TOSS ? "tossed" : "lowering", g_hold.species, g_hold.hands, g_hold.tgt[0], g_hold.tgt[1],
              g_hold.tgt[2], g_hold.tgt[1] - ground, g_hold.dv.x, g_hold.dv.y, g_hold.dv.z, hb ? hb->root.x : 0, hb ? hb->root.y : 0, hb ? hb->root.z : 0,
              hb ? len(sub(hb->root, v3(g_hold.tgt[0], g_hold.tgt[1], g_hold.tgt[2]))) : -1);
+        if (g_grab) VLOG("hold: drawn on the hands - the palette at most %.1f cm and %.0f deg off the game's own pose since the last\n",
+                         g_hold.res_dmax * 100, g_hold.res_amax);
+        g_hold.res_dmax = g_hold.res_amax = 0;
     }
     if (g_za && g_pstep_n)
         VLOG("personal space: %d player steps with the Pokemon's presences out, %d pushed out of a Pokemon's shape, %.1f us a present; "
@@ -2352,6 +2764,8 @@ void vr_collide_install(uint64_t title_id, const int *human_slots) {
     if ((e = getenv("LEGENDSVR_PET_PLA"))) g_pla_mode = atoi(e) >= 1 && atoi(e) <= 3 ? atoi(e) : 1;
     if ((e = getenv("LEGENDSVR_COLLIDE_LOG"))) g_log = atoi(e) > 0 ? atoi(e) : 0;
     g_holdtest = !(e = getenv("LEGENDSVR_HOLD")) || atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_HOLD_GRAB"))) g_grab = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_HOLD_LOG"))) g_holdlog = atoi(e);
     g_wait_hash = vr_fnv64("wait_int", 8);
     if ((e = getenv("LEGENDSVR_PERSONAL_SPACE"))) g_personal = strcmp(e, "game") != 0;
     if ((e = getenv("LEGENDSVR_ZA_BATTLES"))) g_battles = atoi(e) != 0;

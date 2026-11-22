@@ -67,12 +67,14 @@ the same rule. They're moved through the game's own movers and stay out of walls
 is shoved during one, an event or a menu.
 
 **Picking Pokémon up.** Squeeze the grip with your hand on a small Pokémon (up to 15 kg - Pikachu, Eevee) and it
-comes up in that hand, held where you took it; let go and it's set down on the ground. A medium one (up to 70 kg -
+comes up in that hand, held by the spot you took it at - its body, its head, an ear: your hand stays on that spot, the
+palm on it, the fingers around it, and it turns as your wrist turns; let go and it's set down on the ground. A medium one (up to 70 kg -
 Gardevoir, Lucario) takes both hands, one on either side under its arms, and only comes up so far - the lighter, the
-higher (half a metre at 15 kg, 17 cm for Gardevoir, a few cm near 60 kg); your hands stop where it stops, and while
-it's up it does its happy motion and cries now and then. It has weight: a light one follows your hands at once, a
-heavy one lags behind and sags a little, and your drawn hands stay with it - and what you hold doesn't pass through
-the world. Let go while swinging and you toss it a short way (gently: its speed capped); it lands on the ground where
+higher (half a metre at 15 kg, 17 cm for Gardevoir, a few cm near 60 kg); your hands stay on it where you took it, it
+turns with the line between them (tipped a little as you tip your hands), and while it's up it does its happy motion
+and cries now and then. It has weight: a light one follows your hands at once, a heavy one lags behind and sags a
+little - your drawn hands lag with it, never off it - it's held where your arms reach and never in your chest, and
+what you hold doesn't pass through the world. Let go while swinging and you toss it a short way (gently: its speed capped); it lands on the ground where
 it comes down and goes about its business. Heavier ones and people don't budge: a buzz, a Pokémon's cry.
 Never your ride while riding; a menu, a cutscene or talk, a battle or leaving first person sets it down at
 once - and while a Legends Z-A battle is on (yours: in the field, no screen of its own), no Pokémon is picked up,
@@ -419,8 +421,22 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
   character proxy's `+0x90` before its step (the body hook), or its scene node's `+0xe0` (station Pokémon, spawned
   people). The player: its body's `+0x90` before its own step (both games). Not in a battle (Z-A's `wait_int`), an event,
   a menu, out of first person; not the body held.
-- **Weight and tossing.** A held Pokémon follows the hands' target through a critically damped spring of `40 * sqrt(6 /
-  kg)` rad/s (8..45), sagging `g / w^2`; the drawn hands are moved by where it is against where the controllers hold it.
+- **Held at the grab points.** A squeeze takes the point of the body's shapes nearest where the hand touches it (the
+  contact), kept in that shape's joint's frame, and turns the hand (100 degrees at most) so its palm faces into the
+  surface there; the body's turn against that hand is kept. Each present (whichever of the player's pose and the held
+  body's palette comes first) the hold is solved: one hand - its grab point at the hand's grip point (the palm's middle:
+  0.25 / 0.06 of the forearm's length along the fingers / out of the palm; `LEGENDSVR_HAND_GRIP="lp tp"`), its turn the
+  hand's; both - their middle between the hands', the line between them turned to the hands' line (tipped 37.5 degrees
+  at most), pitched by the hands' mean turn about it (25 at most). Its root kept over its ground (its lowest point -
+  turned, that's under the root) and under its lift; its grab points within the arms' reach (pulled in); where it's held
+  its thickness there and 12 cm off the chest. The drawn hands go on its grab points, turned with it; the held body's
+  palette is its bones turned and moved so the grab points are there (the game's mover, a present ahead along its
+  velocity, has its root there already: the palette adds the frame and the pitch and roll the movers can't do). The
+  fingers bend around the grabbed shape by its curvature along them. Arms (`body = arms`): a hand whose turn the wrist's
+  limits change is posed again with its wrist moved so the grip point stays (up to twice). Let go: the game's pose is
+  put upright under the grab point and the turn goes over ~0.25 s about it - no jump.
+- **Weight and tossing.** A held Pokémon's grab point (both hands: their middle) and turn follow the hold through a
+  critically damped spring of `40 * sqrt(6 / kg)` rad/s (8..45), sagging `g / w^2`; the drawn hands with them.
   Each frame (game thread) its feet's and (a tall one) head's spheres are swept from where the world let it be to the
   target; a surface stops it, the rest slides. Let go faster than 0.6 m/s (the fastest of the last 0.12 s), it's tossed:
   3 m/s at most for one hand's, 1.5 for two hands', 2 m/s of it up; its flight swept against the world each frame
@@ -428,8 +444,8 @@ Turn on the launcher's **60 fps (experimental)** option (or `LARECOMP_PLA_60FPS=
 - **Picking up.** By weight, from the game's own personal tables: Z-A `avalon/data/personal_array.bin` (root field 0,
   each entry's field 0 a struct - species u16, form u16, height cm at +8, weight hg at +10), Arceus
   `bin/pml/personal/personal_data_total.perbin` (fields 0 species, 1 form, 21 weight hg). A squeeze (the grip past 0.6,
-  within 0.4 s) with the hand touching a Pokémon: up to 15 kg it follows that hand (its place from the hand kept,
-  turned as your view turns); up to 70 kg it needs both hands on it, gripping, on opposite sides (each surface facing
+  within 0.4 s) with the hand touching a Pokémon: up to 15 kg it follows that hand (held at its grab point, above);
+  up to 70 kg it needs both hands on it, gripping, on opposite sides (each surface facing
   away from the other hand, not from above, over a third of its height up) and goes at most 0.5 m over its ground at
   15 kg down to 0.05 m at 60 kg and nothing at 70 (`lift_max`) - the hands held back by what it can't follow; heavier
   ones and people: a buzz and, once per 3 s, its cry. Held, the hands aren't pushed by it. The game's L / R (the
@@ -531,7 +547,7 @@ feet on the model's flat ground - an A/B), `LEGENDSVR_WORLD_LOG=<presents>` (the
 cost, the steps, every that many presents), `LEGENDSVR_WORLD_TRACE=1` (each hand each frame), `LEGENDSVR_WORLD_PROBE=1|2|3`
 (research: walls ahead and the layers; each layer around; slopes and steps around), `LEGENDSVR_WORLD_MASK=<hex>` (the
 layers asked), `LEGENDSVR_GROUND_LOG=1` (each foot's ground), `LEGENDSVR_TEST_AIM_TRUNK=<height share>` (the sweep's `at=`
-aims at the trunk at that height - its radius as the half size), `LEGENDSVR_COLLIDE=0` (the hands pass through other bodies - an A/B), `LEGENDSVR_ZA_BATTLES=0` (Z-A's battles not looked at - an A/B), `LEGENDSVR_PERSONAL_SPACE=game` (Z-A: the game's distance from Pokémon in first person too - an A/B), `LEGENDSVR_TEST_GRIP_BUTTONS=1` (the made-up hands' grips are the game's L / R too, "input:" lines say what the game got), `LEGENDSVR_TEST_AIM=<species>` (the sweep's `at=` aims at that one), `LEGENDSVR_COLLIDE_MESH=0` (Pokémon shaped from their bones only - an A/B), `LEGENDSVR_PET=0` (no petting), `LEGENDSVR_PUNCH=0` (no punching), `LEGENDSVR_HOLD=0` (no picking up), `LEGENDSVR_CRY=0` (no cries), `LEGENDSVR_VEL_LOG=1` (each hand's speed and place, every frame), `LEGENDSVR_PET_PLA=1|2|3` (Arceus' petting reaction: 1 glad, the bool off the next frame - the default; 2 off two frames later; 3 the notice motion, idle_emotion 1 - a test's A/B), `LEGENDSVR_COLLIDE_LOG=<presents>` (every that many presents: the bodies near, their shapes, each hand's contact - where, how deep, how long, how fast across, how fast it came in - the cost, a held Pokémon's target against where its body is, and "pet:" / "punch:" / "hold:" / "cry:" lines as they happen), `LEGENDSVR_GIRDLE=<k>` (the shoulder girdle's limits x k: 0 off - an A/B), `LEGENDSVR_ARM_HELPERS=0` (the arms' helper joints left as they hang - an A/B), `LEGENDSVR_NEAR=0` (the game's own near plane - an A/B), `LEGENDSVR_TEST_POSES=<file>[@<present>]` (the IK pose sweep: the body seen from outside - made-up hands and head go
+aims at the trunk at that height - its radius as the half size), `LEGENDSVR_COLLIDE=0` (the hands pass through other bodies - an A/B), `LEGENDSVR_ZA_BATTLES=0` (Z-A's battles not looked at - an A/B), `LEGENDSVR_PERSONAL_SPACE=game` (Z-A: the game's distance from Pokémon in first person too - an A/B), `LEGENDSVR_TEST_GRIP_BUTTONS=1` (the made-up hands' grips are the game's L / R too, "input:" lines say what the game got), `LEGENDSVR_TEST_AIM=<species>` (the sweep's `at=` aims at that one), `LEGENDSVR_COLLIDE_MESH=0` (Pokémon shaped from their bones only - an A/B), `LEGENDSVR_PET=0` (no petting), `LEGENDSVR_PUNCH=0` (no punching), `LEGENDSVR_HOLD=0` (no picking up), `LEGENDSVR_HOLD_GRAB=0` (held by the old relation: its place from the hands, turned with the view only, the hands shifted by its lag - an A/B), `LEGENDSVR_HOLD_LOG=1` (each present: each holding hand's grip point against its grab point as the body is drawn - "grab:" lines - and the palette's change from the game's pose), `LEGENDSVR_CRY=0` (no cries), `LEGENDSVR_VEL_LOG=1` (each hand's speed and place, every frame), `LEGENDSVR_PET_PLA=1|2|3` (Arceus' petting reaction: 1 glad, the bool off the next frame - the default; 2 off two frames later; 3 the notice motion, idle_emotion 1 - a test's A/B), `LEGENDSVR_COLLIDE_LOG=<presents>` (every that many presents: the bodies near, their shapes, each hand's contact - where, how deep, how long, how fast across, how fast it came in - the cost, a held Pokémon's target against where its body is, and "pet:" / "punch:" / "hold:" / "cry:" lines as they happen), `LEGENDSVR_GIRDLE=<k>` (the shoulder girdle's limits x k: 0 off - an A/B), `LEGENDSVR_ARM_HELPERS=0` (the arms' helper joints left as they hang - an A/B), `LEGENDSVR_NEAR=0` (the game's own near plane - an A/B), `LEGENDSVR_TEST_POSES=<file>[@<present>]` (the IK pose sweep: the body seen from outside - made-up hands and head go
 through the file's poses (`test/ikposes.txt`, made by `test/ikposes.py`; camera.c says the format) once the body has
 been posed for 5 s after that present; each pose is checked (`ikcheck` lines in the log: stretch, the elbow's bend and
 its side, the twists, the wrist, the shoulder, the hand in the chest - body.c's `ik_check` says what each number is)

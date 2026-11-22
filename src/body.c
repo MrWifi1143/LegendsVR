@@ -593,6 +593,47 @@ static V3 to_model(const float *wm, V3 w) {
     return mul(v3(dot(d, X), dot(d, Y), dot(d, Z)), i);
 }
 static V3 dir_model(const float *wm, V3 w) { return norm(v3(dot(w, at3(wm)), dot(w, at3(wm + 4)), dot(w, at3(wm + 8)))); }
+// Holding (collide.c): a hand holding a body is drawn on its grab point, turned with the body. Its grip point - where it
+// meets the body: the palm's middle, HAND_LP of the forearm's length (bl) from the wrist along the fingers and HAND_TP of it
+// out of the palm - is handed over as the controller puts it, and the hand drawn where collide.c says (true)
+static float g_hand_lp = 0.25f, g_hand_tp = 0.06f;  // (LEGENDSVR_HAND_GRIP="lp tp": tests)
+static bool g_holding[2];
+static V3 dir_world(const float *wm, V3 d) { return norm(add(add(mul(at3(wm), d.x), mul(at3(wm + 4), d.y)), mul(at3(wm + 8), d.z))); }
+// (the arm's reach - its shoulder S, the most the wrist goes from it, rmax; 0: none - the hand's grip point handed over as far as
+// the arm reaches: a body held past it is held where the hand can be drawn)
+static bool hold_override(int h, const float *wm, V3 *wrist, V3 *fingers, V3 *palm, float bl, V3 S, float rmax) {
+    V3 w0 = *wrist, sw = sub(w0, S);
+    if (rmax > 0 && len(sw) > rmax) w0 = add(S, mul(norm(sw), rmax));
+    V3 gp = add(w0, add(mul(*fingers, g_hand_lp * bl), mul(*palm, g_hand_tp * bl)));
+    V3 P = to_world(wm, gp), F = dir_world(wm, *fingers), A = dir_world(wm, *palm), Sw = to_world(wm, S);
+    float p[3] = {P.x, P.y, P.z}, f[3] = {F.x, F.y, F.z}, a[3] = {A.x, A.y, A.z}, sw3[3] = {Sw.x, Sw.y, Sw.z}, op[3], of[3], oa[3];
+    // (the grip point's reach: the wrist's, less a little for the hand's turn moving it)
+    float gr = rmax > 0 ? fmaxf(rmax - 0.1f * bl, 0.5f * rmax) * len(at3(wm)) : 0;
+    if (!vr_collide_hold_hand(h, p, f, a, sw3, gr, op, of, oa)) return false;
+    *fingers = dir_model(wm, at3(of)), *palm = dir_model(wm, at3(oa));
+    *wrist = sub(sub(to_model(wm, at3(op)), mul(*fingers, g_hand_lp * bl)), mul(*palm, g_hand_tp * bl));
+    sw = sub(*wrist, S);
+    if (rmax > 0 && len(sw) > rmax) {  // (the body's grab point out of reach still - it's on its way back: VLOG once a second)
+        static uint64_t said;
+        if (vr_present_count > said + 60) said = vr_present_count, VLOG("hold: %s hand - its grab point %.1f cm past the arm's reach\n", h ? "right" : "left",
+                                                                         (len(sw) - rmax) * len(at3(wm)) * 100);
+    }
+    return true;
+}
+// ... the grip point as the hand is posed (bh the hand's bone, be the forearm's; model space)
+static V3 hand_grip(const Pose *ps, int bh, int be, int side) {
+    V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
+    M3 hr = bone_rot(ps, bh), hb = bind_rot(ps, bh), hbt = m3_t(&hb), now = m3_mul(&hr, &hbt);
+    float bl = len(sub(bind_pos(ps, bh), bind_pos(ps, be)));
+    return add(bpos(ps, bh), add(mul(m3v(&now, bf), g_hand_lp * bl), mul(m3v(&now, bp), g_hand_tp * bl)));
+}
+// ... and as the hand was finally posed: collide.c's gap check, a squeeze's grab
+static void hold_report(const Pose *ps, int h, const float *wm, int bh, int be, int side) {
+    if (bh < 0 || be < 0) return;
+    V3 P = to_world(wm, hand_grip(ps, bh, be, side));
+    float p[3] = {P.x, P.y, P.z};
+    vr_collide_hand_drawn(h, p);
+}
 static void obst_gather(Obst *o, int r, V3 S, float reach, float a, float b) {
     o->np = o->nc = 0;
     if (g_armobst < 0) g_armobst = !getenv("LEGENDSVR_ARM_WORLD") || atoi(getenv("LEGENDSVR_ARM_WORLD")) != 0;
@@ -740,7 +781,7 @@ static void arm_ik(Pose *ps, int side, V3 wrist, V3 fingers, V3 palm) {
         g_ikt[r] = (typeof(g_ikt[r])){true, wrist, wrist, len(to0), a + b, hw, 0};
     }
     // into the chest: out to its surface (the wrist, or as far as the hand's middle needs)
-    if (g_chest.ok) {
+    if (g_chest.ok && !g_holding[r]) {
         float m = 0.25f * b;  // (the hand's half thickness and some)
         V3 hc = add(wrist, mul(norm(fingers), 0.4f * b)), w1 = torso_out(&g_chest, wrist, m * 0.5f), h1 = torso_out(&g_chest, hc, m * 0.5f);
         V3 dw = sub(w1, wrist), dh = sub(h1, hc);
@@ -1549,6 +1590,13 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
             V3 off = sub(at3(vb->hand[h]), you);  // (world units)
             V3 grip = add(head_m, mul(DIR_MODEL(off), len(off) * as * isc * sc));
             V3 wrist = sub(grip, mul(fingers, g_wrist * vb->scale * as / sc));
+            int hb0 = bone_at(ps, S_HAND + h), he0 = bone_at(ps, S_ARM_02 + h);
+            {
+                int hs0 = bone_at(ps, S_ARM_01 + h);
+                float ra = hs0 >= 0 && he0 >= 0 ? len(sub(bind_pos(ps, he0), bind_pos(ps, hs0))) : 0, rb = hb0 >= 0 && he0 >= 0 ? len(sub(bind_pos(ps, hb0), bind_pos(ps, he0))) : 0;
+                g_holding[h] = hb0 >= 0 && he0 >= 0 && hold_override(h, wm, &wrist, &fingers, &palm, rb, hs0 >= 0 ? bpos(ps, hs0) : wrist,
+                                                                     hs0 >= 0 ? (ra + rb) * 0.95f : 0);
+            }
             {   // (LEGENDSVR_ARM_LOG=<presents>: the arms' IK time - the swivel against the world and bodies in it)
                 static int alog = -1;
                 static double at, amax;
@@ -1556,7 +1604,22 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
                 if (alog < 0) alog = getenv("LEGENDSVR_ARM_LOG") ? atoi(getenv("LEGENDSVR_ARM_LOG")) : 0;
                 struct timespec t0, t1;
                 if (alog > 0) clock_gettime(CLOCK_MONOTONIC, &t0);
-                arm_ik(ps, side, wrist, fingers, palm);
+                if (g_holding[h]) {
+                    // (holding: the hand's turn may be limited on the forearm (arm_ik) - its grip point kept on the body all the same:
+                    // the wrist moved by what that leaves and the arm posed again, up to twice)
+                    static float save[MAXB * 16];
+                    memcpy(save, ps->b, (size_t)ps->n * 64);
+                    float bl = len(sub(bind_pos(ps, hb0), bind_pos(ps, he0)));
+                    V3 want = add(wrist, add(mul(fingers, g_hand_lp * bl), mul(palm, g_hand_tp * bl))), w = wrist;
+                    for (int it = 0; it < 3; it++) {
+                        if (it) memcpy(ps->b, save, (size_t)ps->n * 64);
+                        arm_ik(ps, side, w, fingers, palm);
+                        V3 e = sub(want, hand_grip(ps, hb0, he0, side));
+                        if (len(e) * sc < 0.002f) break;
+                        w = add(w, e);
+                    }
+                } else arm_ik(ps, side, wrist, fingers, palm);
+                hold_report(ps, h, wm, hb0, he0, side);
                 if (alog > 0) {
                     clock_gettime(CLOCK_MONOTONIC, &t1);
                     double d = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
@@ -1803,6 +1866,7 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
         }
         // the bind pose's hand: pointing on from the forearm, its palm (forearm x forward) x side - turned as held
         V3 bf = norm(sub(bind_pos(ps, bh), bind_pos(ps, be))), bp = mul(norm(cross(bf, v3(0, 0, 1))), (float)side);
+        g_holding[h] = hold_override(h, wm, &wrist, &fingers, &palm, len(sub(bind_pos(ps, bh), bind_pos(ps, be))), wrist, 0);  // (holding: on the body)
         g_pose_wm = wm;
         wrist = hand_out(h, wrist, fingers, len(sub(bind_pos(ps, bh), bind_pos(ps, be))));  // (into someone else: out to their surface)
         M3 hand = m3_frames(bf, bp, fingers, palm);
@@ -1818,6 +1882,7 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
             set_bone(ps->b + i * 16, &nr, add(wrist, m3v(&hand, sub(pos[i], hb))));
             keep[i] = 1;
         }
+        hold_report(ps, h, wm, bh, be, side);
         mark_tree(ps, a0);  // (the arm above the hand: into the wrist)
         for (int i = 0; i < ps->n; i++) if (ps->under[i] == 1 && !keep[i]) fold_at[i] = wrist;
     }
@@ -2316,6 +2381,22 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
             // (someone else: collide.c keeps those near the player - the hands stop at them)
             if (g_mode == BODY_GAME) return 0;
             const float *gb = (const float *)(uintptr_t)XREG(c, 2);
+            if (vr_collide_held(sk)) {  // (held: drawn on the hands - its bones turned and moved onto them)
+                static pthread_mutex_t hl = PTHREAD_MUTEX_INITIALIZER;
+                static float hb[MAXB * 16];
+                pthread_mutex_lock(&hl);
+                bool moved = vr_collide_held_palette(sk, n, gb, wm, hb);
+                vr_collide_record(sk, t_owner, n, moved ? hb : gb, par, (const float *)(uintptr_t)XREG(c, 1), (const int16_t *)(uintptr_t)XREG(c, 3),
+                                  wm, vr_present_count);
+                if (moved) {
+                    uint64_t game = XREG(c, 2);
+                    XREG(c, 2) = (uint64_t)(uintptr_t)hb;
+                    vr_api->call_original(c, addr);
+                    XREG(c, 2) = game;
+                }
+                pthread_mutex_unlock(&hl);
+                return moved;
+            }
             vr_collide_record(sk, t_owner, n, gb, par, (const float *)(uintptr_t)XREG(c, 1), (const int16_t *)(uintptr_t)XREG(c, 3), wm,
                               vr_present_count);
             return 0;
@@ -2427,6 +2508,7 @@ void vr_body_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_ARM_SPAN"))) g_span = (float)atof(e) > 3.0f ? (float)atof(e) / 100.0f : (float)atof(e);  // (cm, or meters)
     if ((e = getenv("LEGENDSVR_WRIST_OFFSET"))) g_wrist = (float)atof(e);
     if ((e = getenv("LEGENDSVR_PALM_OFFSET"))) g_palm = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_HAND_GRIP"))) sscanf(e, "%f %f", &g_hand_lp, &g_hand_tp);
     if ((e = getenv("LEGENDSVR_STILL_UPPER"))) g_still_upper = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_BODY_FOLLOW"))) g_follow = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_GROUND"))) g_ground = atoi(e) != 0;
