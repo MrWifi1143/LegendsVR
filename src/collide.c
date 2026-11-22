@@ -2711,7 +2711,9 @@ static void hold_step1(struct Cpu *c) {
     Hold *H = &g_hold;
     if (H->state == HOLD_NONE) return;
     double t = now_s(), dt = H->game_t > 0 ? fmin(t - H->game_t, 0.1) : 0;
-    bool paused = H->game_t > 0 && t - H->game_t > 0.5;  // (the scene camera not updated for half a second: the game's menu, a load)
+    static double pause_s = -1;  // (LEGENDSVR_HOLD_PAUSE=<s>: that long - tests whose screenshots hold a frame up)
+    if (pause_s < 0) pause_s = getenv("LEGENDSVR_HOLD_PAUSE") ? atof(getenv("LEGENDSVR_HOLD_PAUSE")) : 0.5;
+    bool paused = H->game_t > 0 && t - H->game_t > pause_s;  // (the scene camera not updated for half a second: the game's menu, a load)
     H->game_t = t;
     if (paused) { hold_game_end(c, H, "the game was paused - a menu, a load"); return; }
     // the world (world.c - the game's own queries, here on its thread): the ground under it, and its way from where the
