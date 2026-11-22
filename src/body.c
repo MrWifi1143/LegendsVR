@@ -1539,7 +1539,9 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     float ws = 0;
     if (stance) ws = stance_begin(ps, wm, vb, &lgeo, orig, &ang);
     else g_lg.w = 0, g_lg.planted = false, g_lg.stepping = -1;
-    if (g_still_upper && g_mode == BODY_ARMS && spine >= 0) {
+    // (riding: the game's own upper body - the rider's model frame tilts with the mount's gait, so the bind pose held
+    // still in it hunched the rider forward, the head down behind the arms, the eyes low by the mount's neck)
+    if (g_still_upper && g_mode == BODY_ARMS && spine >= 0 && !g_mounted) {
         bool game_arm[2] = {!(g_ik && vb->valid && vb->hand_valid[0]), !(g_ik && vb->valid && vb->hand_valid[1])};
         still_upper(ps, spine, ang, game_arm);
     } else if (ang != 0 && spine >= 0) {
