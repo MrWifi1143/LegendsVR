@@ -997,6 +997,9 @@ static void leg_track(Pose *ps, const float *wm, int pi);
 static void skel_cache(Pose *ps);
 static Chest chest_of(Pose *ps);
 static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const M3 *now, const VrFingers *fg, V3 *pos, M3 *rot);
+static void finger_grip(Pose *ps, int h, int hand, V3 bf, V3 bp, const M3 *now, V3 *pos, M3 *rot, const M3 *A, V3 T, const float *wm,
+                        const VrBody *vb);
+static void lay_palm(int h, const float *wm, V3 *fingers, V3 *palm);
 static void still_upper(Pose *ps, int spine, float yaw, const bool game_arm[2]) {
     static float game[MAXB * 16];
     static uint8_t up[MAXB], keep[MAXB];
@@ -1587,6 +1590,7 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
             // the grip's frame (OpenXR's): -z where the controller points, +x out of the left palm / into the right;
             // held, the fingers go the way the controller points and the palm faces in
             V3 fingers = DIR_MODEL(mul(cz, -1.0f)), palm = DIR_MODEL(mul(cx, (float)side));
+            lay_palm(h, wm, &fingers, &palm);
             V3 off = sub(at3(vb->hand[h]), you);  // (world units)
             V3 grip = add(head_m, mul(DIR_MODEL(off), len(off) * as * isc * sc));
             V3 wrist = sub(grip, mul(fingers, g_wrist * vb->scale * as / sc));
@@ -1651,6 +1655,10 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
             static M3 rot[MAXB];
             for (int i = 0; i < ps->n; i++) pos[i] = bpos(ps, i), rot[i] = bone_rot(ps, i);
             bend_fingers(ps, bh, bf, m3v(&now, bp), &now, &vb->fingers[h], pos, rot);
+            {
+                M3 I = {{1, 0, 0, 0, 1, 0, 0, 0, 1}};
+                finger_grip(ps, h, bh, bf, m3v(&now, bp), &now, pos, rot, &I, v3(0, 0, 0), wm, vb);
+            }
             mark_tree(ps, bh);
             for (int i = 0; i < ps->n; i++) if (ps->under[i] == 1 && i != bh) set_bone(ps->b + i * 16, &rot[i], pos[i]);
         }
@@ -1828,6 +1836,253 @@ static void bend_fingers(Pose *ps, int hand, V3 bf, V3 bp, const M3 *now, const 
             VLOG("hands: finger %d of %d: %d bones from %d\n", f, nf, ch[f].n, ch[f].b[0]);
 }
 
+// The fingers grip what the hand holds (LEGENDSVR_FINGER_IK=0: as before - a test's A/B). A hand holding a body (collide.c's
+// hold), or anchored to the world (climb.c: a ledge, a rail, a rock): each finger closes joint by joint, knuckle first -
+// each joint turning in until its part of the finger (that joint to the tip) touches the surface, then stopping there, the
+// next joint going on from it - so the fingers end on the surface, around it as far as it lets them; the thumb the same
+// way, across the palm (it opposes). A hand resting on a body (petting, pushing) or on the world lies along it: each joint
+// from the controller's pose bends in until it meets the surface (a curved one: the fingers follow it, up to 50 degrees a
+// joint more) or straightens out of it (to 20 degrees back). Free hands: the controllers' fingers, as before.
+// The surface: the bodies' capsules near the hand (as drawn - the held one on the hands), or the world's surface under
+// the hand (world.c: a few thin rays once at rest - the nearest point's plane at each spot). Each joint's angle eases
+// to its target at 14 rad/s (a grip closes in about a tenth of a second; let go, it opens as fast).
+static bool g_finger_ik = true;
+static int g_finger_log;  // (LEGENDSVR_FINGER_LOG=<presents>: each hand's grip - its fingers' angles and how far each is off the surface)
+static float g_fd[2][5][3];  // (each joint's turn on top of the controller's pose, as eased)
+static double g_fd_t[2];
+enum { FG_FREE, FG_GRIP, FG_REST };
+typedef struct { int nc, ns; VrCapsule c[24]; V3 sp[12], sn[12]; } FSurf;
+static float fs_dist(const FSurf *S, V3 p) {
+    float d = 1e9f;
+    for (int i = 0; i < S->nc; i++) {
+        const VrCapsule *k = &S->c[i];
+        V3 a = at3(k->a), ab = sub(at3(k->b), a);
+        float L2 = dot(ab, ab), t = L2 > 1e-12f ? fminf(fmaxf(dot(sub(p, a), ab) / L2, 0), 1) : 0;
+        V3 dq = sub(p, add(a, mul(ab, t)));
+        float e;
+        if (k->k != 1 && k->k > 0) {  // (elliptic: squeezed along e to a circle, the distance there stretched back by the way it points)
+            V3 E = at3(k->e);
+            float de = dot(dq, E);
+            V3 q = add(sub(dq, mul(E, de)), mul(E, de / k->k));
+            float l = len(q);
+            V3 u = l > 1e-5f ? mul(q, 1.0f / l) : v3(0, 1, 0);
+            float ue = dot(u, E);
+            e = (l - k->r) * len(add(sub(u, mul(E, ue)), mul(E, ue * k->k)));
+        } else e = len(dq) - k->r;
+        d = fminf(d, e);
+    }
+    if (S->ns) {  // (the world's: the nearest point's plane)
+        int b = 0;
+        float bd = 1e9f;
+        for (int i = 0; i < S->ns; i++) { float l = len(sub(p, S->sp[i])); if (l < bd) bd = l, b = i; }
+        d = fminf(d, dot(sub(p, S->sp[b]), S->sn[b]));
+    }
+    return d;
+}
+// (a finger's points - its joints from j on and its tip - turned by a about ax at its joint j)
+static void fg_turn(V3 *P, int np, int j, V3 ax, float a) {
+    if (fabsf(a) < 1e-6f) return;
+    M3 r = m3_axis(ax, a);
+    for (int k = j + 1; k < np; k++) P[k] = add(P[j], m3v(&r, sub(P[k], P[j])));
+}
+// (how far the finger from joint j on is off the surface, less its radius - world; P in the hand's space, A / T to the model's)
+static float fg_clear(const FSurf *S, const V3 *P, int np, int j, const float *wm, const M3 *A, V3 T, float rf) {
+    float m = 1e9f;
+    for (int k = j; k + 1 < np; k++)
+        for (int q = 1; q <= 2; q++) {
+            V3 x = add(P[k], mul(sub(P[k + 1], P[k]), 0.5f * (float)q));
+            m = fminf(m, fs_dist(S, to_world(wm, add(T, m3v(A, x)))) - rf);
+        }
+    return m;
+}
+// (just joint j's own segment - the finger drapes: each part rests on the surface in turn, knuckle first)
+// A hand anchored to the world (climbing), or resting on it with its palm toward it: the palm laid on the surface - turned
+// to face into it, the fingers along it the way they pointed - eased in and out over a tenth of a second (the grip point
+// stays where it is: the hand turns about it)
+static void lay_palm(int h, const float *wm, V3 *fingers, V3 *palm) {
+    static float k[2];
+    static V3 lastn[2];
+    static double lt[2];
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double t = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    float dt = lt[h] > 0 ? (float)fmin(t - lt[h], 0.05) : 0;
+    lt[h] = t;
+    if (!g_finger_ik) return;
+    float p[3], n[3];
+    bool anch = vr_climb_anchor(h, p, n), on = anch || vr_world_touch(h, n, NULL);
+    V3 N = on ? dir_model(wm, at3(n)) : lastn[h];
+    if (on && !anch && dot(*palm, N) > -0.3f) on = false;  // (resting: only a palm already toward it)
+    if (on) lastn[h] = N;
+    k[h] = fminf(fmaxf(k[h] + (on ? 10.0f : -10.0f) * dt, 0), 1);
+    if (k[h] <= 0 || dot(N, N) < 0.5f) return;
+    V3 f = sub(*fingers, mul(N, dot(*fingers, N)));
+    if (len(f) < 0.2f) return;
+    V3 nf = norm(add(mul(*fingers, 1 - k[h]), mul(norm(f), k[h]))), np = add(mul(*palm, 1 - k[h]), mul(N, -k[h]));
+    np = norm(sub(np, mul(nf, dot(np, nf))));
+    *fingers = nf, *palm = np;
+}
+static float fg_try(const FSurf *S, const V3 *P, int np, int j, V3 ax, float a, const float *wm, const M3 *A, V3 T, float rf) {
+    V3 Q[4];
+    memcpy(Q, P, sizeof(V3) * (size_t)np);
+    fg_turn(Q, np, j, ax, a);
+    return fg_clear(S, Q, j + 2 < np ? j + 2 : np, j, wm, A, T, rf);
+}
+static void finger_grip(Pose *ps, int h, int hand, V3 bf, V3 bp, const M3 *now, V3 *pos, M3 *rot, const M3 *A, V3 T, const float *wm,
+                        const VrBody *vb) {
+    if (!g_finger_ik) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double tn = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    float dt = g_fd_t[h] > 0 ? (float)fmin(tn - g_fd_t[h], 0.05) : 0;
+    g_fd_t[h] = tn;
+    float sc = len(at3(wm)), ws = vb->scale > 1e-4f ? vb->scale : 1.0f;
+    V3 hw = to_world(wm, add(T, m3v(A, pos[hand])));
+    // what it grips or rests on
+    static FSurf S[2];
+    FSurf *F = &S[h];
+    F->nc = F->ns = 0;
+    int mode = FG_FREE;
+    float ap[3], an[3];
+    VrContact ct;
+    float hc[3] = {hw.x, hw.y, hw.z};
+    if (g_holding[h]) mode = FG_GRIP, F->nc = vr_collide_caps_hand(hc, 0.22f * ws, F->c, 24);
+    else if (vr_climb_anchor(h, ap, an)) mode = FG_GRIP;
+    else if (vr_collide_contact(h, &ct)) mode = FG_REST, F->nc = vr_collide_caps_hand(hc, 0.22f * ws, F->c, 24);
+    else if (vr_world_touch(h, an, NULL)) mode = FG_REST;
+    if (mode != FG_FREE && !F->nc) {
+        float p3[12][3], n3[12][3];
+        F->ns = vr_world_hand_surface(h, p3, n3, 12);
+        for (int i = 0; i < F->ns; i++) F->sp[i] = at3(p3[i]), F->sn[i] = norm(at3(n3[i]));
+    }
+    if (mode != FG_FREE && !F->nc && !F->ns) mode = FG_FREE;  // (nothing known to close on)
+    Chain ch[5];
+    int nf = finger_chains(ps, hand, bf, ch);
+    if (nf < 2) return;
+    {   // (once a skeleton and hand: the joints found - each finger's bones from the hand, their lengths)
+        static int said[2];
+        if (said[h] != ps->n * 2 + 1) {
+            said[h] = ps->n * 2 + 1;
+            char buf[600];
+            int k = 0;
+            for (int f = 0; f < nf && k < 560; f++) {
+                k += snprintf(buf + k, sizeof buf - k, " | %s:", f == 0 ? "thumb" : f == 1 ? "index" : f == 2 ? "middle" : f == 3 ? "ring" : "little");
+                for (int j = 0; j < ch[f].n && k < 560; j++)
+                    k += snprintf(buf + k, sizeof buf - k, " %d(%.1f cm)", ch[f].b[j],
+                                  len(sub(bind_pos(ps, ch[f].b[j]), bind_pos(ps, j ? ch[f].b[j - 1] : hand))) * 100);
+            }
+            VLOG("fingers: hand %d of the %d-bone skeleton: joint %d (from %d), %d fingers%s\n", h, ps->n, hand, ps->parent[hand], nf, buf);
+        }
+    }
+    V3 hb = bind_pos(ps, hand);
+    V3 tl = norm(sub(sub(bind_pos(ps, ch[0].b[0]), hb), mul(bf, dot(sub(bind_pos(ps, ch[0].b[0]), hb), bf))));
+    if (now) tl = m3v(now, tl);
+    static const float amax[3] = {1.45f, 1.65f, 1.25f}, tmax[3] = {0.8f, 0.9f, 1.0f};
+    float out_a[5][3] = {{0}}, out_g[5] = {0};
+    for (int f = 0; f < nf; f++) {
+        Chain *c = &ch[f];
+        int j0 = c->n > 3 ? c->n - 3 : 0, nj = c->n - j0 < 3 ? c->n - j0 : 3;
+        if (nj < 2) continue;
+        V3 P[4];
+        for (int j = 0; j < nj; j++) P[j] = pos[c->b[j0 + j]];
+        P[nj] = add(P[nj - 1], mul(sub(P[nj - 1], P[nj - 2]), 0.85f));  // (the tip: past the last joint by most of the segment before it)
+        int np = nj + 1;
+        V3 d = norm(sub(P[1], P[0])), to = f == 0 ? norm(sub(bp, mul(tl, 0.7f))) : bp, ax = cross(d, to);
+        if (len(ax) < 1e-5f) continue;
+        ax = norm(ax);
+        float rf = 0.2f * len(sub(P[1], P[0])) * sc;  // (the finger's thickness: a fifth of its first part)
+        // (the surface as deep as the knuckle already is in it: the palm lies on the shape at the grab - the shapes are the
+        // mesh's middle, and the hand's bones run inside the hand - so the fingers lie along it at the palm's depth, not
+        // straightened back trying to leave it)
+        if (mode != FG_FREE) rf += fminf(fs_dist(F, to_world(wm, add(T, m3v(A, P[0])))) - rf, 0);
+        for (int j = 0; j < nj; j++) {
+            float cb = vb->fingers[h].valid ? vb->fingers[h].bend[f][j] : 0, mx = f == 0 ? tmax[j] : amax[j], target = 0;
+            if (mode != FG_FREE) {
+                // (the angle from the controller's pose: cb; the search in absolute angles, turned from where the points are now)
+                float lo, hi, step = 0.12f, a = 0, found = -99;
+#define CLR(x) fg_try(F, P, np, j, ax, (x) - cb, wm, A, T, rf)
+                if (mode == FG_GRIP) {
+                    lo = -0.1f, hi = mx;
+                    if (CLR(lo) <= 0) {  // (its part in it already, open: lifted out, as far as that joint bends back)
+                        float lim = j == 0 ? -0.6f : -0.2f;
+                        found = lim;
+                        for (a = lo - 0.06f; a >= lim - 1e-4f; a -= 0.06f) if (CLR(a) > 0) { found = a; break; }
+                    } else {
+                        float prev = lo;
+                        for (a = lo + step; a <= hi + 1e-4f; a += step) {
+                            if (CLR(a) <= 0) {
+                                float l = prev, r = a;
+                                for (int it = 0; it < 4; it++) { float m = 0.5f * (l + r); if (CLR(m) <= 0) r = m; else l = m; }
+                                found = l;
+                                break;
+                            }
+                            prev = a;
+                        }
+                        if (found == -99) found = hi;  // (nothing in the way: closed)
+                    }
+                } else {
+                    float c0 = CLR(cb);
+                    lo = j == 0 ? -0.6f : -0.2f, hi = fminf(cb + 0.9f, mx);
+                    if (c0 > 0.15f * rf) {  // (off the surface: in until it meets it - if it does, within reach)
+                        float prev = cb;
+                        for (a = cb + step; a <= hi + 1e-4f; a += step) {
+                            if (CLR(a) <= 0) {
+                                float l = prev, r = a;
+                                for (int it = 0; it < 4; it++) { float m = 0.5f * (l + r); if (CLR(m) <= 0) r = m; else l = m; }
+                                found = l;
+                                break;
+                            }
+                            prev = a;
+                        }
+                        if (found == -99) found = cb;
+                    } else if (c0 < 0) {  // (into it: out until clear)
+                        float prev = cb;
+                        for (a = cb - step; a >= lo - 1e-4f; a -= step) {
+                            if (CLR(a) > 0) {
+                                float l = a, r = prev;
+                                for (int it = 0; it < 4; it++) { float m = 0.5f * (l + r); if (CLR(m) > 0) l = m; else r = m; }
+                                found = l;
+                                break;
+                            }
+                            prev = a;
+                        }
+                        if (found == -99) found = lo;
+                    } else found = cb;
+                }
+#undef CLR
+                target = found - cb;
+            }
+            float *fd = &g_fd[h][f][j], mv = 14.0f * (dt > 0 ? dt : 0.011f);
+            *fd += fminf(fmaxf(target - *fd, -mv), mv);
+            fg_turn(P, np, j, ax, *fd);
+            out_a[f][j] = cb + *fd;
+            if (fabsf(*fd) > 1e-5f) {  // (the bones from that joint on)
+                M3 r = m3_axis(ax, *fd);
+                V3 p0 = pos[c->b[j0 + j]];
+                mark_tree(ps, c->b[j0 + j]);
+                for (int i = 0; i < ps->n; i++) {
+                    if (ps->under[i] != 1) continue;
+                    pos[i] = add(p0, m3v(&r, sub(pos[i], p0)));
+                    rot[i] = m3_mul(&r, &rot[i]);
+                }
+            }
+        }
+        out_g[f] = mode != FG_FREE ? fg_clear(F, P, np, 0, wm, A, T, rf) : 0;
+    }
+    if (g_finger_log > 0 && vr_present_count % (uint64_t)g_finger_log == 0) {
+        struct timespec t2;
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        double us = ((double)t2.tv_sec + (double)t2.tv_nsec * 1e-9 - tn) * 1e6;
+        char buf[512];
+        int k = 0;
+        for (int f = 0; f < nf && k < 480; f++)
+            k += snprintf(buf + k, sizeof buf - k, " | %s %.0f/%.0f/%.0f deg off %.2f cm", f == 0 ? "thumb" : f == 1 ? "index" : f == 2 ? "middle" : f == 3 ? "ring" : "little",
+                          out_a[f][0] * 57.3f, out_a[f][1] * 57.3f, out_a[f][2] * 57.3f, out_g[f] / ws * 100);
+        VLOG("fingers: present %llu hand %d %s (%d shapes, %d surface points) %.1f us%s\n", (unsigned long long)vr_present_count, h,
+             mode == FG_GRIP ? "grips" : mode == FG_REST ? "rests" : "free", F->nc, F->ns, us, buf);
+    }
+}
+
 // Hands only (first person, LEGENDSVR_BODY=hands): what's drawn of the player is its two hands, held as the
 // controllers are and where they are from the eyes (camera.c's world places of them), in the model's own still pose
 // (the bind pose: the fingers straight). The game's animated skeleton isn't touched - movement, attachments, physics
@@ -1863,6 +2118,7 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
             // wrist is LEGENDSVR_WRIST_OFFSET back from it
             V3 cx = at3(vb->hand_rot[h]), cz = at3(vb->hand_rot[h] + 6);
             fingers = DIR_MODEL(mul(cz, -1.0f)), palm = DIR_MODEL(mul(cx, (float)side));
+            lay_palm(h, wm, &fingers, &palm);
             V3 grip = POS_MODEL(at3(vb->hand[h]));
             wrist = sub(sub(grip, mul(fingers, g_wrist * vb->scale / sc)), mul(palm, g_palm * vb->scale / sc));
         }
@@ -1877,6 +2133,7 @@ static void hands_pose(Pose *ps, const float *wm, const VrBody *vb) {
         static M3 rot[MAXB];
         for (int i = 0; i < ps->n; i++) pos[i] = bind_pos(ps, i), rot[i] = bind_rot(ps, i);
         bend_fingers(ps, bh, bf, bp, NULL, &vb->fingers[h], pos, rot);
+        finger_grip(ps, h, bh, bf, bp, NULL, pos, rot, &hand, sub(wrist, m3v(&hand, hb)), wm, vb);
         mark_tree(ps, bh);
         for (int i = 0; i < ps->n; i++) {
             if (ps->under[i] != 1) continue;
@@ -2552,6 +2809,8 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
 void vr_body_install(uint64_t title_id) {
     const char *e;
     if ((e = getenv("LEGENDSVR_IK"))) g_ik = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_FINGER_IK"))) g_finger_ik = atoi(e) != 0;
+    if ((e = getenv("LEGENDSVR_FINGER_LOG"))) g_finger_log = atoi(e);
     if ((e = getenv("LEGENDSVR_BODY"))) g_mode = !strcmp(e, "arms") ? BODY_ARMS : !strcmp(e, "game") ? BODY_GAME : BODY_HANDS;
     if ((e = getenv("LEGENDSVR_HIDE_HEAD"))) g_hide_head = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_BODY_TURN"))) g_turn = (float)atof(e);

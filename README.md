@@ -150,6 +150,22 @@ fingers are found by the skeleton's shape (no table of joints to keep). The pose
 thumb-on-a-button poses): no hand is ever stiff and flat. Tracked fingers go through a One Euro filter (no shimmer,
 no lag on quick moves), and a tracked hand sits at your real wrist, so it shows without a controller too.
 
+**Fingers that grip what they hold.** A hand holding a Pokémon, or holding on to the world (a ledge, a rail, a rock -
+climbing), closes finger by finger: each joint, knuckle first, turns in until its part of the finger touches the
+surface and stops there, so the fingers end on it and around it as far as it lets them - round an ear, over a ledge's
+edge, along a body; the thumb the same way, across the palm. A hand resting on a body (petting, pushing) or on the world
+lies along it: its palm laid on the surface, each joint bending in to meet it (a curved head: the fingers follow it) or
+lifting out of it. The surface: the bodies' shapes near the hand as drawn, or the world's surface under the hand - a few
+thin rays once when it comes to rest (none while it stays). Free hands keep your fingers as above. About 15-60 us a hand.
+
+**Nothing comes into your face.** A small sphere just ahead of your eyes (9 cm, 4 cm ahead) is kept off every body's
+mesh - its face, its eyes, a crest, not just its rough shape - so you can get nose to nose with anyone and the picture
+never cuts into them. They give way as a person would: the head and neck turn a little (a trunk, neck and head 17
+degrees in all), then they step back through their own movement, at a walk; you are never moved. A Pokémon you hold is
+turned in your hands so its head goes beside yours, and only moved off your hands if that can't clear it. Every part of
+you - head, chest, arms, the hands as you hold them - meets every part of them the same way: their joints give and spring
+back; an arm of theirs against you swings down and out of the way.
+
 **Cutscenes, talks and battles: first person** - you're there, from your character's eyes, as the game moves it
 (`cutscene = follow`, `battle = follow`, the defaults). Your eyes stay in your character's body (found once, then kept
 for good - the cutscene camera looks at whoever acts, never where you are) and face the way its body faces: the
@@ -529,7 +545,7 @@ latency), `LEGENDSVR_TEST_EYEYAW=1` (±20° per eye: shows which eye each frame 
 slowly: the simulated headset has none), `LEGENDSVR_IK_LOG=1` (each arm's target and where its wrist got to),
 `LEGENDSVR_WORLD=0` (the hands pass into the world, the held Pokémon too - an A/B), `LEGENDSVR_ARM_WORLD=0` (the
 forearms and elbows pass into the world and bodies, as before - their depth still measured: the IK check's `apen=`),
-`LEGENDSVR_SHOVE=0` (nothing shoved), `LEGENDSVR_CLIMB=0` (no climbing - an A/B), `LEGENDSVR_CLIMB_LOG=<presents>` (the
+`LEGENDSVR_SHOVE=0` (nothing shoved), `LEGENDSVR_REACT=0` (bodies don't yield, the camera's sphere off - an A/B), `LEGENDSVR_FINGER_IK=0` (the fingers as the controllers have them, holding or not - an A/B), `LEGENDSVR_FINGER_LOG=<presents>` (each hand's grip every that many presents: grips / rests / free, each finger's angles and how far it is off the surface, the cost; and once a skeleton, each hand's finger joints and their lengths), `LEGENDSVR_TEST_POSE_AIM=l|r` / `LEGENDSVR_TEST_POSE_DIST=<eye heights>` / `LEGENDSVR_TEST_POSE_DIR=x,y,z` (the sweep's outside views at that hand, from that far, the front view from that way round - close-ups), `LEGENDSVR_CLIMB=0` (no climbing - an A/B), `LEGENDSVR_CLIMB_LOG=<presents>` (the
 climb's state every that many presents - the hands holding, the feet, the move, the controllers' miss of their anchors in
 room meters, the steps, the queries, the cost - and why a squeeze took nothing), `LEGENDSVR_CLIMB_TRACE=1` (each step of
 the player while climbing: where, the game's velocity, the gravity it adds), `LEGENDSVR_CLIMB_TAU=<s>` (the pull followed

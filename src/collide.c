@@ -1869,6 +1869,7 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
             if (held && pc[j].arm >= 0 && (g_hold.hands >> pc[j].arm & 1)) continue;  // (the hand holding it, and its arm: they bend round it)
             V3 cb, cp;
             float d = seg_seg(c->a, c->b, pc[j].a, pc[j].b, &cb, &cp), pen = cr + pc[j].r - d, ccr = cr;
+            if (pc[j].hand >= 0) pen -= SHOVE_DEAD;  // (a hand resting on it, petting it, doesn't make it give - one pressed in does)
             bool comfort = false;
             if (pc[j].hand == -3) {
                 // (the camera's sphere, just ahead of the eyes: against the shape and the mesh outside it - its vertices there (a

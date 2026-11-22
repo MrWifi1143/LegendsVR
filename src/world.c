@@ -83,6 +83,7 @@ static int g_log;           // (LEGENDSVR_WORLD_LOG=<presents>: the hands' conta
 static uint32_t g_mask;     // (LEGENDSVR_WORLD_MASK=<hex>: the layers asked - tests)
 static int g_probe;         // (LEGENDSVR_WORLD_PROBE=1|2|3: research - what's around now and then: 1 the walls ahead, the ground,
                             // each layer alone once; 2 each layer alone around; 3 slopes and steps around, once)
+static int g_fingers = 1;  // (LEGENDSVR_FINGER_IK=0: no surface sampled for the fingers)
 static int g_trace;         // (LEGENDSVR_WORLD_TRACE=1: each hand, each frame - tests)
 static int g_force_rays;    // (probe 5: the rays a sphere is cast with, whatever its size)
 static int g_zacast = 1;    // (Z-A: the game's own sphere cast for spheres of 2 cm and more - LEGENDSVR_WORLD_ZACAST=0: rays instead)
@@ -619,6 +620,70 @@ static void arm_service(struct Cpu *c, float sc, double t) {
     }
 }
 
+// The surface under a resting or anchored hand, for its fingers (body.c's finger grip): when a hand comes to rest on the
+// world (or moves 1.5 cm on it), a few thin rays once (asked nothing more while it stays) - in the surface's frame (D into
+// it, F the fingers along it): three down under the fingers, three back from past the fingertips at three depths (a ledge's
+// or a rail's far face), one up from under (a rail's underside), one on from behind the palm (its near face, for the thumb);
+// each surface point met with its normal, and the rest point's own. The fingers take the nearest point's plane at each spot
+#define SURF_MAX 12
+typedef struct { int n; V3 p[SURF_MAX], nn[SURF_MAX], at, nat; double t; int rays; } WSurf;
+static WSurf g_surf[2];
+static int g_surf_q;  // (rays asked for the fingers since the last log)
+static void surf_sample(struct Cpu *c, int hd, V3 got, V3 n, V3 fz, float sc, double t) {
+    WSurf *S = &g_surf[hd];
+    if (S->n && len(sub(got, S->at)) < 0.015f * sc && dot(n, S->nat) > 0.9f) return;  // (still where it was sampled)
+    if (S->n && t - S->t < 0.1) return;
+    V3 D = mul(n, -1.0f), F = sub(mul(fz, -1.0f), mul(n, dot(mul(fz, -1.0f), n)));
+    if (len(F) < 0.2f) F = cross3(n, fabsf(n.y) < 0.9f ? v3(0, 1, 0) : v3(1, 0, 0));
+    F = norm(F);
+    V3 K = add(got, mul(F, 0.04f * sc));  // (the knuckles)
+    V3 from[8], to[8];
+    int k = 0;
+    for (int i = 0; i < 3; i++) {  // (down under the fingers)
+        V3 a = add(add(K, mul(F, (0.035f * (float)i) * sc)), mul(D, -0.03f * sc));
+        from[k] = a, to[k++] = add(a, mul(D, 0.12f * sc));
+    }
+    for (int i = 0; i < 3; i++) {  // (back from past the tips: a far face)
+        static const float y[3] = {0.02f, 0.045f, 0.075f};
+        V3 a = add(add(K, mul(F, 0.14f * sc)), mul(D, (y[i] + 0.035f) * sc));
+        from[k] = a, to[k++] = add(a, mul(F, -0.16f * sc));
+    }
+    {   // (up from under: an underside)
+        V3 a = add(add(K, mul(F, 0.03f * sc)), mul(D, 0.14f * sc));
+        from[k] = a, to[k++] = add(a, mul(D, -0.10f * sc));
+    }
+    {   // (on from behind the palm: a near face)
+        V3 a = add(add(got, mul(F, -0.09f * sc)), mul(D, 0.07f * sc));
+        from[k] = a, to[k++] = add(a, mul(F, 0.13f * sc));
+    }
+    WSurf o = {0};
+    o.p[o.n] = add(got, mul(D, R_MID * sc)), o.nn[o.n++] = n;  // (where it rests)
+    for (int i = 0; i < k; i++) {
+        Hit h;
+        int r = cast(c, from[i], to[i], 0.004f * sc, g_mask, &h);
+        g_surf_q++, o.rays++;
+        if (r < 0) return;  // (the world's step began: next frame)
+        V3 u = norm(sub(to[i], from[i]));
+        if (r == 1 && dot(h.n, u) < -0.2f && dot(sub(from[i], h.p), h.n) > 0) o.p[o.n] = h.p, o.nn[o.n++] = h.n;  // (a face it came at)
+        if (g_trace && r == 1) VLOG("world trace surf hand %d ray %d meets %.3f %.3f %.3f normal %+.2f %+.2f %+.2f\n", hd, i, h.p.x, h.p.y, h.p.z, h.n.x, h.n.y, h.n.z);
+    }
+    o.at = got, o.nat = n, o.t = t;
+    pthread_mutex_lock(&g_plk);
+    *S = o;
+    pthread_mutex_unlock(&g_plk);
+}
+int vr_world_hand_surface(int h, float (*p)[3], float (*n)[3], int max) {
+    if (h < 0 || h > 1 || !g_on || !g_ok) return 0;
+    pthread_mutex_lock(&g_plk);
+    int k = 0;
+    for (int i = 0; i < g_surf[h].n && k < max; i++, k++) {
+        p[k][0] = g_surf[h].p[i].x, p[k][1] = g_surf[h].p[i].y, p[k][2] = g_surf[h].p[i].z;
+        n[k][0] = g_surf[h].nn[i].x, n[k][1] = g_surf[h].nn[i].y, n[k][2] = g_surf[h].nn[i].z;
+    }
+    pthread_mutex_unlock(&g_plk);
+    return k;
+}
+
 void vr_world_hands(struct Cpu *c, VrBody *b) {
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t last;
@@ -725,6 +790,10 @@ void vr_world_hands(struct Cpu *c, VrBody *b) {
                           (unsigned long long)vr_present_count, hd, H->mode == W_TOUCH ? "touch" : H->mode == W_LOST ? "lost" : "free", want.x, want.y, want.z,
                           hand.x, hand.y, hand.z, H->r.x, H->r.y, H->r.z, got.x, got.y, got.z, met, n.x, n.y, n.z);
         H->r = got, H->tip = tipd, H->want_prev = want, H->t = t, H->have = true;
+        if (g_fingers && !busy) {  // (the fingers' surface: sampled at rest, dropped once the hand is 5 cm off it)
+            if (H->mode == W_TOUCH) surf_sample(c, hd, got, H->n, fz, sc, t);
+            else if (g_surf[hd].n && len(sub(got, g_surf[hd].at)) > 0.05f * sc) { pthread_mutex_lock(&g_plk); g_surf[hd].n = 0; pthread_mutex_unlock(&g_plk); }
+        }
         if (H->mode == W_TOUCH) {  // (where it rests)
             ctouch[hd] = true, crest[hd][0] = got.x, crest[hd][1] = got.y, crest[hd][2] = got.z, ctn[hd][0] = n.x, ctn[hd][1] = n.y, ctn[hd][2] = n.z;
         }
@@ -743,12 +812,12 @@ void vr_world_hands(struct Cpu *c, VrBody *b) {
         int n = g_hands_n ? g_hands_n : 1;
         VLOG("world: present %llu - hands %s / %s (%.3f / %.3f m in), %.1f queries a frame, %.1f us a frame (max %.1f; the longest query %.1f us, %d over "
              "0.2 ms), %d frames in the world's step (no queries; %d queries not asked), %d for the feet, %d steps %.2f ms (max %.2f), %d let go; "
-             "arms: %d queries, %d surfaces met, planes kept %d / %d\n",
+             "arms: %d queries, %d surfaces met, planes kept %d / %d; fingers: %d rays, surface points %d / %d\n",
              (unsigned long long)vr_present_count, g_h[0].mode == W_TOUCH ? "touch" : g_h[0].mode == W_LOST ? "lost" : "free",
              g_h[1].mode == W_TOUCH ? "touch" : g_h[1].mode == W_LOST ? "lost" : "free", g_h[0].depth, g_h[1].depth,
              (double)g_ncast / n, g_hands_cost / n * 1e6, g_hands_max * 1e6, g_cast_max * 1e6, g_nslow, g_busy_frames, g_nbusy, g_gr_n,
-             g_nstep, g_nstep ? g_step_t / g_nstep * 1e3 : 0, g_step_max * 1e3, g_lost_n, g_arm_q, g_arm_hits, g_arm[0].n, g_arm[1].n);
-        g_arm_q = g_arm_hits = 0;
+             g_nstep, g_nstep ? g_step_t / g_nstep * 1e3 : 0, g_step_max * 1e3, g_lost_n, g_arm_q, g_arm_hits, g_arm[0].n, g_arm[1].n, g_surf_q, g_surf[0].n, g_surf[1].n);
+        g_arm_q = g_arm_hits = g_surf_q = 0;
         g_hands_cost = g_hands_max = 0, g_hands_n = 0, g_ncast = 0, g_cost = 0, g_cast_max = 0, g_nslow = 0, g_busy_frames = 0, g_nbusy = 0, g_gr_n = 0;
         g_step_t = g_step_max = 0, g_nstep = 0;
     }
@@ -768,6 +837,7 @@ void vr_world_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_WORLD_LOG"))) g_log = atoi(e);
     if ((e = getenv("LEGENDSVR_WORLD_PROBE"))) g_probe = atoi(e);
     if ((e = getenv("LEGENDSVR_WORLD_TRACE"))) g_trace = atoi(e);
+    if ((e = getenv("LEGENDSVR_FINGER_IK"))) g_fingers = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_WORLD_RAYS"))) g_rays = atoi(e) >= 1 && atoi(e) <= 9 ? atoi(e) : 5;
     g_zacast = (e = getenv("LEGENDSVR_WORLD_ZACAST")) ? atoi(e) != 0 : !getenv("LEGENDSVR_WORLD_RAYS");
     g_mask = g_za ? ZA_LAYERS : PLA_GROUND_LAYERS;

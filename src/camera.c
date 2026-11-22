@@ -1051,7 +1051,25 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (whole < 0) whole = getenv("LEGENDSVR_TEST_POSE_FRAME") && !strcmp(getenv("LEGENDSVR_TEST_POSE_FRAME"), "body");
         V3 tgt = sub(hj, mul(Yb, (whole ? 0.52f : 0.28f) * ch));
         V3 d = norm(TO_WORLD(v3(dir[sview][0], dir[sview][1], dir[sview][2])));
-        V3 pos = add(tgt, mul(d, (whole ? 1.3f : 0.8f) * ch));
+        // (LEGENDSVR_TEST_POSE_AIM=l|r: at that hand (body.c's last posed wrist and fingers' middle) - close-ups;
+        // LEGENDSVR_TEST_POSE_DIST=<eye heights>: from that far; LEGENDSVR_TEST_POSE_DIR="x,y,z": the views' way round (the
+        // character's frame, -z ahead) for the front view instead)
+        static int aim = -2;
+        static float vdist = -1, vdir[3];
+        static int hdir = -1;
+        if (aim == -2) {
+            const char *e = getenv("LEGENDSVR_TEST_POSE_AIM");
+            aim = e ? (strchr(e, 'r') ? 1 : strchr(e, 'l') ? 0 : -1) : -1;
+            vdist = getenv("LEGENDSVR_TEST_POSE_DIST") ? (float)atof(getenv("LEGENDSVR_TEST_POSE_DIST")) : 0;
+            hdir = getenv("LEGENDSVR_TEST_POSE_DIR") && sscanf(getenv("LEGENDSVR_TEST_POSE_DIR"), "%f,%f,%f", &vdir[0], &vdir[1], &vdir[2]) == 3;
+        }
+        VrArmPose ap;
+        if (aim >= 0 && vr_body_arm_pose(aim, &ap) && ap.ok) {
+            V3 w = v3(ap.w[0], ap.w[1], ap.w[2]), e = v3(ap.e[0], ap.e[1], ap.e[2]);
+            tgt = add(w, mul(norm(sub(w, e)), 0.06f * g_scale));  // (the hand's middle: past the wrist along the forearm)
+        }
+        if (hdir && sview == SV_FRONT) d = norm(TO_WORLD(v3(vdir[0], vdir[1], vdir[2])));
+        V3 pos = add(tgt, mul(d, (vdist > 0 ? vdist : whole ? 1.3f : 0.8f) * ch));
         V3 up = sview == SV_ABOVE ? mul(Zb, -1.0f) : Yb;  // (from above: the character's ahead up the picture)
         Z = norm(sub(pos, tgt)), X = norm(cross(up, Z)), Y = cross(Z, X), eye = pos;
     }
