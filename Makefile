@@ -11,7 +11,7 @@ build/libvrmod.so: src/vrmod.c src/camera.c src/body.c src/input.c src/throw.c s
 	$(CC) $(CFLAGS) -shared -o $@ src/vrmod.c src/camera.c src/body.c src/input.c src/throw.c src/config.c src/draw.c src/model.c src/romfs.c src/realball.c src/menu.c src/collide.c src/world.c src/climb.c $(LDLIBS)
 
 # the shaders - the balls, their models, the height menu (SPIR-V, committed as src/ball_spv.h: a build needs no glslc)
-shaders: shaders/ball.vert shaders/ball.frag shaders/mesh.vert shaders/mesh.frag shaders/flat.vert shaders/flat.frag
+shaders: shaders/scene.glsl shaders/ball.vert shaders/ball.frag shaders/mesh.vert shaders/mesh.frag shaders/flat.vert shaders/flat.frag
 	python3 shaders/gen.py
 
 # the height menu's text (DejaVu Sans, committed as src/font_data.h: a build needs neither the font nor PIL)

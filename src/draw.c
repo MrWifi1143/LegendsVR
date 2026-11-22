@@ -64,6 +64,26 @@ static VkShaderModule module(const uint32_t *code, size_t bytes) {
     return m;
 }
 
+// (the descriptor set layout, pool, sampler and pipeline layout the balls' drawing shares - over the picture and in it)
+static bool common_objects(void) {
+    if (!g_layout) {
+        VkDescriptorSetLayoutBinding bd = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &bd};
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 40};
+        VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 40, 1, &ps};
+        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;  // (one mip each)
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, si.maxLod = 0;
+        if (vkCreateDescriptorSetLayout(g_dev, &dli, NULL, &g_dsl) != VK_SUCCESS || vkCreateDescriptorPool(g_dev, &dpi, NULL, &g_dpool) != VK_SUCCESS ||
+            vkCreateSampler(g_dev, &si, NULL, &g_samp) != VK_SUCCESS) return false;
+        VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MeshPush)};
+        VkDescriptorSetLayout sets[2] = {g_dsl, g_dsl};  // (0: the icon, 1: a model's color texture)
+        VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 2, sets, 1, &pr};
+        if (vkCreatePipelineLayout(g_dev, &li, NULL, &g_layout) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
 static bool pipeline(VkFormat fmt) {
     if (g_pipe && fmt == g_fmt) return true;
     if (g_failed || !g_dev) return false;
@@ -79,21 +99,7 @@ static bool pipeline(VkFormat fmt) {
     VkSubpassDescription sp = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, NULL, 1, &ref, NULL, &dref};
     VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 2, ats, 1, &sp};
     if (vkCreateRenderPass(g_dev, &rpi, NULL, &g_rp) != VK_SUCCESS) { g_failed = true; return false; }
-    if (!g_layout) {
-        VkDescriptorSetLayoutBinding bd = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
-        VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &bd};
-        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 40};
-        VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 40, 1, &ps};
-        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        si.magFilter = si.minFilter = VK_FILTER_LINEAR, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;  // (one mip each)
-        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, si.maxLod = 0;
-        if (vkCreateDescriptorSetLayout(g_dev, &dli, NULL, &g_dsl) != VK_SUCCESS || vkCreateDescriptorPool(g_dev, &dpi, NULL, &g_dpool) != VK_SUCCESS ||
-            vkCreateSampler(g_dev, &si, NULL, &g_samp) != VK_SUCCESS) { g_failed = true; return false; }
-        VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MeshPush)};
-        VkDescriptorSetLayout sets[2] = {g_dsl, g_dsl};  // (0: the icon, 1: a model's color texture)
-        VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 2, sets, 1, &pr};
-        if (vkCreatePipelineLayout(g_dev, &li, NULL, &g_layout) != VK_SUCCESS) { g_failed = true; return false; }
-    }
+    if (!common_objects()) { g_failed = true; return false; }
     VkShaderModule vs = module(k_ball_vert, sizeof k_ball_vert), fs = module(k_ball_frag, sizeof k_ball_frag);
     VkPipelineShaderStageCreateInfo st[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main"},
@@ -521,6 +527,288 @@ void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, ui
         vkCmdDraw(cb, 4, 1, 0, 0);
     }
     vkCmdEndRenderPass(cb);
+}
+
+// ---- in the scene (vrmod.c larecomp_plugin_scene_draw - the recomp's call where the game's 3D scene is done and its
+// interface not yet, plugin.h): the same balls drawn into the game's own picture, each fragment tested against the
+// scene's depth (shaders/scene.glsl: the game's projection from its per-view constants) - a coat's edge, an arm or the
+// fingers in front hide them; lit by the picture's own brightness around them (the picture shrunk to 64 x 64 and its
+// mips, each frame). Our own depth (cleared) sorts the balls' faces among themselves.
+#include "plugin.h"
+typedef struct { float r0[4], r1[4], r2[4], tn[4], up[4], misc[4], paint[4], dz[4]; } SMeshPush;
+typedef struct { float c_r[4], up[4], face[4], tn[4], top[4], dz[4], px[4]; } SBallPush;
+static VkPipelineLayout g_slayout;
+static VkPipeline g_sbpipe, g_smpipe;  // (the plain balls, the models: in the scene)
+static VkFormat g_sfmt;
+static bool g_sfailed;
+static VkDescriptorPool g_sdpool;
+static VkDescriptorSet g_sdset[16], g_savg_set;  // (the scene's depth: a set for each call, round; the shrunk picture)
+static int g_sdnext;
+static VkSampler g_snear, g_smip;
+static struct { VkImage img; VkDeviceMemory mem; VkImageView view; bool laid; } g_avg;  // (64 x 64 RGBA8, 7 mips)
+#define AVG_N 64
+#define AVG_MIPS 7
+static struct { VkImage img; VkDeviceMemory mem; VkImageView view; uint32_t w, h; bool laid; } g_sdep[8];  // (our own depth, by size)
+
+static bool own_image(VkImageCreateInfo *ii, VkImageAspectFlags aspect, VkImage *img, VkDeviceMemory *mem, VkImageView *view) {
+    VkMemoryRequirements mr;
+    if (vkCreateImage(g_dev, ii, NULL, img) != VK_SUCCESS) return false;
+    vkGetImageMemoryRequirements(g_dev, *img, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_dev, &ai, NULL, mem) != VK_SUCCESS) return false;
+    vkBindImageMemory(g_dev, *img, *mem, 0);
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, *img, VK_IMAGE_VIEW_TYPE_2D, ii->format, {0},
+                                {aspect, 0, ii->mipLevels, 0, 1}};
+    return vkCreateImageView(g_dev, &vi, NULL, view) == VK_SUCCESS;
+}
+
+static bool scene_objects(VkFormat fmt) {
+    if (g_sfailed) return false;
+    if (g_smpipe && fmt == g_sfmt) return true;
+    if (!common_objects()) { g_sfailed = true; return false; }
+    if (!g_slayout) {
+        VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(SMeshPush)};
+        VkDescriptorSetLayout sets[4] = {g_dsl, g_dsl, g_dsl, g_dsl};  // (the icon, the model's texture, the scene's depth, the shrunk picture)
+        VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 4, sets, 1, &pr};
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 17};
+        VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 17, 1, &ps};
+        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_NEAREST, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, si.maxLod = 0;
+        VkSamplerCreateInfo mi = si;
+        mi.magFilter = mi.minFilter = VK_FILTER_LINEAR, mi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, mi.maxLod = AVG_MIPS;
+        if (vkCreatePipelineLayout(g_dev, &li, NULL, &g_slayout) != VK_SUCCESS || vkCreateDescriptorPool(g_dev, &dpi, NULL, &g_sdpool) != VK_SUCCESS ||
+            vkCreateSampler(g_dev, &si, NULL, &g_snear) != VK_SUCCESS || vkCreateSampler(g_dev, &mi, NULL, &g_smip) != VK_SUCCESS) {
+            g_sfailed = true;
+            return false;
+        }
+        VkDescriptorSetLayout l17[17];
+        for (int i = 0; i < 17; i++) l17[i] = g_dsl;
+        VkDescriptorSet sets17[17];
+        VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_sdpool, 17, l17};
+        VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {AVG_N, AVG_N, 1}, AVG_MIPS, 1,
+                                VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        if (vkAllocateDescriptorSets(g_dev, &da, sets17) != VK_SUCCESS || !own_image(&ii, VK_IMAGE_ASPECT_COLOR_BIT, &g_avg.img, &g_avg.mem, &g_avg.view)) {
+            g_sfailed = true;
+            VLOG("draw: in the scene - no descriptor sets / picture image (over the picture instead)\n");
+            return false;
+        }
+        memcpy(g_sdset, sets17, sizeof g_sdset), g_savg_set = sets17[16];
+        VkDescriptorImageInfo di = {g_smip, g_avg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_savg_set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di};
+        vkUpdateDescriptorSets(g_dev, 1, &wd, 0, NULL);
+    }
+    if (g_smpipe) vkDestroyPipeline(g_dev, g_smpipe, NULL), g_smpipe = VK_NULL_HANDLE;  // (a new format: rare)
+    if (g_sbpipe) vkDestroyPipeline(g_dev, g_sbpipe, NULL), g_sbpipe = VK_NULL_HANDLE;
+    VkFormat dfmt = VK_FORMAT_D32_SFLOAT;
+    VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &fmt, dfmt, VK_FORMAT_UNDEFINED};
+    VkShaderModule vs = module(k_mesh_vert, sizeof k_mesh_vert), fs = module(k_mesh_frag_scene, sizeof k_mesh_frag_scene);
+    VkPipelineShaderStageCreateInfo st[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main"}};
+    VkVertexInputBindingDescription vb = {0, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription va[3] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+                                               {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}};
+    VkPipelineVertexInputStateCreateInfo mvi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 1, &vb, 3, va};
+    VkPipelineVertexInputStateCreateInfo bvi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo mia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineInputAssemblyStateCreateInfo bia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP};
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo mds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    mds.depthTestEnable = mds.depthWriteEnable = VK_TRUE, mds.depthCompareOp = VK_COMPARE_OP_GREATER;  // (ours, reversed)
+    VkPipelineDepthStencilStateCreateInfo bds = mds;  // (the plain balls write none: after the models, on top of them)
+    bds.depthWriteEnable = VK_FALSE, bds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    VkPipelineColorBlendAttachmentState mba = {VK_FALSE, 0, 0, 0, 0, 0, 0, 0xf};
+    VkPipelineColorBlendAttachmentState bba = {VK_TRUE, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                                               VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, 0xf};
+    VkPipelineColorBlendStateCreateInfo mcb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}, bcb;
+    mcb.attachmentCount = 1, mcb.pAttachments = &mba;
+    bcb = mcb, bcb.pAttachments = &bba;
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};
+    VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rci};
+    pi.stageCount = 2, pi.pStages = st, pi.pVertexInputState = &mvi, pi.pInputAssemblyState = &mia, pi.pViewportState = &vp;
+    pi.pRasterizationState = &rs, pi.pMultisampleState = &ms, pi.pColorBlendState = &mcb, pi.pDynamicState = &ds;
+    pi.pDepthStencilState = &mds, pi.layout = g_slayout;
+    VkResult r = vs && fs ? vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_smpipe) : VK_ERROR_INITIALIZATION_FAILED;
+    if (vs) vkDestroyShaderModule(g_dev, vs, NULL);
+    if (fs) vkDestroyShaderModule(g_dev, fs, NULL);
+    if (r == VK_SUCCESS) {
+        vs = module(k_ball_vert, sizeof k_ball_vert), fs = module(k_ball_frag_scene, sizeof k_ball_frag_scene);
+        st[0].module = vs, st[1].module = fs;
+        pi.pVertexInputState = &bvi, pi.pInputAssemblyState = &bia, pi.pDepthStencilState = &bds, pi.pColorBlendState = &bcb;
+        r = vs && fs ? vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_sbpipe) : VK_ERROR_INITIALIZATION_FAILED;
+        if (vs) vkDestroyShaderModule(g_dev, vs, NULL);
+        if (fs) vkDestroyShaderModule(g_dev, fs, NULL);
+    }
+    if (r != VK_SUCCESS) { VLOG("draw: in the scene - no pipeline (%d): over the picture instead\n", (int)r); g_sfailed = true; return false; }
+    g_sfmt = fmt;
+    VLOG("draw: the belt's balls drawn in the scene, against its depth (the picture's format %d)\n", (int)fmt);
+    return true;
+}
+
+static bool is_srgb(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return true;
+    default: return false;
+    }
+}
+static void full_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+static void to_general(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, uint32_t levels) {
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img,
+                              {aspect, 0, levels, 0, 1}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+// the game's depth from its projection (column-major, as its per-view constants hold it): (a z + b) / -z; false: not a
+// projection of that shape (then no depth test - logged once)
+static bool depth_of_proj(const VrShot *s, float *a, float *b) {
+    const float *P = s->proj;
+    if (!s->has_proj) return false;
+    if (fabsf(P[11] + 1) < 1e-3f && fabsf(P[15]) < 1e-3f && fabsf(P[3]) < 1e-3f && fabsf(P[7]) < 1e-3f) { *a = P[10], *b = P[14]; return true; }
+    if (fabsf(P[14] + 1) < 1e-3f && fabsf(P[15]) < 1e-3f && fabsf(P[12]) < 1e-3f && fabsf(P[13]) < 1e-3f) { *a = P[10], *b = P[11]; return true; }  // (rows)
+    return false;
+}
+
+bool vr_draw_balls_scene(const void *scene_draw, const VrShot *s) {
+    const LarecompSceneDraw *sd = scene_draw;
+    if (!s->valid || s->rx <= 0 || s->ry <= 0 || !sd->color_view || !sd->color_w || !sd->color_h) return false;
+    VkCommandBuffer cb = sd->cb;
+    VrBall balls[12];
+    vr_belt_in_scene = true;  // (throw.c: the depth hides them behind your arm - no stopgap)
+    int n = vr_belt_balls(s, balls, 12);
+    vr_belt_in_scene = false;
+    if (n <= 0) return true;  // (nothing to draw: done here all the same)
+    if (!scene_objects(sd->color_format)) return false;
+    uint32_t w = sd->color_w, h = sd->color_h;
+    int di = -1;  // (our own depth, the picture's size)
+    for (int i = 0; i < 8 && di < 0; i++) if (g_sdep[i].img && g_sdep[i].w == w && g_sdep[i].h == h) di = i;
+    for (int i = 0; i < 8 && di < 0; i++)
+        if (!g_sdep[i].img) {
+            VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_D32_SFLOAT, {w, h, 1}, 1, 1,
+                                    VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT};
+            if (!own_image(&ii, VK_IMAGE_ASPECT_DEPTH_BIT, &g_sdep[i].img, &g_sdep[i].mem, &g_sdep[i].view)) { g_sdep[i].img = VK_NULL_HANDLE; break; }
+            g_sdep[i].w = w, g_sdep[i].h = h, di = i;
+        }
+    if (di < 0) return false;  // (more picture sizes than ever expected: over the picture)
+    Icon *ic[12];
+    Icon *blank = icon(cb, 0, 0, false);
+    if (!blank->ready) return false;
+    Model *md[12];
+    for (int i = 0; i < n; i++) {
+        ic[i] = balls[i].species ? icon(cb, balls[i].species, balls[i].form, balls[i].shiny) : blank;
+        md[i] = model(cb, balls[i].model);
+    }
+    // the game's depth: how its values come from distances
+    float A = 0, B = 0, unit = s->unit > 0 ? s->unit : 1.0f;
+    bool dok = sd->depth && sd->depth_view && depth_of_proj(s, &A, &B);
+    {
+        static int said;
+        if (!said || (said == 1 && dok)) {
+            said = dok ? 2 : 1;
+            VLOG("draw: in the scene: picture %ux%u fmt %d, depth %ux%u fmt %d (%s), projection depth (%.4f z + %.4f) / -z, %.3f units a meter%s\n",
+                 w, h, (int)sd->color_format, sd->depth_w, sd->depth_h, (int)sd->depth_format, sd->depth ? "the scene's" : "none",
+                 A, B, unit, sd->origin_lower_left ? ", stored bottom row first" : "");
+        }
+    }
+    VkDescriptorSet dset = g_sdset[g_sdnext++ & 15];
+    if (dok) {
+        VkDescriptorImageInfo dii = {g_snear, sd->depth_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, dset, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dii};
+        vkUpdateDescriptorSets(g_dev, 1, &wd, 0, NULL);
+    } else dset = g_savg_set;  // (unused - the flag says no depth: any valid set)
+    // the picture shrunk (its light around each ball): 64 x 64, then its mips
+    if (!g_avg.laid) to_general(cb, g_avg.img, VK_IMAGE_ASPECT_COLOR_BIT, AVG_MIPS), g_avg.laid = true;
+    if (!g_sdep[di].laid) to_general(cb, g_sdep[di].img, VK_IMAGE_ASPECT_DEPTH_BIT, 1), g_sdep[di].laid = true;
+    full_barrier(cb);
+    VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
+                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {AVG_N, AVG_N, 1}}};
+    vkCmdBlitImage(cb, sd->color, VK_IMAGE_LAYOUT_GENERAL, g_avg.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+    for (uint32_t m = 1; m < AVG_MIPS; m++) {
+        full_barrier(cb);
+        int32_t a = AVG_N >> (m - 1), b = AVG_N >> m;
+        VkImageBlit mb = {{VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, 1}, {{0, 0, 0}, {a, a, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1}, {{0, 0, 0}, {b, b, 1}}};
+        vkCmdBlitImage(cb, g_avg.img, VK_IMAGE_LAYOUT_GENERAL, g_avg.img, VK_IMAGE_LAYOUT_GENERAL, 1, &mb, VK_FILTER_LINEAR);
+    }
+    full_barrier(cb);
+    VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, sd->color_view, VK_IMAGE_LAYOUT_GENERAL};
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, g_sdep[di].view, VK_IMAGE_LAYOUT_GENERAL};
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, da.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, da.clearValue.depthStencil.depth = 0.0f;
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{0, 0}, {w, h}}, 1, 0, 1, &ca, &da, NULL};
+    vkCmdBeginRendering(cb, &ri);
+    // (stored bottom row first: the picture drawn upside down - a negative-height viewport)
+    VkViewport v = sd->origin_lower_left ? (VkViewport){0, (float)h, (float)w, -(float)h, 0, 1} : (VkViewport){0, 0, (float)w, (float)h, 0, 1};
+    VkRect2D sc = {{0, 0}, {w, h}};
+    vkCmdSetViewport(cb, 0, 1, &v);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    float fl = (is_srgb(sd->color_format) ? 0.0f : 1.0f) + (dok ? 2.0f : 0.0f) + (dok && sd->depth_minus_one ? 4.0f : 0.0f);
+    float dz[4] = {A, B, unit, fl};
+    static const float up[3] = {0, 1, 0};
+    float ue[3];
+    inv_rot(s->pose.q, up, ue);
+    bool bound = false;
+    for (int i = 0; i < n; i++) {  // (the models first)
+        const VrBall *b = &balls[i];
+        if (!md[i]) continue;
+        float rel[3] = {b->p[0] - s->pose.p[0], b->p[1] - s->pose.p[1], b->p[2] - s->pose.p[2]}, c[3];
+        inv_rot(s->pose.q, rel, c);
+        if (-c[2] < b->r * 1.5f) continue;
+        float Y[3] = {b->up[0], b->up[1], b->up[2]}, Z[3] = {b->face[0], b->face[1], b->face[2]};
+        float X[3] = {Y[1] * Z[2] - Y[2] * Z[1], Y[2] * Z[0] - Y[0] * Z[2], Y[0] * Z[1] - Y[1] * Z[0]}, xe[3], ye[3], ze[3];
+        float k = b->r / md[i]->radius;
+        inv_rot(s->pose.q, X, xe), inv_rot(s->pose.q, Y, ye), inv_rot(s->pose.q, Z, ze);
+        SMeshPush p = {{xe[0] * k, ye[0] * k, ze[0] * k, c[0]}, {xe[1] * k, ye[1] * k, ze[1] * k, c[1]}, {xe[2] * k, ye[2] * k, ze[2] * k, c[2]},
+                       {s->rx, s->ry, 0.01f, 1.0f / (float)w}, {ue[0], ue[1], ue[2], 0},
+                       {b->highlight, ic[i] != blank && (g_marks & 1) ? 1.0f : 0.0f, ic[i] != blank && ic[i]->has_paint && (g_marks & 2) ? 1.0f : 0.0f,
+                        1.0f / (float)h},
+                       {ic[i]->paint[0], ic[i]->paint[1], ic[i]->paint[2], 1}, {dz[0], dz[1], dz[2], dz[3]}};
+        if (!bound) {
+            bound = true;
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_smpipe);
+            VkDescriptorSet sets2[2] = {dset, g_savg_set};
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_slayout, 2, 2, sets2, 0, NULL);
+        }
+        VkDescriptorSet sets[2] = {ic[i]->set, md[i]->alb.set};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_slayout, 0, 2, sets, 0, NULL);
+        vkCmdPushConstants(cb, g_slayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cb, 0, 1, &md[i]->vb, &zero);
+        vkCmdBindIndexBuffer(cb, md[i]->ib, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cb, md[i]->ni, 1, 0, 0, 0);
+    }
+    bool bbound = false;
+    for (int i = 0; i < n; i++) {  // (the plain balls: no model for them)
+        const VrBall *b = &balls[i];
+        if (md[i]) continue;
+        float rel[3] = {b->p[0] - s->pose.p[0], b->p[1] - s->pose.p[1], b->p[2] - s->pose.p[2]}, c[3], u[3], f[3];
+        inv_rot(s->pose.q, rel, c);
+        if (-c[2] < b->r * 1.5f) continue;
+        inv_rot(s->pose.q, up, u);
+        inv_rot(s->pose.q, b->face, f);
+        if (!bbound) {
+            bbound = true;
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_sbpipe);
+            VkDescriptorSet sets2[3] = {blank->set, dset, g_savg_set};
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_slayout, 1, 3, sets2, 0, NULL);
+        }
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_slayout, 0, 1, &ic[i]->set, 0, NULL);
+        SBallPush p = {{c[0], c[1], c[2], b->r}, {u[0], u[1], u[2], ic[i] != blank ? 1.0f : 0.0f}, {f[0], f[1], f[2], b->highlight},
+                       {s->rx, s->ry, 0, 0}, {b->top[0], b->top[1], b->top[2], 1}, {dz[0], dz[1], dz[2], dz[3]},
+                       {1.0f / (float)w, 1.0f / (float)h, 0, 0}};
+        vkCmdPushConstants(cb, g_slayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        vkCmdDraw(cb, 4, 1, 0, 0);
+    }
+    vkCmdEndRendering(cb);
+    return true;
 }
 
 // ---- the height menu (menu.c): its panel - menu.c's pixels in a texture, updated when they change - as a quad in the

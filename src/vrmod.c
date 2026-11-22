@@ -16,6 +16,7 @@
 // Environment: LEGENDSVR=0 keeps the mod out; LEGENDSVR_CAMERA=0 cinema mode only; LEGENDSVR_STEREO=0 mono;
 // LEGENDSVR_SCREEN_M=<width in meters> (default 3.2), LEGENDSVR_DISTANCE_M=<meters> (default 2.2) for the screen.
 #include <math.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -374,10 +375,12 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
     return shot;
 }
 
+static bool g_scene_done[2];  // (this frame's balls drawn in the scene for that eye: larecomp_plugin_scene_draw, below)
+
 // An eye's image into its swapchain's next image, on the frame's own command buffer (released once the frame is
 // submitted: hook_frame_submitted). A plain copy keeps the bytes (a blit would convert them for the sRGB format); an
 // image stored bottom row first is copied row by row, flipped. (g_lock held)
-static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h, int eye, const VrShot *shot) {
+static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w, uint32_t h, int eye, const VrShot *shot, bool in_scene) {
     Eye *e = &g_eye[eye];
     if (g_held[eye]) return;
     if ((!e->sc || w != e->w || h != e->h || fmt != e->src_fmt) && !make_swapchain(e, fmt, w, h)) return;
@@ -408,7 +411,7 @@ static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w
     }
     barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
-    vr_draw_balls(cb, dst, srgb_of(fmt), w, h, shot);  // (the belt's balls, over the game's image)
+    if (!in_scene) vr_draw_balls(cb, dst, srgb_of(fmt), w, h, shot);  // (the belt's balls, over the game's image - unless they're in it)
     vr_draw_menu(cb, dst, srgb_of(fmt), w, h, shot);   // (the height menu, over everything)
     if (eye == 0) vr_draw_shot(cb, dst, w, h, vr_present_count);
     barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT);
@@ -425,8 +428,9 @@ static void hook_frame(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t
         // (with stereo pairs on, a single frame is the recomp's window - its menu or the name entry drawn on it: on the
         // screen, never as an eye's view; the render shape and height left as they are)
         VrShot shot = vr_pairs ? (VrShot){0} : frame_shot(present, w, h);
-        copy_eye(cb, image, fmt, w, h, shot.valid && shot.eye == 1 ? 1 : 0, &shot);
+        copy_eye(cb, image, fmt, w, h, shot.valid && shot.eye == 1 ? 1 : 0, &shot, g_scene_done[0]);
     }
+    g_scene_done[0] = false;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -446,13 +450,48 @@ static void hook_frame_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint
             !g_held[1] && !eye_get(e1, &i1))
             g_pair_shot.pair = false, g_pair_skip = true;
         else g_pair_skip = false;
-        if (g_running && !g_pair_skip) copy_eye(cb, image, fmt, w, h, 0, &g_pair_shot);
+        if (g_running && !g_pair_skip) copy_eye(cb, image, fmt, w, h, 0, &g_pair_shot, g_scene_done[0]);
+        g_scene_done[0] = false;
         if (!g_held[0]) g_pair_shot.pair = false;  // (eye 0's image wasn't free: eye 1 isn't handed over alone either)
     } else if (g_running && g_pair_shot.valid && g_pair_shot.pair) {
         VrShot s1 = g_pair_shot;
         s1.eye = 1, s1.pose = s1.pose1, s1.fov = s1.fov1;
-        copy_eye(cb, image, fmt, w, h, 1, &s1);
+        copy_eye(cb, image, fmt, w, h, 1, &s1, g_scene_done[1]);
     }
+    if (eye) g_scene_done[1] = false;
+    pthread_mutex_unlock(&g_lock);
+}
+
+// The recomp's scene drawing (plugin.h larecomp_plugin_scene_draw - Legends Z-A's recomp has it): the belt's balls and
+// the ones in hand drawn into the game's own picture where its 3D scene is done and its interface not yet, each tested
+// against the scene's depth - a coat's edge, an arm, the fingers in front hide them - instead of over the finished
+// picture (copy_eye). Called for each frame drawn (and for its eye 1): a frame it doesn't come for gets them over the
+// picture as before, and so does a recomp without it. LEGENDSVR_SCENE_DRAW=0: always over the picture.
+bool vr_belt_in_scene;
+static int g_scene_on = -1;
+void larecomp_plugin_scene_draw(const LarecompSceneDraw *sd) {
+    if (g_scene_on < 0) {
+        g_scene_on = !(getenv("LEGENDSVR_SCENE_DRAW") && atoi(getenv("LEGENDSVR_SCENE_DRAW")) == 0);
+        VLOG("scene drawing: the recomp offers it - the belt's balls %s\n", g_scene_on ? "drawn into the scene, against its depth" : "over the picture (scene_draw off)");
+    }
+    if (!g_scene_on || !sd || sd->size < offsetof(LarecompSceneDraw, origin_lower_left) + sizeof(int)) return;
+    int eye = sd->eye ? 1 : 0;
+    pthread_mutex_lock(&g_lock);
+    VrShot shot = {0};
+    if (g_running && eye == 0 && !vr_pairs) {  // (one eye a frame: the setup this frame draws, as frame_shot will find it)
+        uint64_t present = vr_present_count + 1, drawn = vr_camera_drawn();
+        if (g_camera && !vr_event_active()) {
+            if (drawn && drawn + 8 > present && drawn < present) vr_camera_shot(drawn, &shot);
+            else if (g_fixed_latency && present > g_latency) vr_camera_shot(present - g_latency, &shot);
+        }
+    } else if (g_running && eye == 0) {  // (stereo pairs: eye 0's - hook_frame_eye's g_pair_shot comes after this)
+        uint64_t present = vr_present_count + 1, drawn = vr_camera_drawn();
+        if (g_camera && !vr_event_active() && drawn && drawn + 8 > present && drawn < present) vr_camera_shot(drawn, &shot);
+    } else if (g_running && g_pair_shot.valid && g_pair_shot.pair) {  // (eye 1's run: after eye 0 was handed on)
+        shot = g_pair_shot;
+        shot.eye = 1, shot.pose = shot.pose1, shot.fov = shot.fov1;
+    }
+    if (shot.valid && vr_draw_balls_scene(sd, &shot)) g_scene_done[eye] = true;
     pthread_mutex_unlock(&g_lock);
 }
 

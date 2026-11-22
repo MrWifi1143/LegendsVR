@@ -815,7 +815,8 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
             float dx = b->p[0] - s->head.p[0], dz = b->p[2] - s->head.p[2], dl = sqrtf(dx * dx + dz * dz);
             if (dl > 1e-3f) b->face[0] = dx / dl, b->face[1] = 0, b->face[2] = dz / dl;
         }
-        {   // (an arm of yours between your eye and it: hidden - it's on your hip, behind your arm)
+        if (!vr_belt_in_scene) {  // (an arm of yours between your eye and it: hidden - it's on your hip, behind your arm;
+            // drawn in the scene the game's depth does it, to the pixel)
             bool hid = false;
             float A[2][4][3];
             bool have = true;

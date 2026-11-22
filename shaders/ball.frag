@@ -1,4 +1,7 @@
 #version 450
+#ifdef SCENE
+#extension GL_GOOGLE_include_directive : require
+#endif
 // A Poke Ball, ray-traced: the top half colored, the bottom white, a black band with the button facing `face`
 layout(push_constant) uniform Ball {
     vec4 c_r;
@@ -6,8 +9,15 @@ layout(push_constant) uniform Ball {
     vec4 face;
     vec4 tn;
     vec4 top;
+#ifdef SCENE
+    vec4 dz;  // (scene.glsl)
+    vec4 px;  // 1 / the target's width, height
+#endif
 } p;
 layout(set = 0, binding = 0) uniform sampler2D icon;  // (the Pokemon's icon: a sticker on the top, when up.w is 1)
+#ifdef SCENE
+#include "scene.glsl"
+#endif
 layout(location = 0) in vec2 v_t;
 layout(location = 0) out vec4 o;
 void main() {
@@ -20,6 +30,10 @@ void main() {
     float cov = clamp(0.5 - miss / px, 0.0, 1.0);
     if (cov <= 0.0) discard;
     float t = b - sqrt(max(r * r - dot(q, q), 0.0));
+#ifdef SCENE
+    vec2 suv = gl_FragCoord.xy * p.px.xy;
+    if (scene_hidden(suv, d.z * t, p.dz)) discard;
+#endif
     vec3 n = normalize(d * t - c);
     vec3 up = normalize(p.up.xyz), fc = normalize(p.face.xyz);
     float hu = dot(n, up), bo = dot(n, fc);
@@ -36,8 +50,17 @@ void main() {
     vec3 L = normalize(up * 0.8 + vec3(0.3, 0.0, 0.6));
     vec3 H = normalize(L - d);
     float lam = max(dot(n, L), 0.0), spec = pow(max(dot(n, H), 0.0), 48.0);
+#ifdef SCENE
+    vec3 li = scene_light(suv);
+    vec3 col = base * (0.3 + 0.8 * lam) * li + vec3(spec * 0.45) * min(li, vec3(1.0));
+#else
     vec3 col = base * (0.3 + 0.8 * lam) + vec3(spec * 0.45);
+#endif
     float rim = pow(1.0 - abs(dot(n, -d)), 2.0);  // (in reach: a warm rim)
     col = mix(col, vec3(1.0, 0.9, 0.45), p.face.w * clamp(0.1 + 0.9 * rim, 0.0, 1.0) * 0.8);
+#ifdef SCENE
+    o = vec4(scene_out(col, p.dz), cov * p.top.a);
+#else
     o = vec4(col, cov * p.top.a);
+#endif
 }

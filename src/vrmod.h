@@ -66,6 +66,9 @@ typedef struct {
     VrPose head;      // (the head and the controllers' grips when this setup was made - the belt's balls drawn with it)
     VrPose hand[2];
     bool hand_ok[2];
+    float unit;       // (world units per meter of the headset's space as this setup drew: the game's distances / ours)
+    bool has_proj;    // (the projection the frame's draws read - its per-view constants: the scene's depth from it)
+    float proj[16];
 } VrShot;
 // Stereo pairs: both eyes of one moment - the game draws eye 0 (left), the recomp draws the same frame again with eye
 // 1's view (camera.c vr_camera_stereo_cbuf). Without it (an older recomp, LEGENDSVR_PAIRS=0): one eye per frame.
@@ -247,6 +250,10 @@ bool vr_body_belt(int k, float fru[3]);
 bool vr_body_belt_arm(int h, int i, float fru[3]);  // (body.c: your drawn arm's shoulder, elbow, wrist, fingers' end - the same frame)
 bool vr_throw_dominant_right(void);  // (throw.c: the belt's balls and those in hand for this setup)
 void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s);
+// draw.c: the same into the game's own picture before its interface, against the scene's depth (the recomp's
+// larecomp_plugin_scene_draw, plugin.h) - false: not drawn there (copy_eye draws them over the picture instead)
+bool vr_draw_balls_scene(const void *scene_draw, const VrShot *s);
+extern bool vr_belt_in_scene;  // (vrmod.c: drawing in the scene now - throw.c: no arm stopgap, the depth hides them)
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present);
 void vr_draw_shot_submitted(void);
 void vr_draw_init(VkDevice dev, VkPhysicalDevice pd, VkQueue queue);  // (input.c: that hand's stick across - true: the belt took it)

@@ -977,8 +977,10 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         {   // (the hands as this frame's setup has them, made-up ones included: the balls in hand are drawn there)
             pthread_mutex_lock(&g_lock);
             unsigned slot = present % RING;
-            if (g_ring[slot].present == present)
+            if (g_ring[slot].present == present) {
                 for (int h = 0; h < 2; h++) g_ring[slot].shot.hand_ok[h] = hv.hand_valid[h], g_ring[slot].shot.hand[h] = hv.hand[h];
+                g_ring[slot].shot.unit = ts;
+            }
             pthread_mutex_unlock(&g_lock);
         }
         V3 pf = v3(0, 0, 0);
@@ -1324,7 +1326,13 @@ void vr_camera_cbuf(int stage, uint64_t addr, uint32_t size) {
     }
     for (int i = 0; i < RING; i++)
         for (int k = 0; k < g_ring[i].nsig && k < NSIG; k++)
-            if (sig_match(v, g_ring[i].sig[k])) { g_drawn = g_ring[i].present; n_mod++; return; }
+            if (sig_match(v, g_ring[i].sig[k])) {
+                g_drawn = g_ring[i].present, n_mod++;
+                // (its projection after the view: the scene's depth values come from it - draw.c's balls in the scene)
+                memcpy(g_ring[i].shot.proj, (const float *)(uintptr_t)(addr + 0x80), sizeof g_ring[i].shot.proj);
+                g_ring[i].shot.has_proj = true;
+                return;
+            }
     for (int i = 0; i < NCAM; i++)
         if (g_cams[i].obj && sig_match(v, g_cams[i].sig)) { n_cam[i]++; return; }
 }

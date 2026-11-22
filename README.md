@@ -221,6 +221,7 @@ script running (never in free roam) and the battle updater (only while a battle 
 | `LEGENDSVR_PALM_OFFSET` | 0.025 | meters from the handle's middle (the grip pose) to the hand, toward its back |
 | `LEGENDSVR_PAIRS` | 1 | 0: one eye per frame, alternating (as with a recomp before plugin interface 6) |
 | `LEGENDSVR_BELT` | 1 | 0: no Poké Ball belt |
+| `LEGENDSVR_SCENE_DRAW` | 1 | 0: the belt's balls over the picture even where the recomp offers drawing them into the scene |
 | `LEGENDSVR_AIM_ASSIST` | 10 | belt, drawn balls / `throw_on = swing` only: a throw within this many degrees of the game's aim (its ZL lock on a Pokémon) takes the game's direction (0: never) |
 | `LEGENDSVR_THROW_GAIN` | 2.5 | a let-go ball's velocity x this (a firm throw, ~8 m/s, lands near the game's own speed) |
 | `LEGENDSVR_HUD_SCALE` | 0.6 | the game's interface in first person, x the eye's width (1: edge to edge) |
@@ -622,8 +623,11 @@ view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: be
   the swapchain lock fix were checked with Monado's simulated headset and made-up controllers only so far, and so was
   the height menu (its feel - the panel's size and distance, the laser, the hold - is untried in a headset), and so
   were the standing legs (leaning, crouching, stepping: made-up head poses and a scripted stick).
-- The belt: the balls are drawn over the game's image (no depth from the game: your game hands don't hide them) and only
-  in the headset (not the desktop window); recall only knows what the belt sent out.
+- The belt: in Legends: Z-A with a recomp that offers scene drawing (its `larecomp_plugin_scene_draw`, za-vrdepth) the
+  balls - on the belt and in hand - are drawn into the game's picture before its interface, against the scene's depth (a
+  coat's edge, your arm, your fingers in front hide them) and lit by the picture's brightness around them; they then show
+  in the desktop window too. Without it (an older recomp, `LEGENDSVR_SCENE_DRAW=0`) they're drawn over the game's image
+  in the headset only, hidden while your drawn arm is in front of them. Recall only knows what the belt sent out.
 - Finger spread (the fingers fanning out) from hand tracking; a comfort vignette; the phone as a menu.
 - The legs stand on the model's ground plane (its origin's height): on a slope a foot can float or sink - the game's own
   ground under each foot isn't read yet; the drawn steps don't move the character the game moves (room-scale walking is
