@@ -1587,11 +1587,18 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
                         V3 dv = sub(p, mp[q]);
                         float dl = len(dv), dep = m - dl;
                         if (dep <= 0 || dl < 1e-5f) continue;
-                        V3 nrm = mul(dv, 1.0f / dl);
+                        // (its normal: out from its nearest shape's axis there - smooth, as the shapes' were; the vertex-to-hand way
+                        // only if that faces away)
+                        int cb = 0;
+                        float cd = 1e9f;
+                        for (int ci = 0; ci < b->ncap; ci++) { float dd = seg_dist(mp[q], b->cap[ci].a, b->cap[ci].b); if (dd < cd) cd = dd, cb = ci; }
+                        V3 ca = b->cap[cb].a, cab = sub(b->cap[cb].b, ca);
+                        float cl2 = dot(cab, cab), ct = cl2 > 1e-12f ? fminf(fmaxf(dot(sub(mp[q], ca), cab) / cl2, 0), 1) : 0;
+                        V3 nrm = norm(sub(mp[q], add(ca, mul(cab, ct))));
+                        if (dot(nrm, dv) <= 0.2f * dl) nrm = mul(dv, 1.0f / dl);
+                        dep = m - dot(dv, nrm);  // (how far in along that normal)
+                        if (dep <= 0) continue;
                         if (it == 0 && dep > cbest) {
-                            int cb = 0;  // (its nearest shape: the part and joint for petting)
-                            float cd = 1e9f;
-                            for (int ci = 0; ci < b->ncap; ci++) { float dd = seg_dist(mp[q], b->cap[ci].a, b->cap[ci].b); if (dd < cd) cd = dd, cb = ci; }
                             cbest = dep, csk = b->sk, ckind = b->kind, cpart = b->cap[cb].part, cbone = b->cap[cb].bone, cn = nrm, cspecies = b->species;
                             cpoint = mp[q];
                         }
@@ -2006,7 +2013,9 @@ static void bends_solve(Body *b, const Info *in, const float *bones, const float
                 // the hand lands - folded back from its root toward the body's back, 60 degrees - and springs up once the hand goes)
                 int hh = pc[j].hand;
                 float sp = len(g_vel[hh].v[g_vel[hh].k]);
-                if (sp < 0.6f && cp.y > cb.y + 0.02f) {
+                // (petting's: the palm facing down, the grip open - a hand reaching to take the ear doesn't flatten it)
+                bool palm_down = vr_present_count - g_pc_present[hh] < 4 && g_rc[hh].c[1].y < -0.5f && g_grip[hh] < 0.3f;
+                if (sp < 0.6f && cp.y > cb.y + 0.02f && palm_down) {
                     V3 bp0 = xform(wm, at3(bones + sbase * 16 + 12)), tip = len(sub(c->a, bp0)) > len(sub(c->b, bp0)) ? c->a : c->b;
                     V3 ed = norm(sub(tip, bp0)), back = mul(norm(at3(wm + 8)), -1.0f), ax = cross(ed, back);
                     if (len(ax) > 0.1f) {
