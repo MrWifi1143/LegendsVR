@@ -438,9 +438,23 @@ static Model *model(VkCommandBuffer cb, int k) {
 
 // The balls into dst (in COLOR_ATTACHMENT_OPTIMAL, as copy_eye leaves it)
 void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s) {
+    if (getenv("LEGENDSVR_BELT_DEBUG") && vr_present_count % 30 == 1)
+        VLOG("belt draw0: present %llu valid %d rx %.2f ry %.2f\n", (unsigned long long)vr_present_count, s->valid, s->rx, s->ry);
     if (!s->valid || s->rx <= 0 || s->ry <= 0) return;
     VrBall balls[12];
     int n = vr_belt_balls(s, balls, 12);
+    {   // (LEGENDSVR_BELT_DEBUG: what's drawn - how many, the first in the eye's space)
+        static int dbg = -1;
+        if (dbg < 0) dbg = getenv("LEGENDSVR_BELT_DEBUG") != NULL;
+        static int calls;
+        if (dbg && vr_present_count > 3050 && (++calls % 10) == 0 && calls < 400) {
+            float c[3] = {0, 0, 0};
+            if (n > 0) { float rel[3] = {balls[0].p[0] - s->pose.p[0], balls[0].p[1] - s->pose.p[1], balls[0].p[2] - s->pose.p[2]}; inv_rot(s->pose.q, rel, c); }
+            VLOG("belt draw: present %llu %d balls, the first in the eye's space %.2f %.2f %.2f (head %.2f %.2f %.2f, eye %.2f %.2f %.2f q %.2f %.2f %.2f %.2f)\n",
+                 (unsigned long long)vr_present_count, n, c[0], c[1], c[2], s->head.p[0], s->head.p[1], s->head.p[2], s->pose.p[0], s->pose.p[1], s->pose.p[2],
+                 s->pose.q[0], s->pose.q[1], s->pose.q[2], s->pose.q[3]);
+        }
+    }
     if (n <= 0 || !pipeline(fmt)) return;
     VkFramebuffer fb = framebuffer(dst, fmt, w, h);
     if (!fb) return;

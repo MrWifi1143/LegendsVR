@@ -87,7 +87,9 @@ static bool g_test_hands;           // LEGENDSVR_TEST_HANDS=1: made-up controlle
 #define RING 16
 #define NSIG 4
 static struct { uint64_t present; VrShot shot; float sig[NSIG][6], view1[NSIG][16]; int nsig; } g_ring[RING];
-static volatile uint64_t g_drawn = 0;  // the present count of the setup the frame being recorded draws with
+static volatile uint64_t g_drawn = 0;
+static VrPose g_tov_pose, g_tov_head;  // (tests: the sweep's latest camera and made-up head - the mod's drawing from them)
+static uint64_t g_tov_present;  // the present count of the setup the frame being recorded draws with
 
 typedef struct { float x, y, z; } V3;
 static V3 g_test_cam;               // (LEGENDSVR_TEST_CAM: the mirror camera's offset, world)
@@ -1068,7 +1070,8 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         if (have) { V3 o = mul(TO_WORLD(v3(off[0], off[1], off[2])), g_scale); eye = add(eye, o), g_test_cam = o; }
     }
     if (sview == SV_DOWN) {  // (the sweep's eye looking down at the body, 65 degrees - the picture only: the head's turn the body follows stays)
-        float pa = 65.0f * 3.14159265f / 180.0f - asinf(fminf(fmaxf(-dot(mul(Z, -1.0f), Yb), -1.0f), 1.0f));
+        float dd = sp && sp->pitch < -30.0f ? -sp->pitch : 65.0f;  // (a pose looking down further than 30 degrees: down that far)
+        float pa = dd * 3.14159265f / 180.0f - asinf(fminf(fmaxf(-dot(mul(Z, -1.0f), Yb), -1.0f), 1.0f));
         float c = cosf(pa), sn = sinf(pa);
         V3 y2 = sub(mul(Y, c), mul(Z, sn)), z2 = add(mul(Y, sn), mul(Z, c));
         Y = y2, Z = z2;
@@ -1107,6 +1110,10 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         pthread_mutex_lock(&g_lock);
         unsigned slot = present % RING;
         if (g_ring[slot].present == present) g_ring[slot].shot.pose = g_ring[slot].shot.pose1 = g_ring[slot].shot.head = s.pose;
+        if (main) g_tov_pose = g_tov_head = s.pose, g_tov_present = present;
+        if (getenv("LEGENDSVR_BELT_DEBUG") && present % 20 == 0)
+            VLOG("belt cam: present %llu main %d ring %llu q %.2f %.2f %.2f %.2f\n", (unsigned long long)present, main, (unsigned long long)g_ring[slot].present,
+                 s.pose.q[0], s.pose.q[1], s.pose.q[2], s.pose.q[3]);
         pthread_mutex_unlock(&g_lock);
     }
     if (sview != SV_EYE && g_sw.n) {  // (a sweep's outside view or the look down: the mod's own drawing (the belt's balls) drawn from
@@ -1126,6 +1133,10 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             if (sp) sh->head = s.pose;
             memcpy(sh->pose.q, q, sizeof q), sh->pose.p[0] = lp.x, sh->pose.p[1] = lp.y, sh->pose.p[2] = lp.z;
             sh->pose1 = sh->pose;
+        }
+        if (main && sp) {
+            memcpy(g_tov_pose.q, q, sizeof q), g_tov_pose.p[0] = lp.x, g_tov_pose.p[1] = lp.y, g_tov_pose.p[2] = lp.z;
+            g_tov_head = s.pose, g_tov_present = present;
         }
         pthread_mutex_unlock(&g_lock);
     }
@@ -1400,6 +1411,8 @@ bool vr_camera_shot(uint64_t present, VrShot *out) {
     unsigned slot = present % RING;
     bool ok = g_ring[slot].present == present && g_ring[slot].shot.valid;
     if (ok) *out = g_ring[slot].shot;
+    if (ok && g_sw.n && g_tov_present && present + 8 > g_tov_present && present < g_tov_present + 8)  // (a sweep: its camera and head)
+        out->pose = out->pose1 = g_tov_pose, out->head = g_tov_head;
     pthread_mutex_unlock(&g_lock);
     return ok;
 }
