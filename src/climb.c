@@ -339,7 +339,7 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
             if (b->head[1] < top + 0.05f || want[h][1] > A->at.y - 0.04f) continue;
             V3 mt;
             if (mantle_find(c, A, feet, &mt)) {
-                g_mantle = 1, g_mt = mt, g_mt_t0 = g_mt_t1 = t;
+                g_mantle = 1, g_mt = mt, g_mt_t0 = g_mt_t1 = t, g_stand = false;  // (the climb's alone from here: up and over)
                 g_mt_up = fmaxf(mt.y, top) + 0.05f;  // (over the edge held - a wall's top, a bench's back - not only up to where it lands)
                 VLOG("climb: over the ledge - mantling onto %.3f %.3f %.3f (the feet %.2f m up, %.2f m over)\n", mt.x, mt.y, mt.z, mt.y - feet.y,
                      len(v3(mt.x - feet.x, 0, mt.z - feet.z)));
