@@ -186,6 +186,16 @@ picture, in the headset it crossed the middle of your view); your Pokémon's pan
 `battle = screen`: the game's own camera on a virtual screen instead (16:9 while it's up) - the signs are an event
 script running (never in free roam) and the battle updater (only while a battle runs).
 
+**Mega Evolution by touch (Legends Z-A).** In a battle, with your partner out and the Mega gauge full (the ring at the
+bottom right of the battle interface lit, the right stick's click shown), tap the Mega Ring on your left wrist with your
+right index fingertip: the game gets its own Mega input - a click of the right stick - and your partner Mega Evolves, as
+if you had pressed it. Both hands buzz; a light buzz in the left hand says Mega is ready. The tap counts when the
+fingertip comes onto the ring (within 3 cm of the band) from at least 6 cm off it, moving toward it at a hand's pace -
+not a hand resting there or swinging past, not a closed hand or one holding a ball - once per Mega moment, and only in a
+battle (yours, or your partner fighting beside you). The real right stick still works as before; the height menu's
+both-sticks hold never sees the tap's click. The ring itself (the game's bangle prop) is drawn on your wrist as your
+hand holds it, not where the game's animation had the hand. `LEGENDSVR_MEGA=0`: off.
+
 **Everything else (and loading screens): cinema mode.** The game's picture on a big screen in front of you.
 
 ## Settings
@@ -597,7 +607,12 @@ each step), `LEGENDSVR_TEST_STICK=<present>` (the left stick from then: a walk a
 still - the legs' blend), `LEGENDSVR_TEST_NO_STANCE=1` (the game's legs while standing, as before), `LEGENDSVR_TEST_MENU=<script>[@<present>]` (the height menu through made-up controllers and
 presses: open it, point at a row, pull a trigger, a T-pose, a hand on the floor, a game button, outside views and eye
 shots to `legendsvr_menu_<name>.ppm` - `src/menu.c` says the commands, `test/menu_test.txt` runs through all of it;
-`@<present>!` starts at that present whatever is shown, the title's cinema screen too). `test/ik_sheet.py` makes contact sheets of a sweep's shots (a row per pose, a column per
+`@<present>!` starts at that present whatever is shown, the title's cinema screen too). `LEGENDSVR_TEST_MEGA_TAP=<present | ready[+n]>[,...]` (the made-up hands tap the Mega Ring: the left wrist held up
+before the chest, the right index finger brought onto the ring from 12 cm away - "ready+n": n presents after Mega first
+became ready), `LEGENDSVR_TEST_MEGA_FILL=<present>[,<every>]` (the Mega gauge filled through the game's own setter then -
+instead of fighting for ten minutes), `LEGENDSVR_TEST_MEGA_BATTLE=1` (the tap's battle rule ignored), `LEGENDSVR_MEGA_LOG=<presents>`
+(the fingertip's distance from the ring, and why a tap isn't ready), `LEGENDSVR_MEGA_RING_MOVE=0` (the ring prop where the
+game's hand is - an A/B). `test/ik_sheet.py` makes contact sheets of a sweep's shots (a row per pose, a column per
 view, its flags), `test/ik_report.py` a table of the flagged poses (two logs: before and after).
 
 ## Not yet

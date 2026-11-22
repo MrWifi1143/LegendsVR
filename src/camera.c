@@ -435,6 +435,27 @@ static void cull_set(uint64_t self, V3 eye, V3 X, V3 Y, V3 Z) {
     f[0x350 / 4] = qx, f[0x350 / 4 + 1] = qy, f[0x350 / 4 + 2] = qz, f[0x350 / 4 + 3] = qw;
 }
 
+// LEGENDSVR_TEST_MEGA_TAP=<present | ready[+n]>[,...]: the presents of the Mega Ring tap tests ("ready+n": n presents after
+// Mega first became ready - mega.c); how far into one this present is (-1 none)
+static long mega_tap_k(uint64_t present) {
+    static long tap[8], tapoff[8];
+    static int ntap = -1;
+    if (ntap < 0) {
+        ntap = 0;
+        const char *e = getenv("LEGENDSVR_TEST_MEGA_TAP");
+        for (const char *p = e; p && *p && ntap < 8; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL) {
+            if (!strncmp(p, "ready", 5)) tapoff[ntap] = p[5] == '+' ? atol(p + 6) : 60, tap[ntap++] = -1;
+            else tap[ntap++] = atol(p);
+        }
+    }
+    long k = -1;
+    for (int i = 0; i < ntap; i++) {
+        if (tap[i] == -1 && vr_mega_ready_present()) tap[i] = (long)vr_mega_ready_present() + tapoff[i], VLOG("test: a Mega tap set for present %ld (Mega ready)\n", tap[i]);
+        if (tap[i] >= 0 && (long)present >= tap[i] && (long)present < tap[i] + 150) k = (long)present - tap[i];
+    }
+    return k;
+}
+
 // The IK pose sweep (LEGENDSVR_TEST_POSES=<file>[@<present>]: tests without a headset - the upper body seen from
 // outside): from that present on (default 2400), made-up hands and head go through the file's poses, one line each -
 //     <name> <left> <right> <head pitch> <head yaw> <lean across> <lean ahead> <crouch> [<head roll>]
@@ -972,6 +993,39 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                             hv.fingers[h].bend[f][j] = k * (f == 0 ? 0.6f : 1.4f);
                         }
                 }
+            }
+        }
+        {   // (LEGENDSVR_TEST_MEGA_TAP=<present>[,<present>...]: a tap on the Mega Ring from each of those presents (mega.c) - the
+            // left wrist held up before the chest (looking at a watch), the right index finger pointing at it from 12 cm to
+            // the right of it for 70 presents, then onto the ring in 15 (about 0.5 m/s), kept there 45, away again in 20. The
+            // right grip's place is corrected while it waits (body.c's fingertip measured against the ring's place: the hand
+            // goes where the fingertip lands right, whatever the arm's scale), then moved rigidly - the tap as a hand makes it)
+            long k = mega_tap_k(present);
+            static V3 corr, base;
+            static long started = -1;
+            if (k >= 0) {
+                const float *hp = hv.head.p;
+                float le[3] = {-80, 15, 0}, re[3] = {75, -5, 0};
+                hv.hand_valid[0] = hv.hand_valid[1] = true;
+                hv.hand[0].p[0] = hp[0] - 0.05f, hv.hand[0].p[1] = hp[1] - 0.20f, hv.hand[0].p[2] = hp[2] - 0.33f;
+                euler_q(le, hv.hand[0].q);
+                euler_q(re, hv.hand[1].q);
+                for (int h = 0; h < 2; h++) hv.fingers[h].grip = 0, hv.fingers[h].trigger = 0, hv.vel_valid[h] = false;
+                if (started != (long)present - k) started = (long)present - k, corr = v3(0, 0, 0), base = v3(hp[0] + 0.12f, hp[1] - 0.18f, hp[2] - 0.30f);
+                float ring[3], rax[3], tip[3], ts2 = ts > 0 ? ts : 1.0f;
+                V3 away = norm(add(Xb, mul(Yb, 0.3f)));  // (world: to the right, a little up)
+                float dist = k < 70 ? 0.12f : k < 85 ? 0.12f * (1.0f - (float)(k - 70) / 15.0f) : k < 130 ? 0.0f : 0.12f * fminf((float)(k - 130) / 20.0f, 1.0f);
+                V3 ghs = v3(dot(away, Xb), dot(away, Yb), dot(away, Zb));  // (the same way in the headset's space)
+                static uint64_t corr_p;
+                if (k < 70 && present != corr_p && vr_body_mega(ring, rax, tip)) {  // (waiting: the grip corrected until the fingertip
+                    corr_p = present;                                              // is where it should be - once a present)
+                    V3 goal = add(v3(ring[0], ring[1], ring[2]), mul(away, 0.12f * ts2));
+                    V3 err = sub(goal, v3(tip[0], tip[1], tip[2]));
+                    corr = add(corr, mul(v3(dot(err, Xb), dot(err, Yb), dot(err, Zb)), 0.5f / ts2));
+                }
+                V3 at = add(add(base, corr), mul(ghs, dist - 0.12f));
+                hv.hand[1].p[0] = at.x, hv.hand[1].p[1] = at.y, hv.hand[1].p[2] = at.z;
+                if (k == 0 || k == 69 || k == 85 || k == 129) VLOG("test: the Mega tap at %ld - the right hand %s\n", k, k == 0 ? "waits by the ring" : k == 69 ? "goes" : k == 85 ? "on the ring" : "away");
             }
         }
         {   // (the hands as this frame's setup has them, made-up ones included: the balls in hand are drawn there)

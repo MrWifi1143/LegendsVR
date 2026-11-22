@@ -382,4 +382,12 @@ uint64_t vr_climb_mask(uint64_t buttons);  // (input.c: the game's L / R kept fr
 bool vr_climb_stick(void);   // (input.c: climbing - the left stick kept from the game)
 bool vr_climbing(void);
 bool vr_collide_busy(int h);       // (collide.c: that hand on a body, or holding one - picking up's, not climbing's)
-bool vr_collide_in_battle(void);   // (collide.c: Z-A - the player's battle on)
+bool vr_collide_in_battle(void);   // (collide.c: Z-A - the player's battle on: its own wait_int 3, or a Pokemon fighting within 12 m)
+// body.c: the Mega Ring as drawn on your left wrist (world: its middle, the forearm's way there) and the right index
+// fingertip (Legends Z-A; false while not known) - mega.c
+bool vr_body_mega(float ring[3], float axis[3], float tip[3]);
+// mega.c: Mega Evolution by tapping the ring (Legends Z-A) - its hook; each posing's ring and fingertip (world, world
+// units per meter)
+void vr_mega_install(uint64_t title_id);
+void vr_mega_step(const float ring[3], const float axis[3], const float tip[3], float scale);
+uint64_t vr_mega_ready_present(void);  // (since when Mega has been ready: 0 not now - the tap test)
