@@ -334,7 +334,7 @@ bool vr_skin_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t 
 void vr_climb_install(uint64_t title_id);
 bool vr_climb_anchor(int h, float p[3], float n[3]);  // (world.c: that hand anchored - drawn there, its surface's normal)
 void vr_climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], const bool ok[2], const float rest[2][3],
-                    const float tgt[2][3], const bool touch[2], const float tn[2][3], bool busy);  // (world.c, each camera update's hands)
+                    const bool touch[2], const float tn[2][3], bool busy);  // (world.c, each camera update's hands)
 bool vr_climb_body(struct Cpu *c, uint64_t body);  // (camera.c: the player's proxy before its step - true: climbing, run the step
 void vr_climb_after(uint64_t body);                // and call this after it)
 uint64_t vr_climb_mask(uint64_t buttons);  // (input.c: the game's L / R kept from it - an anchoring squeeze)

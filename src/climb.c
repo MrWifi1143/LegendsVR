@@ -13,9 +13,8 @@
 //   before its next step (Arceus 9.8 / 30 a step, measured as it happens), so the game never sees the player falling -
 //   falling, it would land it on ground near under the feet; and a snap down it still makes (Arceus: as the feet pass
 //   ~0.35 m over the ground under them, even holding still - a step's height) is undone at the next step. On the ground,
-//   or within a few cm of it, a pull up of less than LIFT isn't asked (the game's snap would put it back - a bounce); a
-//   way the world refused (the ground, a wall) isn't pushed on (the step would slide the player along it - up a face
-//   tipped back). The eyes stay where they are on the body while climbing (camera.c: the game's fall and landing poses
+//   or within a few cm of it, a pull up of less than LIFT isn't asked (the game's snap would put it back - a bounce), and
+//   the game's own hold on the ground stays under the pull (dragged along a fence, the feet follow the ground). The eyes stay where they are on the body while climbing (camera.c: the game's fall and landing poses
 //   move its head on its feet), and the controllers' places are reckoned from them, not the animated head joint.
 // - Over a ledge: an anchored hand resting on an up-facing surface is on a ledge's top; once your eyes are over it and the
 //   hand pushes down on it, you mantle - up until the feet clear the edge held and the top beyond it, then on over onto it
@@ -73,15 +72,16 @@ static bool rd(uint64_t a, void *o, size_t n) {  // (a read that can't fault: th
 #define TAU 0.0f       // (s: the pull's time constant - 0: the whole miss each step (1:1, measured stable: the view and the hand
                        // are a step behind at most); 0.05 left 3 cm of miss pulling and a wobble after)
 #define STRETCH 0.6f   // (m: the controller this far from its anchor (the arm's scale) - out of reach: that hand lets go)
-#define JOLT 0.35f     // (m: the player moved this much in a frame that the climb didn't ask for - the game's: let go)
-#define LEDGE_NY 0.6f  // (an anchor's surface facing up this much: a ledge's top)
+#define JOLT 0.35f     // (m: the player moved this much in a frame that the climb didn't ask for (a snap down undone aside) - the game's: let go)
+#define LEDGE_NY 0.75f // (an anchor's surface facing up this much (41 degrees): a ledge's top)
 #define OVER 0.3f      // (m: a mantle ends this far past the anchor, onto the top)
 #define V_UP 1.6f      // (m/s: a mantle's rise)
 #define V_OVER 1.4f    // (m/s: ... and its way over)
 #define LIFT 0.07f     // (m: on the ground, the pull up this much before it lifts the player - over the game's snap to it)
 #define MANTLE_MAX 1.6 // (s: a mantle that hasn't got there by then gives up: the game's again)
 
-typedef struct { bool on; V3 a, at, n; double t0; float feet0; } Anchor;  // (a: drawn there; at: the controller's place (climbing's reach) that keeps it there)
+typedef struct { bool on; V3 a, at, n; double t0; float feet0; } Anchor;  // (a: drawn there; at: the controller where it took hold
+// (climbing's reach) - kept there: a controller pressed into the wall at the squeeze isn't pushed back out of it, no jump)
 static Anchor g_an[2];
 static pthread_mutex_t g_lk = PTHREAD_MUTEX_INITIALIZER;  // (the camera update's wishes <-> the player's step)
 static V3 g_disp;              // (world units: the move waiting for the player's next step)
@@ -118,9 +118,8 @@ static float g_tau = TAU;        // (LEGENDSVR_CLIMB_TAU=<s>: the pull's time co
 static bool g_predict = true;    // (LEGENDSVR_CLIMB_PREDICT=0: no frame of the controllers' motion ahead - a test's A/B)
 static V3 g_rel[2];              // (each anchored controller's drawn grip from the feet, last frame)
 static bool g_rel_ok[2];
-static V3 g_blk[2];              // (ways the world refused lately - the ground, a wall - and when)
-static double g_blk_t[2];
-static double g_floor_t;         // (the player last stood on the ground (or was snapped down to it) while climbing)
+static volatile bool g_stand;    // (climbing from the ground and still on it - the game's own grounding is left alone: dragged
+static float g_stand_y;          // along a fence on a slope, its snaps follow the ground; lifted clear of it, they're undone)
 static float g_rise;             // (m: the player's height gained since the first anchor - the log)
 
 static bool any_on(void) { return g_an[0].on || g_an[1].on; }
@@ -179,6 +178,7 @@ static bool mantle_find(struct Cpu *c, const Anchor *an, V3 feet, V3 *out) {
     if (!vr_world_cast(c, a, b, 0.12f, p, n, NULL) || n[1] < 0.5f) return false;  // (no top there, or too steep)
     float gy = p[1] - 0.12f;
     if (gy < feet.y - 0.2f) return false;  // (not up: nothing to mantle onto)
+    if (gy > an->a.y + 0.3f) return false;  // (the rock goes on up beyond the edge held: not a ledge's top - climb on)
     float u0[3] = {t.x, gy + 0.35f, t.z}, u1[3] = {t.x, gy + 1.5f, t.z};
     g_nq++;
     if (vr_world_cast(c, u0, u1, 0.25f, NULL, NULL, NULL)) return false;  // (no room to stand)
@@ -187,20 +187,20 @@ static bool mantle_find(struct Cpu *c, const Anchor *an, V3 feet, V3 *out) {
 }
 
 static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], const bool ok[2], const float rest[2][3],
-                        const float tgt[2][3], const bool touch[2], const float tn[2][3], bool busy);
+                        const bool touch[2], const float tn[2][3], bool busy);
 // world.c at the end of each camera update's hands (the scene camera's update: queries allowed unless busy): the grips,
 // anchors, the pull - want: where each controller puts its drawn grip (world; ok: a controller)
 void vr_climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], const bool ok[2], const float rest[2][3],
-                    const float tgt[2][3], const bool touch[2], const float tn[2][3], bool busy) {
+                    const bool touch[2], const float tn[2][3], bool busy) {
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t last;
     if (!g_on || vr_present_count == last || pthread_mutex_trylock(&lk)) return;
     last = vr_present_count;
-    climb_frame(c, b, want, ok, rest, tgt, touch, tn, busy);
+    climb_frame(c, b, want, ok, rest, touch, tn, busy);
     pthread_mutex_unlock(&lk);
 }
 static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], const bool ok[2], const float rest[2][3],
-                        const float tgt[2][3], const bool touch[2], const float tn[2][3], bool busy) {
+                        const bool touch[2], const float tn[2][3], bool busy) {
     double t0 = now_s(), t = t0;
     static double tl;
     float dt = tl > 0 ? (float)fmin(t - tl, 0.1) : 0;
@@ -218,17 +218,6 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
         pthread_mutex_unlock(&g_lk);
         V3 moved = sub(feet, g_feet_prev), extra = sub(moved, ap);
         g_rise += moved.y;
-        // (the world refused the move: asked for some of it, the player went less than half that way - not back the other way (a
-        // ground snap): that way is blocked - pushed on into it, the game's step slides the player along it instead (up a
-        // face tipped back, or along the ground): not asked again until the pull turns away from it)
-        float al = len(ap), mpar = al > 1e-6f ? dot(moved, ap) / al : 0;
-        if (moved.y < ap.y - 0.01f && moved.y < 0) g_floor_t = t;  // (pulled down by the game - its snap to the ground under the feet)
-        if (ap.y < -0.003f && moved.y > 0.5f * ap.y) g_floor_t = t;  // (asked down, didn't go: standing on it)
-        if (al > 0.003f && mpar > -0.3f * al && mpar < 0.5f * al) {
-            V3 bd = mul(ap, 1.0f / al);
-            int k = dot(bd, g_blk[0]) > 0.7f ? 0 : dot(bd, g_blk[1]) > 0.7f ? 1 : g_blk_t[0] <= g_blk_t[1] ? 0 : 1;
-            g_blk[k] = bd, g_blk_t[k] = t;
-        }
         if (len(extra) > JOLT) {
             char w[128];
             snprintf(w, sizeof w, "the game moved the player %.2f m itself (%+.2f %+.2f %+.2f)", len(extra), extra.x, extra.y, extra.z);
@@ -277,10 +266,10 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
             continue;
         }
         pthread_mutex_lock(&g_lk);
-        A->on = true, A->a = at3(rest[h]), A->at = at3(tgt[h]), A->n = at3(tn[h]), A->t0 = t, A->feet0 = feet.y;
+        A->on = true, A->a = at3(rest[h]), A->at = at3(want[h]), A->n = at3(tn[h]), A->t0 = t, A->feet0 = feet.y;
         if (!g_active) g_disp = v3(0, 0, 0), g_applied = v3(0, 0, 0), g_rise = 0;
         g_active = 1, g_zero = 0, g_pbody = body;
-        if (!chain) g_floor_t = t;  // (from the ground: standing on it)
+        if (!chain) g_stand = true, g_stand_y = feet.y;  // (from the ground: standing on it)
         pthread_mutex_unlock(&g_lk);
         g_keep[h] = true;
         if (g_step_t <= 0) g_step_t = t;
@@ -325,12 +314,9 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
         if (nr && g_predict) D = sub(D, mul(dr, 1.0f / (float)nr));
         // (on the ground - or within the few cm the game snaps the feet back down to it from: a lift less than LIFT would be
         // pulled back down, and the next frame's pull up again - a bounce: held until the pull is clear of it, then all at once)
-        if (t - g_floor_t < 0.3 && D.y > 0 && E.y < LIFT) D.y = 0;
-        for (int k = 0; k < 2; k++) {  // (not into what blocked it lately)
-            if (t - g_blk_t[k] > 0.3) continue;
-            float into = dot(D, g_blk[k]);
-            if (into > 0) D = sub(D, mul(g_blk[k], into)), g_blk_t[k] = t;  // (still pushing that way: kept)
-            else g_blk_t[k] = 0;  // (turned away: free again)
+        if (g_stand && D.y > 0) {
+            if (E.y < LIFT) D.y = 0;
+            else g_stand = false;  // (lifted off: the climb's alone from this step)
         }
         float lim = VMAX * dt;
         if (len(D) > lim && len(D) > 0) D = mul(D, lim / len(D));
@@ -405,16 +391,17 @@ bool vr_climb_body(struct Cpu *c, uint64_t o) {
         pthread_mutex_unlock(&g_lk);
         return false;
     }
-    // (put down by the game since the last step - its snap to the ground under the feet, a step height (~0.4 m) down, that
-    // fires as the feet pass a height over it, even holding still: undone, the player held where the climb had it. A bigger
-    // move, or one up or across, is the game's own: a knockback, a warp - the camera update lets go then)
+    // (put down or up by the game since the last step - its snap to the ground under the feet (a step height, ~0.4 m, down)
+    // that fires as the feet pass a height over it even holding still, or onto a surface beside them (a step up onto the
+    // rock): undone, the player held where the climb had it. A bigger move, or one across, is the game's own: a knockback, a
+    // warp - the camera update lets go then)
     float *p = (float *)(uintptr_t)(o + 0x90);
-    if (g_left_v && g_left_o == o) {
+    if (g_left_v && g_left_o == o && !g_stand) {
         V3 j = sub(v3(p[0], p[1], p[2]), g_left_p);
-        if (j.y < -0.02f && j.y > -0.45f && sqrtf(j.x * j.x + j.z * j.z) < 0.3f) {
+        if (fabsf(j.y) > 0.02f && fabsf(j.y) < 0.7f && sqrtf(j.x * j.x + j.z * j.z) < 0.3f) {
             p[0] = g_left_p.x, p[1] = g_left_p.y, p[2] = g_left_p.z;
             g_undone++;
-            VLOG("climb: the game put the player down %.3f m (%+.3f %+.3f across) between its steps - undone\n", -j.y, j.x, j.z);
+            VLOG("climb: the game put the player %s %.3f m (%+.3f %+.3f across) between its steps - undone\n", j.y < 0 ? "down" : "up", fabsf(j.y), j.x, j.z);
         }
     }
     g_left_v = false;
@@ -422,7 +409,9 @@ bool vr_climb_body(struct Cpu *c, uint64_t o) {
     g_disp = v3(0, 0, 0);  // (taken: a second step before the next camera update holds still)
     g_applied = add(g_applied, D);
     pthread_mutex_unlock(&g_lk);
-    v[0] = D.x / dt, v[1] = D.y / dt, v[2] = D.z / dt;
+    // (standing: the game's own pull down kept under ours - its gravity, its hold on the ground - so the feet follow the ground
+    // as the hands drag the player along; lifted, the climb's alone)
+    v[0] = D.x / dt, v[2] = D.z / dt, v[1] = (g_stand ? fminf(v[1], 0) : 0) + D.y / dt;
     g_step_t = t0, g_nsteps++;
     g_body_cost += now_s() - t0;
     return true;
@@ -431,7 +420,7 @@ bool vr_climb_body(struct Cpu *c, uint64_t o) {
 // neither falling nor rising: falling, with ground within ~20 cm under the feet, the game lands it - puts it down on that
 // ground at once (a 20 cm drop mid-climb, seen in Arceus) - and its fall's pose and speed build up
 void vr_climb_after(uint64_t o) {
-    if (o <= 0x10000 || !g_active) return;
+    if (o <= 0x10000 || !g_active || g_stand) { g_left_v = false; return; }  // (standing: the game's to see as it is)
     float *v = (float *)(uintptr_t)(o + 0xc0);
     v[0] = v[2] = 0, v[1] = g_bite > 0 ? g_bite : 0.33f;
     const float *p = (const float *)(uintptr_t)(o + 0x90);
