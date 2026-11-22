@@ -244,6 +244,7 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max);
 // body.c: belt slot k on the body as drawn - meters from your head along its level forward, right, up (false: no body known -
 // the belt as before, from the head); throw.c: the dominant hand is the right
 bool vr_body_belt(int k, float fru[3]);
+bool vr_body_belt_arm(int h, int i, float fru[3]);  // (body.c: your drawn arm's shoulder, elbow, wrist, fingers' end - the same frame)
 bool vr_throw_dominant_right(void);  // (throw.c: the belt's balls and those in hand for this setup)
 void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s);
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present);

@@ -767,6 +767,23 @@ static void qrot3(const float q[4], const float v[3], float o[3]) {
     o[0] = v[0] + w * tx + (y * tz - z * ty), o[1] = v[1] + w * ty + (z * tx - x * tz), o[2] = v[2] + w * tz + (x * ty - y * tx);
 }
 bool vr_throw_dominant_right(void) { return g_dom != 0; }
+// (the closest two segments a..b, c..d come: 3-vectors)
+static float seg_seg_dist(const float *a, const float *b, const float *c, const float *d) {
+    float d1[3], d2[3], r[3];
+    for (int i = 0; i < 3; i++) d1[i] = b[i] - a[i], d2[i] = d[i] - c[i], r[i] = a[i] - c[i];
+    float A = d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2], E = d2[0] * d2[0] + d2[1] * d2[1] + d2[2] * d2[2];
+    float F = d2[0] * r[0] + d2[1] * r[1] + d2[2] * r[2], C = d1[0] * r[0] + d1[1] * r[1] + d1[2] * r[2], Bd = d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2];
+    float den = A * E - Bd * Bd, sv = 0, tv = 0;
+    if (A > 1e-9f && E > 1e-9f) {
+        sv = den > 1e-9f ? fminf(fmaxf((Bd * F - C * E) / den, 0), 1) : 0;
+        tv = (Bd * sv + F) / E;
+        if (tv < 0) tv = 0, sv = fminf(fmaxf(-C / A, 0), 1);
+        else if (tv > 1) tv = 1, sv = fminf(fmaxf((Bd - C) / A, 0), 1);
+    }
+    float q = 0;
+    for (int i = 0; i < 3; i++) { float x = a[i] + d1[i] * sv - c[i] - d2[i] * tv; q += x * x; }
+    return sqrtf(q);
+}
 int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
     if (!g_on || !g_hooked) return 0;
     int n = 0;
@@ -797,6 +814,23 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         {   // (turned so its back - the paint's side - faces your head: its button away from you)
             float dx = b->p[0] - s->head.p[0], dz = b->p[2] - s->head.p[2], dl = sqrtf(dx * dx + dz * dz);
             if (dl > 1e-3f) b->face[0] = dx / dl, b->face[1] = 0, b->face[2] = dz / dl;
+        }
+        {   // (an arm of yours between your eye and it: hidden - it's on your hip, behind your arm)
+            bool hid = false;
+            float A[2][4][3];
+            bool have = true;
+            for (int h = 0; h < 2 && have; h++)
+                for (int i = 0; i < 4 && have; i++) {
+                    float fru2[3];
+                    if (!vr_body_belt_arm(h, i, fru2)) { have = false; break; }
+                    for (int j = 0; j < 3; j++) A[h][i][j] = s->head.p[j] + fw[j] * fru2[0] + rt[j] * fru2[1];
+                    A[h][i][1] += fru2[2];
+                }
+            static const float rad[3] = {0.055f, 0.045f, 0.045f};  // (upper arm, forearm, hand)
+            for (int h = 0; have && h < 2 && !hid; h++)
+                for (int sg = 0; sg < 3 && !hid; sg++)
+                    hid = seg_seg_dist(s->pose.p, b->p, A[h][sg], A[h][sg + 1]) < rad[sg];
+            if (hid) { n--; continue; }
         }
         kind_color(1710, b->top);
         b->highlight = 0;

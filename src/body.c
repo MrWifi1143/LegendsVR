@@ -2687,7 +2687,12 @@ static void player_shape(const Pose *ps, const float *game, const float *wm, con
 // the side 1.9 hip joints' half-widths, to the front 1.35 (a body's hips are wider than deep), plus a ball's radius - from
 // the dominant side (slot 0) across the front, BELT_STEP degrees apart. Each slot kept relative to your head (meters along
 // its level forward, right, up) for throw.c: drawn there, taken there
-static struct { bool ok; uint64_t present; float f[6][3]; } g_belt;
+static struct { bool ok, arms; uint64_t present; float f[6][3], arm[2][4][3]; } g_belt;  // (arm: shoulder, elbow, wrist, fingers' end)
+bool vr_body_belt_arm(int h, int i, float fru[3]) {  // (your drawn arm's points, as the belt's slots are kept: what may hide them)
+    if (h < 0 || h > 1 || i < 0 || i > 3 || !g_belt.ok || !g_belt.arms || vr_present_count - g_belt.present > 10) return false;
+    memcpy(fru, g_belt.arm[h][i], 12);
+    return true;
+}
 bool vr_body_belt(int k, float fru[3]) {
     if (k < 0 || k > 5 || !g_belt.ok || vr_present_count - g_belt.present > 10) return false;
     memcpy(fru, g_belt.f[k], 12);
@@ -2746,6 +2751,20 @@ static void belt_place(const Pose *ps, const float *game, const float *wm, const
         float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f;
         V3 P = add(C, add(mul(fb, cosf(th) * b), mul(xr, sinf(th) * a * sd))), d = mul(sub(P, H), 1.0f / ts);
         g_belt.f[k][0] = dot(d, hf), g_belt.f[k][1] = dot(d, hr), g_belt.f[k][2] = d.y;
+    }
+    g_belt.arms = false;
+    if (g_mode == BODY_ARMS) {  // (the arms as drawn: a ball they pass in front of is hidden)
+        g_belt.arms = true;
+        for (int h = 0; h < 2; h++) {
+            int u = bone_at(ps, S_ARM_01 + h), e = bone_at(ps, S_ARM_02 + h), w = bone_at(ps, S_HAND + h);
+            if (u < 0 || e < 0 || w < 0) { g_belt.arms = false; break; }
+            V3 P[4] = {to_world(wm, at3(B + u * 16 + 12)), to_world(wm, at3(B + e * 16 + 12)), to_world(wm, at3(B + w * 16 + 12)), v3(0, 0, 0)};
+            P[3] = add(P[2], mul(sub(P[2], P[1]), 0.6f));
+            for (int i = 0; i < 4; i++) {
+                V3 d = mul(sub(P[i], H), 1.0f / ts);
+                g_belt.arm[h][i][0] = dot(d, hf), g_belt.arm[h][i][1] = dot(d, hr), g_belt.arm[h][i][2] = d.y;
+            }
+        }
     }
     g_belt.ok = true, g_belt.present = vr_present_count;
     if (getenv("LEGENDSVR_BELT_DEBUG") && vr_present_count % 120 == 0)
