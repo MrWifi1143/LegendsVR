@@ -234,8 +234,14 @@ static void belt_real(const VrThrowIn *in, float m) {
     bool vis[7];
     for (int k = 0; k < 6; k++) {  // (slots 0..5: the party's balls on the belt)
         float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
-        for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * cf + rt[i] * cr) * BELT_R * m * vr_user_size();
-        pos[k][1] -= BELT_DROP * m * vr_user_size();
+        float fru[3];
+        if (vr_body_belt(k, fru)) {  // (on the body as drawn: the hips' band)
+            for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * fru[0] + rt[i] * fru[1]) * m;
+            pos[k][1] += fru[2] * m;
+        } else {
+            for (int i = 0; i < 3; i++) pos[k][i] = in->head[i] + (fw[i] * cf + rt[i] * cr) * BELT_R * m * vr_user_size();
+            pos[k][1] -= BELT_DROP * m * vr_user_size();
+        }
         int sp, fm, ball = 28;
         bool sh;
         item[k] = k < np ? (vr_party_mon(k, &sp, &fm, &sh, &ball) && caught_item(ball) ? caught_item(ball) : 1710) : 0;
@@ -322,9 +328,16 @@ void vr_throw_update(const VrThrowIn *in) {
         for (int k = 0; k < nparty && ctl_ready(); k++) {
             float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f;
             float dr = BELT_DROP * us, cf = cosf(th) * BELT_R * us, cr = sinf(th) * BELT_R * us * sd;  // (your size: the belt on you)
+            float fru[3];
+            T3 pp = p;
+            if (vr_body_belt(k, fru)) {  // (on the body as drawn: against the hand as drawn - your reach x the arms' scale)
+                dr = -fru[2], cf = fru[0], cr = fru[1];
+                float as = vr_arm_scale_now() > 0.1f ? vr_arm_scale_now() : 1.0f;
+                pp = (T3){in->head[0] + (p.x - in->head[0]) * as, in->head[1] + (p.y - in->head[1]) * as, in->head[2] + (p.z - in->head[2]) * as};
+            }
             T3 b = {in->head[0] + (-up.x * dr + fw.x * cf + rt.x * cr) * m, in->head[1] + (-up.y * dr + fw.y * cf + rt.y * cr) * m,
                     in->head[2] + (-up.z * dr + fw.z * cf + rt.z * cr) * m};
-            float d = tlen(tsub(p, b)) / m;
+            float d = tlen(tsub(pp, b)) / m;
             if (d < best) best = d, near_slot = k;
         }
         // over the shoulder (the dominant hand): behind your head's plane, from 0.25 m below the eyes to 0.35 m above
@@ -753,6 +766,7 @@ static void qrot3(const float q[4], const float v[3], float o[3]) {
     float tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
     o[0] = v[0] + w * tx + (y * tz - z * ty), o[1] = v[1] + w * ty + (z * tx - x * tz), o[2] = v[2] + w * tz + (x * ty - y * tx);
 }
+bool vr_throw_dominant_right(void) { return g_dom != 0; }
 int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
     if (!g_on || !g_hooked) return 0;
     int n = 0;
@@ -771,8 +785,14 @@ int vr_belt_balls(const VrShot *s, VrBall *out, int max) {
         if (taken) continue;  // (in your hand: drawn there)
         float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f, cf = cosf(th), cr = sinf(th) * sd;
         VrBall *b = &out[n++];
-        for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * BELT_R * vr_user_size();
-        b->p[1] -= BELT_DROP * vr_user_size();
+        float fru[3];
+        if (vr_body_belt(k, fru)) {  // (on the body as drawn: the hips' band)
+            for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + fw[i] * fru[0] + rt[i] * fru[1];
+            b->p[1] += fru[2];
+        } else {
+            for (int i = 0; i < 3; i++) b->face[i] = fw[i] * cf + rt[i] * cr, b->p[i] = s->head.p[i] + b->face[i] * BELT_R * vr_user_size();
+            b->p[1] -= BELT_DROP * vr_user_size();
+        }
         b->up[0] = 0, b->up[1] = 1, b->up[2] = 0;
         {   // (turned so its back - the paint's side - faces your head: its button away from you)
             float dx = b->p[0] - s->head.p[0], dz = b->p[2] - s->head.p[2], dl = sqrtf(dx * dx + dz * dz);

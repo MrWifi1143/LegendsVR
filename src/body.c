@@ -2681,6 +2681,79 @@ static void player_shape(const Pose *ps, const float *game, const float *wm, con
     vr_collide_player_shape(cp, n);
 }
 
+// The belt on the body: its party balls ride on the hips as drawn (the posed skeleton - the arms' body - or the game's, just
+// the hands), so they follow the body as it walks, crouches, leans and turns. The band: midway between the hip joints and
+// the waist joint; its front the way the hips face (across the hip joints, up); the balls on an ellipse round it - out to
+// the side 1.9 hip joints' half-widths, to the front 1.35 (a body's hips are wider than deep), plus a ball's radius - from
+// the dominant side (slot 0) across the front, BELT_STEP degrees apart. Each slot kept relative to your head (meters along
+// its level forward, right, up) for throw.c: drawn there, taken there
+static struct { bool ok; uint64_t present; float f[6][3]; } g_belt;
+bool vr_body_belt(int k, float fru[3]) {
+    if (k < 0 || k > 5 || !g_belt.ok || vr_present_count - g_belt.present > 10) return false;
+    memcpy(fru, g_belt.f[k], 12);
+    return true;
+}
+static void belt_place(const Pose *ps, const float *game, const float *wm, const VrBody *vb) {
+    const float *B = g_mode == BODY_ARMS ? ps->b : game;
+    int wa = leg_at(ps, G_WAIST), tl = leg_at(ps, G_THIGH), tr = leg_at(ps, G_THIGH + 1);
+    if (wa < 0 || tl < 0 || tr < 0 || !vb->valid || dot(at3(vb->head_fwd), at3(vb->head_fwd)) < 0.5f) { g_belt.ok = false; return; }
+#define BW(i) to_world(wm, at3(B + (i) * 16 + 12))
+    V3 L = BW(tl), R = BW(tr), W = BW(wa), mid = mul(add(L, R), 0.5f), C = add(mid, mul(sub(W, mid), 0.5f));
+#undef BW
+    float ts = vb->scale > 1e-4f ? vb->scale : 1.0f, hw = 0.5f * len(sub(R, L));
+    if (hw < 0.03f * ts) { g_belt.ok = false; return; }
+    V3 up = v3(0, 1, 0), xr = sub(R, L);  // (the character's right: from its left hip joint to its right)
+    xr = norm(sub(xr, mul(up, dot(xr, up))));
+    V3 fb = norm(cross(xr, up));          // (ahead: right x up)
+    V3 mf = dir_world(wm, v3(0, 0, 1));   // (the model faces +z)
+    if (dot(fb, mf) < 0) fb = mul(fb, -1.0f), xr = mul(xr, -1.0f);
+    xr = cross(up, fb);
+    xr = mul(xr, -1.0f);  // (right = ahead x up)
+    float a = 1.9f * hw + 0.035f * ts, b = 1.35f * hw + 0.035f * ts, sd = vr_throw_dominant_right() ? 1.0f : -1.0f;
+    {   // (the outfit: a coat's, a skirt's, a robe's cloth joints round the hips (the bind pose: joints within 12 cm of the band's
+        // height, off the legs and the spine) - the band reaches past the outermost of them, a ball's radius and 2 cm more;
+        // once a skeleton)
+        static uint32_t said_sig;
+        static float ex, ez;
+        static int ncl;
+        uint32_t sig = (uint32_t)ps->n * 2654435761u ^ (uint32_t)wa;
+        if (said_sig != sig) {
+            said_sig = sig, ex = ez = 0, ncl = 0;
+            V3 bl = bind_pos(ps, tl), br_ = bind_pos(ps, tr), bw = bind_pos(ps, wa), bm = mul(add(bl, br_), 0.5f), bc = add(bm, mul(sub(bw, bm), 0.5f));
+            int sp = bone_at(ps, S_SPINE);
+            for (int i = 0; i < ps->n; i++) {
+                if (i == wa || i == tl || i == tr || i == sp) continue;
+                V3 q = sub(bind_pos(ps, i), bc);
+                if (fabsf(q.y) > 0.12f || sqrtf(q.x * q.x + q.z * q.z) > 0.45f) continue;
+                int up_ = i;  // (not a leg's or an arm's: under a thigh or an upper arm - the bind pose's hands hang by the hips)
+                bool leg = false;
+                int a0 = bone_at(ps, S_ARM_01), a1 = bone_at(ps, S_ARM_01 + 1);
+                for (int d = 0; d < 64 && up_ >= 0 && up_ < ps->n; d++, up_ = ps->parent[up_])
+                    if (up_ == tl || up_ == tr || up_ == a0 || up_ == a1) { leg = true; break; }
+                if (leg) continue;
+                ex = fmaxf(ex, fabsf(q.x)), ez = fmaxf(ez, q.z), ncl++;
+            }
+            VLOG("belt: the band on the hips - %d joints round it (an outfit's cloth): out to %.1f cm at the side, %.1f in front "
+                 "(the hips' half-width %.1f cm)\n", ncl, ex * 100, ez * 100, hw / ts * 100 / fmaxf(len(at3(wm)) / ts, 1e-4f));
+        }
+        float msc = len(at3(wm));  // (model units to world)
+        if (ncl) a = fmaxf(a, (ex + 0.02f) * msc + 0.035f * ts), b = fmaxf(b, (ez + 0.02f) * msc + 0.035f * ts);
+    }
+    V3 hf = at3(vb->head_fwd), H = at3(vb->head);
+    hf = norm(v3(hf.x, 0, hf.z));
+    V3 hr = v3(-hf.z, 0, hf.x);
+    for (int k = 0; k < 6; k++) {
+        float th = (BELT_A0 - BELT_STEP * (float)k) * 3.14159265f / 180.0f;
+        V3 P = add(C, add(mul(fb, cosf(th) * b), mul(xr, sinf(th) * a * sd))), d = mul(sub(P, H), 1.0f / ts);
+        g_belt.f[k][0] = dot(d, hf), g_belt.f[k][1] = dot(d, hr), g_belt.f[k][2] = d.y;
+    }
+    g_belt.ok = true, g_belt.present = vr_present_count;
+    if (getenv("LEGENDSVR_BELT_DEBUG") && vr_present_count % 120 == 0)
+        VLOG("belt debug: hips L %.3f %.3f %.3f R %.3f %.3f %.3f waist %.3f %.3f %.3f centre %.3f %.3f %.3f ahead %+.2f %+.2f right %+.2f %+.2f "
+             "a %.3f b %.3f head %.3f %.3f %.3f slot0 f %.2f r %.2f u %.2f\n", L.x, L.y, L.z, R.x, R.y, R.z, W.x, W.y, W.z, C.x, C.y, C.z,
+             fb.x, fb.z, xr.x, xr.z, a, b, H.x, H.y, H.z, g_belt.f[0][0], g_belt.f[0][1], g_belt.f[0][2]);
+}
+
 static int palette_maker(struct Cpu *c, uint64_t addr) {
     uint64_t sk = t_skel, body = vr_player_body();
     if (vr_event_active()) return 0;  // (an event on the virtual screen: the player as the game draws it)
@@ -2827,6 +2900,8 @@ static int palette_maker(struct Cpu *c, uint64_t addr) {
     }
     socket_update(&ps, wm, &vb, posed);
     if (vb.first) player_shape(&ps, (const float *)(uintptr_t)XREG(c, 2), wm, &vb);
+    if (vb.first) belt_place(&ps, (const float *)(uintptr_t)XREG(c, 2), wm, &vb);
+    else g_belt.ok = false;
     uint64_t game = XREG(c, 2);
     XREG(c, 2) = (uint64_t)(uintptr_t)bones;  // (the palette made from the posed copy)
     vr_api->call_original(c, addr);

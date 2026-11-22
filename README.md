@@ -158,6 +158,11 @@ lies along it: its palm laid on the surface, each joint bending in to meet it (a
 lifting out of it. The surface: the bodies' shapes near the hand as drawn, or the world's surface under the hand - a few
 thin rays once when it comes to rest (none while it stays). Free hands keep your fingers as above. About 15-60 us a hand.
 
+**The belt on your body.** The party's balls ride on your character's hips as it's drawn - walking, crouching,
+leaning, turning - in a band round them from the hip joints' width (wider where an outfit's joints there reach further),
+from your dominant side across the front; you reach for them where you see them (your hand as drawn), and looking down you
+see them on your waist. (In Legends: Arceus the game's own balls are put there.)
+
 **Nothing comes into your face.** A small sphere just ahead of your eyes (9 cm, 4 cm ahead) is kept off every body's
 mesh - its face, its eyes, a crest, not just its rough shape - so you can get nose to nose with anyone and the picture
 never cuts into them. They give way as a person would: the head and neck turn a little (a trunk, neck and head 17

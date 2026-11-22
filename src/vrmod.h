@@ -240,7 +240,11 @@ int vr_model_stem(int species, int form, char *out, size_t outn);  // (romfs.c: 
 uint64_t vr_fnv64(const char *s, size_t n);
 void vr_bc7_block(const uint8_t *src, uint8_t out[64]);
 bool vr_icon_color(const uint8_t *blocks, uint32_t w, uint32_t h, float out[3]);  // (the color an icon shows most, sRGB)
-int vr_belt_balls(const VrShot *s, VrBall *out, int max);  // (throw.c: the belt's balls and those in hand for this setup)
+int vr_belt_balls(const VrShot *s, VrBall *out, int max);
+// body.c: belt slot k on the body as drawn - meters from your head along its level forward, right, up (false: no body known -
+// the belt as before, from the head); throw.c: the dominant hand is the right
+bool vr_body_belt(int k, float fru[3]);
+bool vr_throw_dominant_right(void);  // (throw.c: the belt's balls and those in hand for this setup)
 void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, uint32_t h, const VrShot *s);
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present);
 void vr_draw_shot_submitted(void);

@@ -897,6 +897,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     if (tg && !strncmp(tg, "slot", 4)) {
                         float th = (BELT_A0 - BELT_STEP * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
                         hip[0] = hp[0] + sinf(th) * BELT_R, hip[1] = hp[1] - BELT_DROP, hip[2] = hp[2] - cosf(th) * BELT_R;
+                        float fru[3];
+                        if (vr_body_belt(atoi(tg + 4) - 1, fru)) {  // (on the body: where your hand goes for the drawn one to be there)
+                            float as = vr_arm_scale_now() > 0.1f ? vr_arm_scale_now() : 1.0f;
+                            hip[0] = hp[0] + fru[1] / as, hip[1] = hp[1] + fru[2] / as, hip[2] = hp[2] - fru[0] / as;
+                        }
                     } else if (tg && !strcmp(tg, "shoulder")) hip[0] = hp[0] + 0.15f, hip[1] = hp[1] + 0.05f, hip[2] = hp[2] + 0.18f;
                     if (getenv("LEGENDSVR_TEST_DROP")) memcpy(out, hip, sizeof out);  // (no swing: the grip just opened - a drop)
                     if (getenv("LEGENDSVR_TEST_AHEAD")) out[0] = hp[0], out[1] = hp[1] + 0.05f, out[2] = hp[2] - 1.0f;  // (straight ahead, a little up)
@@ -941,6 +946,11 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                     if (tg && !strncmp(tg, "slot", 4)) {
                         float th = (BELT_A0 - BELT_STEP * (float)(atoi(tg + 4) - 1)) * 3.14159265f / 180.0f;
                         hip[0] = hp[0] + sinf(th) * BELT_R, hip[1] = hp[1] - BELT_DROP, hip[2] = hp[2] - cosf(th) * BELT_R;
+                        float fru[3];
+                        if (vr_body_belt(atoi(tg + 4) - 1, fru)) {  // (on the body: where your hand goes for the drawn one to be there)
+                            float as = vr_arm_scale_now() > 0.1f ? vr_arm_scale_now() : 1.0f;
+                            hip[0] = hp[0] + fru[1] / as, hip[1] = hp[1] + fru[2] / as, hip[2] = hp[2] - fru[0] / as;
+                        }
                     }
                     float u = k < 40 ? 0 : k < 60 ? (float)(k - 40) / 20.0f : 1.0f;
                     if (k < 40) for (int i = 0; i < 3; i++) hv.hand[h].p[i] += (hip[i] - hv.hand[h].p[i]) * (float)k / 40.0f;
@@ -1092,6 +1102,32 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         V3 pos = add(tgt, mul(d, (vdist > 0 ? vdist : whole ? 1.3f : 0.8f) * ch));
         V3 up = sview == SV_ABOVE ? mul(Zb, -1.0f) : Yb;  // (from above: the character's ahead up the picture)
         Z = norm(sub(pos, tgt)), X = norm(cross(up, Z)), Y = cross(Z, X), eye = pos;
+    }
+    if (sp && sview == SV_EYE) {  // (the sweep's made-up head: the mod's own drawing (the belt's balls) from it - the setup had the headset's)
+        pthread_mutex_lock(&g_lock);
+        unsigned slot = present % RING;
+        if (g_ring[slot].present == present) g_ring[slot].shot.pose = g_ring[slot].shot.pose1 = g_ring[slot].shot.head = s.pose;
+        pthread_mutex_unlock(&g_lock);
+    }
+    if (sview != SV_EYE && g_sw.n) {  // (a sweep's outside view or the look down: the mod's own drawing (the belt's balls) drawn from
+        // this camera too - its pose in the local space, put in this present's setup; the balls placed from the made-up head)
+#define TO_LOCAL(w0) ({ V3 w_ = (w0); V3 h_ = v3(dot(w_, Xb), dot(w_, Yb), dot(w_, Zb)); rcy != 0.0f ? v3(h_.x * rc_c - h_.z * rc_s, h_.y, h_.x * rc_s + h_.z * rc_c) : h_; })
+        V3 lx = norm(TO_LOCAL(X)), ly = norm(TO_LOCAL(Y)), lz = norm(TO_LOCAL(Z)), lp = add(origin, mul(TO_LOCAL(sub(eye, head_world)), 1.0f / fmaxf(ts, 1e-4f)));
+#undef TO_LOCAL
+        float m00 = lx.x, m11 = ly.y, m22 = lz.z, q[4], tr = m00 + m11 + m22;
+        if (tr > 0) { float r = sqrtf(tr + 1) * 2; q[3] = 0.25f * r, q[0] = (ly.z - lz.y) / r, q[1] = (lz.x - lx.z) / r, q[2] = (lx.y - ly.x) / r; }
+        else if (m00 > m11 && m00 > m22) { float r = sqrtf(1 + m00 - m11 - m22) * 2; q[3] = (ly.z - lz.y) / r, q[0] = 0.25f * r, q[1] = (ly.x + lx.y) / r, q[2] = (lz.x + lx.z) / r; }
+        else if (m11 > m22) { float r = sqrtf(1 + m11 - m00 - m22) * 2; q[3] = (lz.x - lx.z) / r, q[0] = (ly.x + lx.y) / r, q[1] = 0.25f * r, q[2] = (lz.y + ly.z) / r; }
+        else { float r = sqrtf(1 + m22 - m00 - m11) * 2; q[3] = (lx.y - ly.x) / r, q[0] = (lz.x + lx.z) / r, q[1] = (lz.y + ly.z) / r, q[2] = 0.25f * r; }
+        pthread_mutex_lock(&g_lock);
+        unsigned slot = present % RING;
+        if (g_ring[slot].present == present) {
+            VrShot *sh = &g_ring[slot].shot;
+            if (sp) sh->head = s.pose;
+            memcpy(sh->pose.q, q, sizeof q), sh->pose.p[0] = lp.x, sh->pose.p[1] = lp.y, sh->pose.p[2] = lp.z;
+            sh->pose1 = sh->pose;
+        }
+        pthread_mutex_unlock(&g_lock);
     }
     float view1[16] = {0};
     if (s.pair) {  // eye 1's view: its own turn and place in the same base, from the same head anchor
