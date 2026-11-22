@@ -201,8 +201,8 @@ typedef struct { V3 a, b; float r, k; V3 e; int16_t bone; uint8_t part; float ro
 // mesh's visible surface (85% of its vertices within), not its middle; 0: r)  // (ro: the farthest of its vertices from a..b - a crest, hair; 0: r)
 enum { PART_BODY, PART_HEAD, PART_LIMB };
 // a joint's capsule from the mesh: its ends in that joint's frame (the bind's inverse applied), its radius (model units)
-typedef struct { int16_t bone; float a[3], b[3], r, ro; int np; float (*pt)[3]; float rh; } MCap;  // (ro: its farthest vertex from a..b; pt: its vertices
-// outside the capsule, up to 64 spread over them, in the joint's frame - a face's eyes, a crest: the camera keeps off them)
+typedef struct { int16_t bone; float a[3], b[3], r, ro; int np; float (*pt)[3]; float rh; } MCap;  // (ro: its farthest vertex from a..b; pt: its vertices,
+// up to 256 spread over them, in the joint's frame - its visible surface: the camera and the hands keep off them)
 
 // ---- what's known of a skeleton (by its inverse binds - the model's - and bone count): kind, size, shapes
 enum { K_NONE, K_HUMAN, K_POKE };
@@ -414,17 +414,17 @@ static void shape_mesh(Info *in, const float *pos, const uint8_t *jnt, const flo
         const float *iv = in->inv + b * 16;  // (into the joint's frame: the skinning's palette = bone x inverse bind)
         V3 la = xform(iv, A), lb = xform(iv, B);
         MCap mcp = {(int16_t)b, {la.x, la.y, la.z}, {lb.x, lb.y, lb.z}, r, ro, 0, NULL, rh};
-        if (nout) {  // (the vertices outside it: every (nout / 64)th, the farthest kept first of each run)
-            int every = (nout + 63) / 64, seen = 0;
-            mcp.pt = malloc(64 * sizeof *mcp.pt);
+        nout = m;  // (all of them - the surface where it's narrower than the shape too: the back of a head)
+        if (nout) {  // (the vertices: the farthest out of each run of nout / 256)
+            int every = (nout + 255) / 256, seen = 0;
+            mcp.pt = malloc(256 * sizeof *mcp.pt);
             V3 best = v3(0, 0, 0);
             float bd = -1;
             for (int i = 0; i < m && mcp.pt; i++) {
                 float dd = seg_dist(pv[i], A, B);
-                if (dd <= r) continue;
                 if (dd > bd) bd = dd, best = pv[i];
                 if (++seen % every == 0 || seen == nout) {
-                    if (mcp.np < 64) { V3 q = xform(iv, best); mcp.pt[mcp.np][0] = q.x, mcp.pt[mcp.np][1] = q.y, mcp.pt[mcp.np][2] = q.z, mcp.np++; }
+                    if (mcp.np < 256) { V3 q = xform(iv, best); mcp.pt[mcp.np][0] = q.x, mcp.pt[mcp.np][1] = q.y, mcp.pt[mcp.np][2] = q.z, mcp.np++; }
                     bd = -1;
                 }
             }
@@ -1236,9 +1236,32 @@ static void grab_point(Hold *H, int k, const Body *pb, const Contact *c) {
         V3 q = add(cp->a, mul(ab, t)), u = sub(P, q);
         float l = len(u);
         u = l > 1e-5f ? mul(u, 1.0f / l) : c->normal;
-        V3 sp = add(q, mul(u, cp->r));
+        float rr = fmaxf(cp->r, cp->rh);  // (on its visible surface - the hands' radius - not the mesh's middle)
+        V3 sp = add(q, mul(u, rr));
         float d = len(sub(P, sp));
-        if (d < bd && cp->bone >= 0 && cp->bone < n) bd = d, best = sp, nrm = u, bone = cp->bone, br = cp->r, bax = L2 > 1e-12f ? norm(ab) : u;
+        if (d < bd && cp->bone >= 0 && cp->bone < n) bd = d, best = sp, nrm = u, bone = cp->bone, br = rr, bax = L2 > 1e-12f ? norm(ab) : u;
+    }
+    {   // (a mesh-shaped one: the grab on the mesh itself - the drawn vertex nearest where the hand touches (its visible surface;
+        // the shapes are only near it), its joint's, its normal out from that joint's shape)
+        const Info *in = &g_info[pb->info];
+        float md = 0.10f;
+        if (in->mesh == 4)
+            for (int i = 0; i < in->nmc; i++) {
+                const MCap *mc = &in->mc[i];
+                if (mc->bone < 0 || mc->bone >= n) continue;
+                const float *b16 = bm + mc->bone * 16;
+                V3 A0 = xform(wm, xform(b16, at3(mc->a))), B0 = xform(wm, xform(b16, at3(mc->b)));
+                for (int q2 = 0; q2 < mc->np; q2++) {
+                    V3 w = xform(wm, xform(b16, at3(mc->pt[q2])));
+                    float d = len(sub(w, P));
+                    if (d >= md) continue;
+                    V3 ab = sub(B0, A0);
+                    float L2 = dot(ab, ab), tt = L2 > 1e-12f ? fminf(fmaxf(dot(sub(w, A0), ab) / L2, 0), 1) : 0;
+                    V3 ax = add(A0, mul(ab, tt)), u = sub(w, ax);
+                    if (len(u) < 1e-4f) continue;
+                    md = d, best = w, nrm = norm(u), bone = mc->bone, br = len(u), bax = L2 > 1e-12f ? norm(ab) : nrm, bd = d;
+                }
+            }
     }
     H->gj[k] = bone >= 0 && bone < n ? bone : 0;
     V3 m = xinv(wm, best);
@@ -1490,6 +1513,7 @@ static int g_npcap;
 static uint64_t g_pcap_present, g_hcap_present[2];
 static Bends g_bend[NBODY];
 static double g_t_react; static int g_n_react, g_n_bent;
+static int mesh_near_locked(V3 c, float rad, V3 *out, int max);
 bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, float shift[3]) {
     shift[0] = shift[1] = shift[2] = 0;
     if (!g_on || h < 0 || h > 1) return false;
@@ -1539,8 +1563,8 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
                 if (p.x < b->lo.x - m || p.y < b->lo.y - m || p.z < b->lo.z - m || p.x > b->hi.x + m || p.y > b->hi.y + m || p.z > b->hi.z + m) continue;
                 for (int ci = 0; ci < b->ncap; ci++) {
                     V3 o, nrm;
-                    Cap ch = b->cap[ci];  // (the hands meet the mesh's visible surface)
-                    if (ch.rh > ch.r) ch.r = ch.rh;
+                    Cap ch = b->cap[ci];  // (a mesh-shaped one: only its core here (0.6 of the shape) - its own vertices below are its surface)
+                    if (b->kind == K_POKE && g_info[b->info].mesh == 4) ch.r *= 0.6f;
                     float dep = cap_out(&ch, p, m, &o, &nrm);
                     if (dep <= 0) continue;
                     if (it == 0 && dep > cbest) {  // (the contact: the deepest)
@@ -1548,6 +1572,31 @@ bool vr_collide_hand(int h, const float (*pts)[3], const float *rads, int npts, 
                         cpoint = sub(o, mul(nrm, m));
                     }
                     if (dep - TOUCH > best) best = dep - TOUCH, bmove = mul(nrm, dep - TOUCH);
+                }
+                if (b->kind == K_POKE && g_info[b->info].mesh == 4) {  // (the drawn mesh's vertices near: the visible surface)
+                    static V3 mp[256];
+                    int nm = mesh_near_locked(p, m, mp, 256);
+                    if (getenv("LEGENDSVR_MESH_DBG") && it == 0 && vr_present_count % 30 == 0) {
+                        static V3 mq[512];
+                        int n2 = mesh_near_locked(p, 0.3f, mq, 512);
+                        float md = 9;
+                        for (int q = 0; q < n2; q++) md = fminf(md, len(sub(mq[q], p)));
+                        VLOG("meshdbg: present %llu hand %d point %d r %.3f: %d within it, %d within 0.3 m, nearest %.3f\n", (unsigned long long)vr_present_count, h, k, m, nm, n2, md);
+                    }
+                    for (int q = 0; q < nm; q++) {
+                        V3 dv = sub(p, mp[q]);
+                        float dl = len(dv), dep = m - dl;
+                        if (dep <= 0 || dl < 1e-5f) continue;
+                        V3 nrm = mul(dv, 1.0f / dl);
+                        if (it == 0 && dep > cbest) {
+                            int cb = 0;  // (its nearest shape: the part and joint for petting)
+                            float cd = 1e9f;
+                            for (int ci = 0; ci < b->ncap; ci++) { float dd = seg_dist(mp[q], b->cap[ci].a, b->cap[ci].b); if (dd < cd) cd = dd, cb = ci; }
+                            cbest = dep, csk = b->sk, ckind = b->kind, cpart = b->cap[cb].part, cbone = b->cap[cb].bone, cn = nrm, cspecies = b->species;
+                            cpoint = mp[q];
+                        }
+                        if (dep - TOUCH > best) best = dep - TOUCH, bmove = mul(nrm, dep - TOUCH);
+                    }
                 }
             }
         }
@@ -1667,11 +1716,68 @@ static int caps_near(const float c[3], float rad, VrCapsule *out, int max, bool 
             if (seg_dist(p, k->a, k->b) > r) continue;
             VrCapsule *o = &out[n++];
             o->a[0] = k->a.x, o->a[1] = k->a.y, o->a[2] = k->a.z, o->b[0] = k->b.x, o->b[1] = k->b.y, o->b[2] = k->b.z;
-            o->e[0] = k->e.x, o->e[1] = k->e.y, o->e[2] = k->e.z, o->r = fmaxf(k->r, k->rh), o->k = k->k, o->sk = b->sk;
+            o->e[0] = k->e.x, o->e[1] = k->e.y, o->e[2] = k->e.z, o->r = k->r, o->k = k->k, o->sk = b->sk;
         }
     }
     pthread_mutex_unlock(&g_lock);
     return n;
+}
+
+// The drawn mesh near a place (world): each mesh-shaped Pokemon's vertex samples (outside its shapes - its visible surface)
+// within rad of c, as drawn; g_lock held
+static int mesh_near_locked(V3 c, float rad, V3 *out, int max) {
+    int n = 0;
+    for (int bi = 0; bi < NBODY && n < max; bi++) {
+        const Body *b = &g_bodies[bi];
+        if (!b->sk || vr_present_count - b->present > 4 || b->kind != K_POKE) continue;
+        if (c.x < b->lo.x - rad || c.y < b->lo.y - rad || c.z < b->lo.z - rad || c.x > b->hi.x + rad || c.y > b->hi.y + rad || c.z > b->hi.z + rad) continue;
+        const Info *in = &g_info[b->info];
+        if (in->mesh != 4) continue;
+        for (int k = 0; k < in->nmc && n < max; k++) {
+            const MCap *mc = &in->mc[k];
+            if (mc->bone < 0 || mc->bone >= g_bn[bi] || !mc->np) continue;
+            const float *bm = g_bm[bi] + mc->bone * 16;
+            V3 A = xform(g_bwm[bi], xform(bm, at3(mc->a))), B = xform(g_bwm[bi], xform(bm, at3(mc->b)));
+            if (seg_dist(c, A, B) > rad + mc->ro * b->scale) continue;  // (none of its vertices can be that near)
+            for (int q = 0; q < mc->np && n < max; q++) {
+                V3 w = xform(g_bwm[bi], xform(bm, at3(mc->pt[q])));
+                if (len(sub(w, c)) <= rad) out[n++] = w;
+            }
+        }
+    }
+    return n;
+}
+int vr_collide_mesh_near(const float c[3], float rad, float (*out)[3], int max) {
+    static V3 tmp[512];
+    if (max > 512) max = 512;
+    pthread_mutex_lock(&g_lock);
+    int n = mesh_near_locked(at3(c), rad, tmp, max);
+    pthread_mutex_unlock(&g_lock);
+    for (int i = 0; i < n; i++) out[i][0] = tmp[i].x, out[i][1] = tmp[i].y, out[i][2] = tmp[i].z;
+    return n;
+}
+
+// Tests: how far a point (world) is from the nearest Pokemon's drawn mesh - its vertices outside its shapes (up to 256 a
+// joint, as drawn: bent, held), within 0.4 m; 9: none near
+float vr_collide_mesh_gap(const float p[3]) {
+    V3 P = at3(p);
+    float best = 9;
+    pthread_mutex_lock(&g_lock);
+    for (int bi = 0; bi < NBODY; bi++) {
+        const Body *b = &g_bodies[bi];
+        if (!b->sk || vr_present_count - b->present > 4 || b->kind != K_POKE) continue;
+        if (P.x < b->lo.x - 0.4f || P.y < b->lo.y - 0.4f || P.z < b->lo.z - 0.4f || P.x > b->hi.x + 0.4f || P.y > b->hi.y + 0.4f || P.z > b->hi.z + 0.4f) continue;
+        const Info *in = &g_info[b->info];
+        if (in->mesh != 4) continue;
+        for (int k = 0; k < in->nmc; k++) {
+            const MCap *mc = &in->mc[k];
+            if (mc->bone < 0 || mc->bone >= g_bn[bi]) continue;
+            const float *bm = g_bm[bi] + mc->bone * 16;
+            for (int q = 0; q < mc->np; q++) best = fminf(best, len(sub(xform(g_bwm[bi], xform(bm, at3(mc->pt[q]))), P)));
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return best;
 }
 
 // Tests (the pose sweep's at=): the nearest Pokemon's shapes' middle and half their size (world) - the made-up hands aim

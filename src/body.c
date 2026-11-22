@@ -1851,11 +1851,13 @@ static int g_finger_log;  // (LEGENDSVR_FINGER_LOG=<presents>: each hand's grip 
 static float g_fd[2][5][3];  // (each joint's turn on top of the controller's pose, as eased)
 static double g_fd_t[2];
 enum { FG_FREE, FG_GRIP, FG_REST };
-typedef struct { int nc, ns; VrCapsule c[24]; V3 sp[12], sn[12]; } FSurf;
+typedef struct { int nc, ns, nm; VrCapsule c[24]; V3 sp[12], sn[12], mp[192]; } FSurf;  // (mp: the drawn mesh's vertices near)
 static float fs_dist(const FSurf *S, V3 p) {
     float d = 1e9f;
     for (int i = 0; i < S->nc; i++) {
-        const VrCapsule *k = &S->c[i];
+        VrCapsule kc = S->c[i];  // (with its mesh's vertices known: the shape only as its core)
+        if (S->nm) kc.r *= 0.6f;
+        const VrCapsule *k = &kc;
         V3 a = at3(k->a), ab = sub(at3(k->b), a);
         float L2 = dot(ab, ab), t = L2 > 1e-12f ? fminf(fmaxf(dot(sub(p, a), ab) / L2, 0), 1) : 0;
         V3 dq = sub(p, add(a, mul(ab, t)));
@@ -1871,6 +1873,7 @@ static float fs_dist(const FSurf *S, V3 p) {
         } else e = len(dq) - k->r;
         d = fminf(d, e);
     }
+    for (int i = 0; i < S->nm; i++) d = fminf(d, len(sub(p, S->mp[i])) - 0.006f);  // (the mesh's vertices, a little round: between them)
     if (S->ns) {  // (the world's: the nearest point's plane)
         int b = 0;
         float bd = 1e9f;
@@ -1941,7 +1944,7 @@ static void finger_grip(Pose *ps, int h, int hand, V3 bf, V3 bp, const M3 *now, 
     // what it grips or rests on
     static FSurf S[2];
     FSurf *F = &S[h];
-    F->nc = F->ns = 0;
+    F->nc = F->ns = F->nm = 0;
     int mode = FG_FREE;
     float ap[3], an[3];
     VrContact ct;
@@ -1954,6 +1957,11 @@ static void finger_grip(Pose *ps, int h, int hand, V3 bf, V3 bp, const M3 *now, 
         float p3[12][3], n3[12][3];
         F->ns = vr_world_hand_surface(h, p3, n3, 12);
         for (int i = 0; i < F->ns; i++) F->sp[i] = at3(p3[i]), F->sn[i] = norm(at3(n3[i]));
+    }
+    if (F->nc) {  // (a Pokemon's: its drawn mesh's vertices too - the shapes are only its core)
+        float mp3[192][3];
+        F->nm = vr_collide_mesh_near(hc, 0.16f * ws, mp3, 192);
+        for (int i = 0; i < F->nm; i++) F->mp[i] = at3(mp3[i]);
     }
     if (mode != FG_FREE && !F->nc && !F->ns) mode = FG_FREE;  // (nothing known to close on)
     Chain ch[5];
@@ -1978,7 +1986,8 @@ static void finger_grip(Pose *ps, int h, int hand, V3 bf, V3 bp, const M3 *now, 
     V3 tl = norm(sub(sub(bind_pos(ps, ch[0].b[0]), hb), mul(bf, dot(sub(bind_pos(ps, ch[0].b[0]), hb), bf))));
     if (now) tl = m3v(now, tl);
     static const float amax[3] = {1.45f, 1.65f, 1.25f}, tmax[3] = {0.8f, 0.9f, 1.0f};
-    float out_a[5][3] = {{0}}, out_g[5] = {0};
+    float out_a[5][3] = {{0}}, out_g[5] = {0}, dg_tip[5] = {9, 9, 9, 9, 9}, dg_r = 0;
+    V3 kn[2] = {{0, 0, 0}, {0, 0, 0}};
     for (int f = 0; f < nf; f++) {
         Chain *c = &ch[f];
         int j0 = c->n > 3 ? c->n - 3 : 0, nj = c->n - j0 < 3 ? c->n - j0 : 3;
@@ -2068,6 +2077,15 @@ static void finger_grip(Pose *ps, int h, int hand, V3 bf, V3 bp, const M3 *now, 
             }
         }
         out_g[f] = mode != FG_FREE ? fg_clear(F, P, np, 0, wm, A, T, rf) : 0;
+        if (g_finger_log > 0 && vr_present_count % (uint64_t)g_finger_log == 0 && F->nc) {  // (the drawn gap: the tip's skin - its bone less the
+            // finger's thickness - from the body's drawn mesh; and the palm's: the index and little knuckles' middle, a finger's
+            // thickness toward the palm)
+            float r0 = 0.2f * len(sub(P[1], P[0])) * sc;
+            V3 tw = to_world(wm, add(T, m3v(A, P[np - 1])));
+            dg_tip[f] = vr_collide_mesh_gap((float[3]){tw.x, tw.y, tw.z}) - r0;
+            if (f == 1) kn[0] = P[0];
+            if (f == nf - 1) kn[1] = P[0], dg_r = r0;
+        }
     }
     if (g_finger_log > 0 && vr_present_count % (uint64_t)g_finger_log == 0) {
         struct timespec t2;
@@ -2078,8 +2096,15 @@ static void finger_grip(Pose *ps, int h, int hand, V3 bf, V3 bp, const M3 *now, 
         for (int f = 0; f < nf && k < 480; f++)
             k += snprintf(buf + k, sizeof buf - k, " | %s %.0f/%.0f/%.0f deg off %.2f cm", f == 0 ? "thumb" : f == 1 ? "index" : f == 2 ? "middle" : f == 3 ? "ring" : "little",
                           out_a[f][0] * 57.3f, out_a[f][1] * 57.3f, out_a[f][2] * 57.3f, out_g[f] / ws * 100);
-        VLOG("fingers: present %llu hand %d %s (%d shapes, %d surface points) %.1f us%s\n", (unsigned long long)vr_present_count, h,
-             mode == FG_GRIP ? "grips" : mode == FG_REST ? "rests" : "free", F->nc, F->ns, us, buf);
+        VLOG("fingers: present %llu hand %d %s (%d shapes, %d mesh points, %d surface points) %.1f us%s\n", (unsigned long long)vr_present_count, h,
+             mode == FG_GRIP ? "grips" : mode == FG_REST ? "rests" : "free", F->nc, F->nm, F->ns, us, buf);
+        if (F->nc && dg_r > 0) {
+            V3 pm = add(mul(add(kn[0], kn[1]), 0.5f), mul(bp, 1.5f * dg_r / fmaxf(sc, 1e-6f)));
+            V3 pw = to_world(wm, add(T, m3v(A, pm)));
+            float pg = vr_collide_mesh_gap((float[3]){pw.x, pw.y, pw.z}) - dg_r;
+            VLOG("fingers: present %llu hand %d drawn gap to the mesh (cm): palm %.1f, tips %.1f %.1f %.1f %.1f %.1f\n", (unsigned long long)vr_present_count, h,
+                 pg * 100 / ws, dg_tip[0] * 100 / ws, dg_tip[1] * 100 / ws, dg_tip[2] * 100 / ws, dg_tip[3] * 100 / ws, dg_tip[4] * 100 / ws);
+        }
     }
 }
 

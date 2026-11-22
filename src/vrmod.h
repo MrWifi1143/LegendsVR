@@ -329,6 +329,8 @@ int vr_world_arm_planes(int arm, float (*p)[3], float (*n)[3], int max);
 // times wider along e (a torso)
 typedef struct { float a[3], b[3], e[3], r, k; uint64_t sk; } VrCapsule;
 int vr_collide_caps_near(const float c[3], float rad, VrCapsule *out, int max);
+float vr_collide_mesh_gap(const float p[3]);
+int vr_collide_mesh_near(const float c[3], float rad, float (*out)[3], int max);  // (the Pokemon's drawn mesh near: vertex samples, world)  // (tests: a point's distance from the nearest Pokemon's drawn mesh)
 int vr_collide_caps_hand(const float c[3], float rad, VrCapsule *out, int max);  // (... the held one's too, as drawn: the fingers)
 // the surface under a hand resting on the world or anchored to it (world.c, sampled once at rest): points and normals, world
 int vr_world_hand_surface(int h, float (*p)[3], float (*n)[3], int max);
