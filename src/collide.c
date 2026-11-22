@@ -927,6 +927,16 @@ static bool vr_collide_battle_sk(uint64_t sk) {  // (Z-A: a battle on that this 
     for (int i = 0; i < NBODY; i++) if (g_bodies[i].sk == sk) bb = g_bodies[i].bb;
     return bb && wait_of(bb) == 3;
 }
+// climb.c: a hand on a body (within the squeeze's window) or holding one - picking up's, not climbing's; the player's battle (Z-A)
+bool vr_collide_busy(int h) {
+    if (h < 0 || h > 1) return false;
+    if (g_hold.state != HOLD_NONE && (g_hold.hands >> h & 1)) return true;
+    pthread_mutex_lock(&g_ct_lock);
+    bool on = g_ct[h].sk && now_s() - g_ct[h].last < 0.4 && (g_ct[h].kind == K_POKE || g_ct[h].kind == K_HUMAN);
+    pthread_mutex_unlock(&g_ct_lock);
+    return on;
+}
+bool vr_collide_in_battle(void) { return g_za && g_battles && g_za_battle; }
 uint64_t vr_collide_mask(uint64_t buttons) {
     static bool keep[2], was[2], was_hold[2];
     uint64_t m = 0;

@@ -374,6 +374,13 @@ static int body_seen(struct Cpu *c, uint64_t addr) {
     if (frame != vr_present_count) frame = vr_present_count, body_choose(cam), best = 2.0f * 2.0f;  // (within 2 m)
     float d = target_dist2(o, cam);
     if (d < best) best = d, g_cand = o;
+    // (climbing: the player's velocity over this step is the climb's, the step run here and the velocity after it set for
+    // the game's next look at it - climb.c)
+    if (o == g_body && vr_climb_body(c, o)) {
+        if (!(g_first && vr_collide_player_step(c, addr, o))) vr_api->call_original(c, addr);
+        vr_climb_after(o);
+        return 1;
+    }
     // (Z-A first person: the player's step run by collide.c - the Pokemon's personal space)
     if (o == g_body && g_first && vr_collide_player_step(c, addr, o)) return 1;
     return 0;  // (the game's function runs as usual)
@@ -777,7 +784,9 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
                 if (gc && ours && stand_y > 0) r.y = stand_y;
                 g_stand_eye = gc && ours && stand_y > 0;
             }
-            if (!have_rel || dot(sub(r, rel), sub(r, rel)) > 1.0f * g_scale * g_scale) rel = r, have_rel = true;  // (a jump: taken at once)
+            if (have_rel && vr_climbing()) {}  // (climbing: the eyes kept where they are on the body - the game's fall and landing
+            // poses (its head 10-15 cm lower or higher on the feet) flipping as you lift off would bob them, and the pull with them)
+            else if (!have_rel || dot(sub(r, rel), sub(r, rel)) > 1.0f * g_scale * g_scale) rel = r, have_rel = true;  // (a jump: taken at once)
             else {  // (followed with a time constant: the stride's bob - ±7 cm, 3.3 a second running - stays out of your eyes)
                 static struct timespec last;
                 struct timespec now;

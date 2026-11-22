@@ -449,6 +449,7 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrViews *v
     if (!(m & VR_MENU_TAKES)) {
         b &= ~vr_throw_mask();     // (a grip at the belt isn't the game's L / R)
         b &= ~vr_collide_mask(b);  // (nor one taking hold of a Pokemon, or holding one up)
+        b &= ~vr_climb_mask(b);    // (nor one taking hold of the world - climbing)
         b |= vr_throw_buttons();  // (the belt's presses: the wheel, the throw)
         static uint64_t lr;  // (the game's L / R as sent: the test's log)
         if (g_test_gripb > 0 && (b & (3ull << B_L)) != lr) lr = b & (3ull << B_L), VLOG("input: the game's L / R now %s%s%s\n", lr ? "" : "up", lr >> B_L & 1 ? "L " : "", lr >> B_R & 1 ? "R" : "");
@@ -471,6 +472,7 @@ void vr_input_poll(XrSession s, bool focused, XrSpace base, XrTime t, VrViews *v
             else if (k >= 450 && k < 490) ax[0] = 14000;
         }
     }
+    if (vr_climb_stick()) ax[0] = ax[1] = 0;  // (climbing: the game's walk would fight the pull)
     g_left_idle = abs(ax[0]) < 8000 && abs(ax[1]) < 8000;
     vr_api->set_pad(b, ax[0], ax[1], ax[2], ax[3]);
 }

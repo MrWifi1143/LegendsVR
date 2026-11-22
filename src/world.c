@@ -293,6 +293,28 @@ static void probe(struct Cpu *c, V3 head, float sc, float yaw, V3 feet) {
         g_force_rays = 0, g_probe = 0, g_zacast = zc;
         return;
     }
+    if (g_probe == 6) {  // (heights around: a grid 3 m across, every 0.25 m, the top met by a ray down from 3 m up - where
+        // to climb: the tops of rocks, walls, ledges, m over the feet; '.' nothing; rows along the view, nearest last; once)
+        V3 f = v3(sinf(yaw), 0, cosf(yaw)), side = v3(f.z, 0, -f.x);
+        V3 c0 = add(add(feet, mul(f, 3.0f * sc)), mul(side, 1.5f * sc)), c1 = add(add(feet, mul(f, 3.0f * sc)), mul(side, -1.5f * sc));
+        VLOG("world heights around %.2f %.2f %.2f (yaw %.0f; rows 3 m ahead first, every 0.25 m, the first row's ends %.2f %.2f / %.2f %.2f; m over the feet):\n",
+             feet.x, feet.y, feet.z, yaw * 57.29578f, c0.x, c0.z, c1.x, c1.z);
+        static int R = -1;  // (LEGENDSVR_WORLD_PROBE_R=<cells>: a square that many 0.25 m cells each way instead)
+        if (R < 0) R = getenv("LEGENDSVR_WORLD_PROBE_R") ? atoi(getenv("LEGENDSVR_WORLD_PROBE_R")) : 0;
+        for (int i = R ? R : 12; i >= (R ? -R : -4); i--) {
+            int k = snprintf(line, sizeof line, "world heights %+5.2f:", 0.25f * (float)i);
+            for (int j = R ? -R : -6; j <= (R ? R : 6); j++) {
+                V3 o = add(add(feet, mul(f, 0.25f * (float)i * sc)), mul(side, -0.25f * (float)j * sc));
+                Hit h;
+                V3 a = add(o, v3(0, 3.0f * sc, 0));
+                if (cast(c, a, sub(a, v3(0, 5.0f * sc, 0)), 0.001f * sc, g_mask, &h) != 1) { k += snprintf(line + k, sizeof line - k, "     ."); continue; }
+                k += snprintf(line + k, sizeof line - k, " %5.2f", (h.p.y - feet.y) / sc);
+            }
+            VLOG("%s\n", line);
+        }
+        g_probe = 0;
+        return;
+    }
     if (g_probe == 4) {  // (a ring of rays at three heights over the feet, every 2 degrees, out to 20 m: what's around - a map; once)
         for (int hi = 0; hi < 3; hi++) {
             float hy = hi == 0 ? 0.4f : hi == 1 ? 0.9f : 1.6f;
@@ -600,7 +622,13 @@ static void arm_service(struct Cpu *c, float sc, double t) {
 void vr_world_hands(struct Cpu *c, VrBody *b) {
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t last;
-    if (!g_ok || !g_on || !b->valid || !b->first || vr_in_event()) { g_h[0].have = g_h[1].have = false; return; }
+    if (!g_ok || !g_on || !b->valid || !b->first || vr_in_event()) {
+        g_h[0].have = g_h[1].have = false;
+        static const float z[2][3];
+        static const bool no[2];
+        vr_climb_frame(c, b, z, no, z, z, no, z, true);  // (climbing ends: out of first person, an event)
+        return;
+    }
     if (vr_present_count == last || pthread_mutex_trylock(&lk)) return;
     last = vr_present_count;
     double t0 = now_s(), t = t0;
@@ -614,6 +642,8 @@ void vr_world_hands(struct Cpu *c, VrBody *b) {
     if (probe_from < 0) probe_from = getenv("LEGENDSVR_WORLD_PROBE_FROM") ? atol(getenv("LEGENDSVR_WORLD_PROBE_FROM")) : 0;
     if (g_probe && !busy && vr_present_count % 300 == 0 && (long)vr_present_count >= probe_from) probe(c, head, sc, b->yaw, at3(b->feet));
     if (!busy) ground_service(c, sc);
+    float cw[2][3] = {{0}}, crest[2][3] = {{0}}, ctn[2][3] = {{0}}, ctgt[2][3] = {{0}};  // (climbing: each controller's drawn grip, its rest, its surface)
+    bool cok[2] = {false, false}, ctouch[2] = {false, false};
     for (int hd = 0; hd < 2; hd++) {
         WHand *H = &g_h[hd];
         if (!b->hand_valid[hd]) { H->have = false; continue; }
@@ -623,6 +653,23 @@ void vr_world_hands(struct Cpu *c, VrBody *b) {
         float dt = H->have ? (float)(t - H->t) : 0;
         V3 got = want, n = v3(0, 1, 0);
         bool met = false;
+        V3 cwd;
+        {   // (climbing's: the same reach, from the eyes' place on the body (camera.c keeps it still while climbing), not the head
+            // joint as the game animates it - its fall and landing poses would move the controllers' places with them)
+            V3 hw = sub(head, at3(b->lean));
+            cwd = sub(add(hw, mul(sub(hand, hw), as)), want);  // (... from the drawn grip's)
+            cok[hd] = true, cw[hd][0] = want.x + cwd.x, cw[hd][1] = want.y + cwd.y, cw[hd][2] = want.z + cwd.z;
+        }
+        float ap[3], an[3];
+        if (vr_climb_anchor(hd, ap, an)) {  // (anchored - climb.c: drawn where it took hold, no queries)
+            got = at3(ap), n = at3(an);
+            H->mode = W_TOUCH, H->n = n, H->depth = dot(sub(got, want), n) / sc, H->clr_ok = false;
+            H->r = got, H->tip = tipd, H->want_prev = want, H->t = t, H->have = true;
+            V3 s = mul(sub(got, want), 1.0f / as);
+            for (int k = 0; k < 3; k++) b->hand[hd][k] += (&s.x)[k];
+            if (b->wrist_valid[hd]) for (int k = 0; k < 3; k++) b->wrist[hd][k] += (&s.x)[k];
+            continue;
+        }
         if (busy) {  // (no queries: kept out of the surface it rests on)
             if (H->have && H->mode == W_TOUCH) {
                 float in = dot(sub(H->r, want), H->n);
@@ -680,6 +727,10 @@ void vr_world_hands(struct Cpu *c, VrBody *b) {
                           (unsigned long long)vr_present_count, hd, H->mode == W_TOUCH ? "touch" : H->mode == W_LOST ? "lost" : "free", want.x, want.y, want.z,
                           hand.x, hand.y, hand.z, H->r.x, H->r.y, H->r.z, got.x, got.y, got.z, met, n.x, n.y, n.z);
         H->r = got, H->tip = tipd, H->want_prev = want, H->t = t, H->have = true;
+        if (H->mode == W_TOUCH) {  // (where it rests - drawn, and the same in climbing's reach)
+            ctouch[hd] = true, crest[hd][0] = got.x, crest[hd][1] = got.y, crest[hd][2] = got.z, ctn[hd][0] = n.x, ctn[hd][1] = n.y, ctn[hd][2] = n.z;
+            ctgt[hd][0] = got.x + cwd.x, ctgt[hd][1] = got.y + cwd.y, ctgt[hd][2] = got.z + cwd.z;
+        }
         V3 s = mul(sub(got, want), 1.0f / as);  // (the controller's place moved so the drawn grip is where it stopped)
         if (len(s) > 1e-6f) {
             for (int k = 0; k < 3; k++) b->hand[hd][k] += (&s.x)[k];
@@ -687,6 +738,7 @@ void vr_world_hands(struct Cpu *c, VrBody *b) {
         }
     }
     if (!busy) arm_service(c, sc, t);
+    vr_climb_frame(c, b, (const float (*)[3])cw, cok, (const float (*)[3])crest, (const float (*)[3])ctgt, ctouch, (const float (*)[3])ctn, busy);  // (climbing: the grips, the anchors, the pull)
     double dt = now_s() - t0;
     g_hands_cost += dt, g_hands_n++;
     if (dt > g_hands_max) g_hands_max = dt;

@@ -329,3 +329,16 @@ void vr_collide_player_push(uint64_t body);
 bool vr_trmdl_mesh(const uint8_t *mdl, size_t n, char *out, size_t outn);
 bool vr_trmsh_buffer(const uint8_t *msh, size_t n, char *out, size_t outn);
 bool vr_skin_mesh_mem(const uint8_t *msh, size_t mn, const uint8_t *mbf, size_t bn, float **pos, uint8_t **jnt, float **wt, uint32_t *nv);
+// climb.c: pulling yourself along the world - a grip with a hand resting on it anchors that hand; the controller's move
+// moves the player the other way (its proxy's velocity before each step: camera.c's body hook)
+void vr_climb_install(uint64_t title_id);
+bool vr_climb_anchor(int h, float p[3], float n[3]);  // (world.c: that hand anchored - drawn there, its surface's normal)
+void vr_climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], const bool ok[2], const float rest[2][3],
+                    const float tgt[2][3], const bool touch[2], const float tn[2][3], bool busy);  // (world.c, each camera update's hands)
+bool vr_climb_body(struct Cpu *c, uint64_t body);  // (camera.c: the player's proxy before its step - true: climbing, run the step
+void vr_climb_after(uint64_t body);                // and call this after it)
+uint64_t vr_climb_mask(uint64_t buttons);  // (input.c: the game's L / R kept from it - an anchoring squeeze)
+bool vr_climb_stick(void);   // (input.c: climbing - the left stick kept from the game)
+bool vr_climbing(void);
+bool vr_collide_busy(int h);       // (collide.c: that hand on a body, or holding one - picking up's, not climbing's)
+bool vr_collide_in_battle(void);   // (collide.c: Z-A - the player's battle on)

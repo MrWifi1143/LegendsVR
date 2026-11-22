@@ -6,9 +6,9 @@ CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initial
 CFLAGS  += -fPIC -std=gnu11 -Iinclude -DXR_USE_GRAPHICS_API_VULKAN
 LDLIBS  := -lopenxr_loader -lvulkan -lpthread -lm
 
-build/libvrmod.so: src/vrmod.c src/camera.c src/body.c src/input.c src/throw.c src/config.c src/draw.c src/model.c src/romfs.c src/realball.c src/menu.c src/collide.c src/world.c src/ball_spv.h src/font_data.h src/vrmod.h src/vrinput.h include/plugin.h
+build/libvrmod.so: src/vrmod.c src/camera.c src/body.c src/input.c src/throw.c src/config.c src/draw.c src/model.c src/romfs.c src/realball.c src/menu.c src/collide.c src/world.c src/climb.c src/ball_spv.h src/font_data.h src/vrmod.h src/vrinput.h include/plugin.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -shared -o $@ src/vrmod.c src/camera.c src/body.c src/input.c src/throw.c src/config.c src/draw.c src/model.c src/romfs.c src/realball.c src/menu.c src/collide.c src/world.c $(LDLIBS)
+	$(CC) $(CFLAGS) -shared -o $@ src/vrmod.c src/camera.c src/body.c src/input.c src/throw.c src/config.c src/draw.c src/model.c src/romfs.c src/realball.c src/menu.c src/collide.c src/world.c src/climb.c $(LDLIBS)
 
 # the shaders - the balls, their models, the height menu (SPIR-V, committed as src/ball_spv.h: a build needs no glslc)
 shaders: shaders/ball.vert shaders/ball.frag shaders/mesh.vert shaders/mesh.frag shaders/flat.vert shaders/flat.frag

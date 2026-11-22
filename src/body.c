@@ -1491,7 +1491,7 @@ static void pose(Pose *ps, const float *wm, const VrBody *vb) {
     }
     // standing still: the legs and hips the mod's (stance_begin: the waist level, turned with your body; the chest too)
     LegGeo lgeo;
-    bool stance = g_mode == BODY_ARMS && vb->first && vb->valid && head >= 0 && !g_mounted && leg_geo(ps, &lgeo);
+    bool stance = g_mode == BODY_ARMS && vb->first && vb->valid && head >= 0 && !g_mounted && !vr_climbing() && leg_geo(ps, &lgeo);  // (climbing: the legs hang as the game has them)
     float ws = 0;
     if (stance) ws = stance_begin(ps, wm, vb, &lgeo, orig, &ang);
     else g_lg.w = 0, g_lg.planted = false, g_lg.stepping = -1;
