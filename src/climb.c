@@ -91,6 +91,8 @@ static V3 g_applied;           // (moves given to steps since the last camera up
 static int g_mantle;           // (0 none, 1 rising, 2 over)
 static V3 g_mt;                // (the mantle's end: the feet on the top)
 static float g_mt_up;          // (... the height its rise goes to)
+static float g_mt_best;        // (going over: the nearest it came, and when it last came nearer)
+static double g_mt_prog;
 static double g_mt_t0, g_mt_t1, g_last_end, g_step_t;
 static uint64_t g_pbody;       // (the player's body when the climb began)
 static float g_grip_prev[2];
@@ -165,25 +167,32 @@ static bool grounded(struct Cpu *c, V3 feet) {
     g_nq++;
     return vr_world_cast(c, a, b, 0.12f, p, NULL, NULL) && p[1] - 0.12f > feet.y - 0.30f;
 }
-// a mantle onto the top under anchor an: where the feet end up (the ground there, room above it) - false: none
+// a mantle onto the top under anchor an: where the feet end up (the ground there, room above it) - tried OVER, then nearer and
+// further on (a narrow top, a sloped one); false: none (why: the last reason)
+static const char *g_mt_why;
 static bool mantle_find(struct Cpu *c, const Anchor *an, V3 feet, V3 *out) {
     V3 d = v3(an->a.x - feet.x, 0, an->a.z - feet.z);
     float dl = len(d);
     if (dl < 0.05f) d = v3(-an->n.x, 0, -an->n.z), dl = len(d);
-    if (dl < 1e-3f) return false;
+    if (dl < 1e-3f) { g_mt_why = "no way over"; return false; }
     d = mul(d, 1.0f / dl);
-    V3 t = add(an->a, mul(d, OVER));
-    float a[3] = {t.x, an->a.y + 0.8f, t.z}, b[3] = {t.x, an->a.y - 0.6f, t.z}, p[3], n[3];
-    g_nq++;
-    if (!vr_world_cast(c, a, b, 0.12f, p, n, NULL) || n[1] < 0.5f) return false;  // (no top there, or too steep)
-    float gy = p[1] - 0.12f;
-    if (gy < feet.y - 0.2f) return false;  // (not up: nothing to mantle onto)
-    if (gy > an->a.y + 0.3f) return false;  // (the rock goes on up beyond the edge held: not a ledge's top - climb on)
-    float u0[3] = {t.x, gy + 0.35f, t.z}, u1[3] = {t.x, gy + 1.5f, t.z};
-    g_nq++;
-    if (vr_world_cast(c, u0, u1, 0.25f, NULL, NULL, NULL)) return false;  // (no room to stand)
-    *out = v3(t.x, gy, t.z);
-    return true;
+    static const float over[3] = {OVER, 0.18f, 0.45f};
+    for (int k = 0; k < 3; k++) {
+        V3 t = add(an->a, mul(d, over[k]));
+        float a[3] = {t.x, an->a.y + 0.8f, t.z}, b[3] = {t.x, an->a.y - 0.6f, t.z}, p[3], n[3];
+        g_nq++;
+        if (!vr_world_cast(c, a, b, 0.12f, p, n, NULL)) { g_mt_why = "no top there"; continue; }
+        if (n[1] < 0.5f) { g_mt_why = "the top too steep"; continue; }
+        float gy = p[1] - 0.12f;
+        if (gy < feet.y - 0.2f) { g_mt_why = "nothing up there"; continue; }
+        if (gy > an->a.y + 0.3f) { g_mt_why = "the rock goes on up beyond the edge"; continue; }  // (climb on)
+        float u0[3] = {t.x, gy + 0.5f, t.z}, u1[3] = {t.x, gy + 1.5f, t.z};
+        g_nq++;
+        if (vr_world_cast(c, u0, u1, 0.25f, NULL, NULL, NULL)) { g_mt_why = "no room to stand"; continue; }
+        *out = v3(t.x, gy, t.z);
+        return true;
+    }
+    return false;
 }
 
 static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], const bool ok[2], const float rest[2][3],
@@ -282,13 +291,15 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
     if (g_mantle) {
         float up = g_mt_up - feet.y;  // (rising: the feet over the top held and the one landed on, both)
         if (g_mantle == 1) {
-            if (up <= 0.02f || t - g_mt_t1 > 0.9) g_mantle = 2, g_mt_t1 = t;
+            if (up <= 0.02f || t - g_mt_t1 > 0.9) g_mantle = 2, g_mt_t1 = g_mt_prog = t, g_mt_best = 1e9f;
             else D = v3(0, fminf(up, V_UP * dt), 0);
         }
         if (g_mantle == 2) {
             V3 o = v3(g_mt.x - feet.x, 0, g_mt.z - feet.z);
             float ol = len(o), st = V_OVER * dt;
+            if (ol < g_mt_best - 0.002f) g_mt_best = ol, g_mt_prog = t;
             if (ol < 0.06f) end_all("mantled onto the top", true);
+            else if (t - g_mt_prog > 0.2 && feet.y > g_mt.y - 0.05f) end_all("mantled onto the top (on it, short of the spot aimed at)", true);
             else if (t - g_mt_t0 > MANTLE_MAX) end_all("the mantle didn't get there", false);
             else D = add(mul(o, ol > st ? st / ol : 1.0f), v3(0, fmaxf(fminf(g_mt.y + 0.04f - feet.y, V_UP * dt), 0), 0));
         }
@@ -337,7 +348,7 @@ static void climb_frame(struct Cpu *c, const VrBody *b, const float want[2][3], 
                 break;
             } else {
                 static double said;
-                if (t - said > 1.0) said = t, VLOG("climb: over a ledge - no room or no top to mantle onto there: climbing on\n");
+                if (t - said > 1.0) said = t, VLOG("climb: over a ledge - not onto it: %s - climbing on\n", g_mt_why ? g_mt_why : "?");
             }
         }
     }
