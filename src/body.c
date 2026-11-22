@@ -1920,6 +1920,10 @@ static void lay_palm(int h, const float *wm, V3 *fingers, V3 *palm) {
     k[h] = fminf(fmaxf(k[h] + (on ? 10.0f : -10.0f) * dt, 0), 1);
     if (k[h] <= 0 || dot(N, N) < 0.5f) return;
     V3 f = sub(*fingers, mul(N, dot(*fingers, N)));
+    if (len(f) < 0.35f) {  // (pointing into it - a hand pushed straight at a rail, a wall: the fingers up along it, over its top)
+        V3 up = dir_model(wm, v3(0, 1, 0)), fu = sub(up, mul(N, dot(up, N)));
+        if (len(fu) > 0.35f) f = fu;
+    }
     if (len(f) < 0.2f) return;
     V3 nf = norm(add(mul(*fingers, 1 - k[h]), mul(norm(f), k[h]))), np = add(mul(*palm, 1 - k[h]), mul(N, -k[h]));
     np = norm(sub(np, mul(nf, dot(np, nf))));
