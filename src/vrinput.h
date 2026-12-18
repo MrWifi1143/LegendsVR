@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
+#include "xrload.h"
 
 #include "vrmod.h"
 

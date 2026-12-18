@@ -8,10 +8,11 @@
 #include <string.h>
 #include <strings.h>
 
+#include "plat.h"
 #include "vrmod.h"
 
 static const char k_template[] =
-    "# LegendsVR settings (https://github.com/MrWifi1143/LegendsVR - README.md says more about each).\n"
+    "# LegendsVR " LEGENDSVR_VERSION " settings (https://github.com/MrWifi1143/LegendsVR - README.md says more about each).\n"
     "# Take the # off a line to change it; the values shown are the defaults. LegendsVR = 0 turns the mod off.\n"
     "\n"
     "# 0: cinema mode only, even in Legends: Arceus\n"
@@ -100,10 +101,22 @@ static const char k_template[] =
     "# battle = follow\n"
     "# cutscenes and talks: follow (first person) or screen (the game's own camera on the virtual screen)\n"
     "# cutscene = follow\n"
+    "# first person in a cutscene or talk: the view's heading held where it began unless your character turns this many\n"
+    "# degrees away for a second (then once, as a cut); 0: it follows the character as it turns\n"
+    "# event_turn = 60\n"
     "# smooth: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once\n"
     "# turn = snap\n"
     "# degrees a snap turn turns\n"
-    "# snap_deg = 30\n";
+    "# snap_deg = 30\n"
+    "# snap turning: the game camera's own turns (a pan, a gamepad's stick) reach your view in steps of this many degrees (0: as they come)\n"
+    "# yaw_step = 20\n"
+    "# 0: no Mega Evolution by touching the Mega Ring on your wrist (Legends Z-A)\n"
+    "# mega = 1\n"
+    "# 0: the belt's balls over the picture, not drawn into the game's scene (Legends Z-A 1.4.0+)\n"
+    "# scene_draw = 1\n"
+    "# 0: the scene's depth not handed to the VR runtime (with it, runtimes that reproject by depth - Meta's ASW over Link,\n"
+    "# WMR, some SteamVR headsets - fill in frames between the game's with near and far things moving apart)\n"
+    "# depth_layer = 1\n";
 
 static char g_path[1100];
 // The height menu's settings an environment variable set (before the file was read): locked in the menu
@@ -167,7 +180,7 @@ bool vr_config_save(int n, const char *const *keys, const char *const *values) {
     for (int i = 0; ok && i < nl; i++) ok = fputs(lines[i], f) >= 0;
     if (f) ok = fclose(f) == 0 && ok;
     for (int i = 0; i < nl; i++) free(lines[i]);
-    if (ok) ok = rename(tmp, g_path) == 0;
+    if (ok) ok = vr_replace_file(tmp, g_path) == 0;
     if (!ok) remove(tmp);
     return ok;
 }
@@ -201,7 +214,7 @@ void vr_config_load(const LarecompPluginApi *api) {
         char key[600];
         snprintf(key, sizeof key, "%s%s", strncasecmp(s, "LEGENDSVR", 9) ? "LEGENDSVR_" : "", s);
         for (char *k = key; *k; k++) *k = (char)toupper((unsigned char)*k);
-        if (*key && *v && !getenv(key)) setenv(key, v, 0), n++;
+        if (*key && *v && !getenv(key)) vr_setenv(key, v), n++;
     }
     fclose(f);
     if (n) api->log("[vr] %s: %d settings\n", path, n);

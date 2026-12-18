@@ -61,18 +61,21 @@
 // species, form, type) - PLAY_PV_<species>_<form>_<type> (types 0..4; their names aren't in the game: a pet 0, a punch 2,
 // the same order as Z-A's first five assumed). Arceus' field Pokémon have no audio component of their own (only the few
 // pooled ones exist), so its cry is 2D - at arm's length that's where it is anyway.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
 #include <sys/mman.h>
-#include <sys/uio.h>
-#include <unistd.h>
+#endif
 
 #include "vrmod.h"
+#include "plat.h"
 
 typedef struct { float x, y, z; } V3;
 static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
@@ -149,8 +152,7 @@ static double now_s(void) {
 // game memory read through the kernel: a bad address is a failed read, never a crash (for objects not yet trusted)
 static bool rd(uint64_t a, void *o, size_t n) {
     if (a < 0x10000) return false;
-    struct iovec l = {o, n}, r = {(void *)(uintptr_t)a, n};
-    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+    return vr_read_mem(a, o, n);
 }
 static uint64_t rd64(uint64_t a) { uint64_t v = 0; return rd(a, &v, 8) ? v : 0; }
 
@@ -2400,6 +2402,17 @@ static void anim_scan(void) {
     int np = 0;
     int n = 0;
     double t0 = now_s();
+#ifdef _WIN32
+    // (Windows: the guest heap's committed, readable regions - VirtualQuery; every committed page is looked at)
+    for (uint64_t q = 0x7200000000ull; q < 0x7400000000ull;) {
+        MEMORY_BASIC_INFORMATION mb;
+        if (!VirtualQuery((LPCVOID)(uintptr_t)q, &mb, sizeof mb)) break;
+        uint64_t lo = (uint64_t)(uintptr_t)mb.BaseAddress, hi = lo + mb.RegionSize;
+        q = hi > q ? hi : q + 0x1000;
+        if (mb.State != MEM_COMMIT || (mb.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+            !(mb.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))) continue;
+        memset(g_mc, 1, sizeof g_mc);
+#else
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return;
     char line[512];
@@ -2407,13 +2420,18 @@ static void anim_scan(void) {
         unsigned long long lo, hi;
         char perm[8];
         if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perm) != 3 || perm[0] != 'r') continue;
+#endif
         if (lo < 0x7200000000ull) lo = 0x7200000000ull;
         if (hi > 0x7400000000ull) hi = 0x7400000000ull;
         lo = (lo + 0xfff) & ~0xfffull;
         for (uint64_t a = lo; a < hi && n < NANIM; a += 0x1000) {
             if (!((a - lo) & 0x3ffffff)) {  // (64 MB at a time: which pages are in memory - those never touched aren't looked at)
                 uint64_t n2 = hi - a < 0x4000000ull ? hi - a : 0x4000000ull;
+#ifndef _WIN32
                 if (mincore((void *)(uintptr_t)a, n2, g_mc) != 0) memset(g_mc, 0, sizeof g_mc);
+#else
+                (void)n2;
+#endif
             }
             if (!(g_mc[((a - lo) & 0x3ffffff) >> 12] & 1)) continue;
             uint64_t vt = rd64(a);
@@ -2422,7 +2440,9 @@ static void anim_scan(void) {
             if (e && rd64(e - 0x50) == PLA_OWNER_VT) found[n][0] = a, found[n][1] = e - 0x50, n++, np += vt == PLA_PERSON_ANIM_VT;
         }
     }
+#ifndef _WIN32
     fclose(f);
+#endif
     pthread_mutex_lock(&g_scan_lock);
     for (int i = 0; i < n; i++) g_anim[i].actl = found[i][0], g_anim[i].owner = found[i][1];
     g_nanim = n;

@@ -24,10 +24,12 @@
 #include <time.h>
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
+#include "xrload.h"
 #include <openxr/openxr_platform.h>
 
 #include "vrinput.h"
 #include "vrmod.h"
+#include "plat.h"
 
 const LarecompPluginApi *vr_api;
 volatile uint64_t vr_present_count;
@@ -68,6 +70,15 @@ typedef struct {
     VrShot shown;  // what that image was drawn with (not valid: a cinema-mode image)
     bool pending, waited;  // (an image acquired - and waited for - not released yet: kept for the next frame)
     uint32_t pidx;
+    // the scene's depth beside it (XR_KHR_composition_layer_depth, LEGENDSVR_DEPTH_LAYER): its own swapchain, an image
+    // copied with each color image that had the scene's depth this frame
+    XrSwapchain dsc;
+    uint32_t dw, dh, dn;
+    XrSwapchainImageVulkanKHR dimg[8];
+    bool dpending, dwaited, dheld;
+    uint32_t dpidx;
+    float dnear, dfar, hnear, hfar;  // (held: the distances of depth 0 and 1, meters - shown once released)
+    bool dshown;                     // (the image shown has its depth image beside it)
 } Eye;
 // LEGENDSVR_SWAP_WAIT_MS (100): how long the game's render thread may wait for the compositor to give an eye's image
 // back. Shorter (2): a frame whose images aren't free yet isn't handed to the headset - both eyes skipped together, the
@@ -102,6 +113,14 @@ static bool eye_get(Eye *e, uint32_t *idx) {
     return true;
 }
 static Eye g_eye[2];
+// The scene's depth to the compositor (XR_KHR_composition_layer_depth): with it a runtime that reprojects by depth -
+// Meta's ASW 2.0 over Link, WMR, Virtual Desktop, SteamVR on some headsets - moves near things and far things apart as
+// your head moves between the game's frames, instead of shifting the whole picture as one flat sheet. The depth comes
+// from the recomp's scene drawing (larecomp_plugin_scene_draw: the scene's depth target, before the interface), copied
+// into a buffer there, then into the eye's depth swapchain image with its color image (copy_eye). LEGENDSVR_DEPTH_LAYER=0:
+// none. Only head-tracked first-person frames whose depth image is the picture's size.
+static int g_depth_on = -1;  // (-1 not decided; 0 off / not offered; 1 the extension enabled)
+static struct { VkBuffer buf; VkDeviceMemory mem; uint32_t w, h; bool have; float dn, df; uint64_t present; } g_dcap[2];
 static bool g_held[2];  // an eye's image acquired and copied this frame, released after the frame's submit
 static VrShot g_held_shot[2];
 bool vr_pairs;
@@ -135,7 +154,7 @@ static void measure_delay(uint64_t present, uint64_t drawn) {
 static pthread_t g_thread;
 static volatile bool g_quit;
 static float g_screen_w = 3.2f, g_distance = 2.2f;
-static uint64_t g_n_copied, g_n_proj, g_n_quad, g_n_xr;  // stats: game frames copied, headset frames per layer kind
+static uint64_t g_n_copied, g_n_proj, g_n_quad, g_n_xr, g_n_depth;  // stats: game frames copied, headset frames per layer kind
 
 #define XR_OK(x) xr_ok((x), #x)
 static bool xr_ok(XrResult r, const char *what) {
@@ -377,6 +396,80 @@ static VrShot frame_shot(uint64_t present, uint32_t w, uint32_t h) {
 
 static bool g_scene_done[2];  // (this frame's balls drawn in the scene for that eye: larecomp_plugin_scene_draw, below)
 
+static bool make_depth_swapchain(Eye *e, uint32_t w, uint32_t h) {
+    if (e->dsc) { xrDestroySwapchain(e->dsc); e->dsc = XR_NULL_HANDLE; }
+    e->dpending = e->dwaited = e->dheld = e->dshown = false;
+    uint32_t nf = 0;
+    int64_t fmts[64];
+    bool ok = false;
+    if (XR_OK(xrEnumerateSwapchainFormats(g_session, 64, &nf, fmts)))
+        for (uint32_t i = 0; i < nf; i++) ok |= fmts[i] == VK_FORMAT_D32_SFLOAT;
+    if (!ok) { VLOG("depth layer: the runtime offers no 32-bit float depth swapchain - off\n"); g_depth_on = 0; return false; }
+    XrSwapchainCreateInfo ci = {XR_TYPE_SWAPCHAIN_CREATE_INFO, NULL, 0,
+                                XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
+                                VK_FORMAT_D32_SFLOAT, 1, w, h, 1, 1, 1};
+    if (!XR_OK(xrCreateSwapchain(g_session, &ci, &e->dsc))) { e->dsc = XR_NULL_HANDLE; g_depth_on = 0; return false; }
+    for (int i = 0; i < 8; i++) e->dimg[i] = (XrSwapchainImageVulkanKHR){XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR};
+    XR_OK(xrEnumerateSwapchainImages(e->dsc, 8, &e->dn, (XrSwapchainImageBaseHeader *)e->dimg));
+    e->dw = w, e->dh = h;
+    VLOG("depth layer: swapchain %d %ux%u (32-bit float), %u images\n", (int)(e - g_eye), w, h, e->dn);
+    return true;
+}
+// (as eye_get, for the depth swapchain; g_lock held, let go while waiting)
+static bool depth_get(Eye *e, uint32_t *idx) {
+    if (!e->dpending) {
+        vr_api->queue_lock();
+        XrResult ar = xrAcquireSwapchainImage(e->dsc, NULL, &e->dpidx);
+        vr_api->queue_unlock();
+        if (!XR_SUCCEEDED(ar)) return false;
+        e->dpending = true, e->dwaited = false;
+    }
+    if (!e->dwaited) {
+        XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, g_swap_wait_ns};
+        XrSwapchain sc = e->dsc;
+        pthread_mutex_unlock(&g_lock);
+        XrResult r = xrWaitSwapchainImage(sc, &wi);
+        pthread_mutex_lock(&g_lock);
+        if (sc != e->dsc || r != XR_SUCCESS) return false;
+        e->dwaited = true;
+    }
+    *idx = e->dpidx;
+    return true;
+}
+// The scene's depth into the eye's depth image, beside its color image (copy_eye; g_lock held)
+static void copy_depth(VkCommandBuffer cb, Eye *e, int eye, uint32_t w, uint32_t h) {
+    if (g_depth_on != 1 || !g_dcap[eye].have || g_dcap[eye].w != w || g_dcap[eye].h != h || g_dcap[eye].present != vr_present_count) return;
+    g_dcap[eye].have = false;
+    if ((!e->dsc || e->dw != w || e->dh != h) && !make_depth_swapchain(e, w, h)) return;
+    uint32_t idx;
+    if (!depth_get(e, &idx)) return;
+    VkImage dst = e->dimg[idx].image;
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dst,
+                              {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    VkBufferMemoryBarrier bb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, g_dcap[eye].buf, 0, VK_WHOLE_SIZE};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &bb, 1, &b);
+    static VkBufferImageCopy rows[8192];
+    bool flip = vr_api->image_origin_lower_left && vr_api->image_origin_lower_left() && h <= 8192;
+    if (flip) {  // (stored bottom row first, as the color image: flipped the same way)
+        for (uint32_t y = 0; y < h; y++)
+            rows[y] = (VkBufferImageCopy){(VkDeviceSize)y * w * 4, w, 1, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, (int32_t)(h - 1 - y), 0}, {w, 1, 1}};
+        vkCmdCopyBufferToImage(cb, g_dcap[eye].buf, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, h, rows);
+    } else {
+        rows[0] = (VkBufferImageCopy){0, w, h, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+        vkCmdCopyBufferToImage(cb, g_dcap[eye].buf, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, rows);
+    }
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    e->dheld = true, e->hnear = g_dcap[eye].dn, e->hfar = g_dcap[eye].df;
+    static float sn, sf;  // (said when it changes by a tenth: a scene's own near plane, the first person's)
+    if (!sn || fabsf(e->hfar - sf) > 0.1f * sf || (isfinite(e->hnear) != isfinite(sn)) || (isfinite(sn) && fabsf(e->hnear - sn) > 0.1f * sn))
+        sn = e->hnear, sf = e->hfar,
+        VLOG("depth layer: the scene's depth goes to the compositor with each eye (depth 0 at %.2f m, 1 at %.3f m)\n", e->hnear, e->hfar);
+}
+
 // An eye's image into its swapchain's next image, on the frame's own command buffer (released once the frame is
 // submitted: hook_frame_submitted). A plain copy keeps the bytes (a blit would convert them for the sRGB format); an
 // image stored bottom row first is copied row by row, flipped. (g_lock held)
@@ -415,6 +508,7 @@ static void copy_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint32_t w
     vr_draw_menu(cb, dst, srgb_of(fmt), w, h, shot);   // (the height menu, over everything)
     if (eye == 0) vr_draw_shot(cb, dst, w, h, vr_present_count);
     barrier(cb, image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT);
+    if (shot->valid) copy_depth(cb, e, eye, w, h);
     g_held[eye] = true;
     g_held_shot[eye] = *shot;
     g_n_copied++;
@@ -467,14 +561,52 @@ static void hook_frame_eye(VkCommandBuffer cb, VkImage image, VkFormat fmt, uint
 // against the scene's depth - a coat's edge, an arm, the fingers in front hide them - instead of over the finished
 // picture (copy_eye). Called for each frame drawn (and for its eye 1): a frame it doesn't come for gets them over the
 // picture as before, and so does a recomp without it. LEGENDSVR_SCENE_DRAW=0: always over the picture.
+// The scene's depth copied out for the depth layer (copy_depth puts it beside the eye's image): its image the picture's
+// size, 32-bit float; with the distances of depth 0 and 1 from the frame's projection (g_lock held)
+static void capture_depth(const LarecompSceneDraw *sd, int eye, const VrShot *shot) {
+    g_dcap[eye].have = false;
+    if (!sd->depth || sd->depth_w != sd->color_w || sd->depth_h != sd->color_h ||
+        (sd->depth_format != VK_FORMAT_D32_SFLOAT && sd->depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT)) return;
+    float dn, df;
+    if (!vr_depth_range(shot, sd->depth_minus_one, &dn, &df)) return;
+    uint32_t w = sd->depth_w, h = sd->depth_h;
+    if (!g_dcap[eye].buf || g_dcap[eye].w != w || g_dcap[eye].h != h) {
+        if (g_dcap[eye].buf) vkDestroyBuffer(g_dev, g_dcap[eye].buf, NULL), vkFreeMemory(g_dev, g_dcap[eye].mem, NULL), g_dcap[eye].buf = VK_NULL_HANDLE;
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)w * h * 4,
+                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VkMemoryRequirements mr;
+        if (vkCreateBuffer(g_dev, &bi, NULL, &g_dcap[eye].buf) != VK_SUCCESS) { g_dcap[eye].buf = VK_NULL_HANDLE; return; }
+        vkGetBufferMemoryRequirements(g_dev, g_dcap[eye].buf, &mr);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, vr_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+        if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_dev, &ai, NULL, &g_dcap[eye].mem) != VK_SUCCESS) {
+            vkDestroyBuffer(g_dev, g_dcap[eye].buf, NULL), g_dcap[eye].buf = VK_NULL_HANDLE;
+            VLOG("depth layer: no memory for a %ux%u depth copy - off\n", w, h), g_depth_on = 0;
+            return;
+        }
+        vkBindBufferMemory(g_dev, g_dcap[eye].buf, g_dcap[eye].mem, 0);
+        g_dcap[eye].w = w, g_dcap[eye].h = h;
+    }
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, sd->depth,
+                              {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(sd->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    VkBufferImageCopy r = {0, w, h, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyImageToBuffer(sd->cb, sd->depth, VK_IMAGE_LAYOUT_GENERAL, g_dcap[eye].buf, 1, &r);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(sd->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    g_dcap[eye].have = true, g_dcap[eye].dn = dn, g_dcap[eye].df = df;
+    // (eye 0: the frame being drawn, counted at its present - copy_eye's; eye 1's run comes after eye 0 was counted)
+    g_dcap[eye].present = eye == 0 ? vr_present_count + 1 : vr_present_count;
+}
+
 bool vr_belt_in_scene;
 static int g_scene_on = -1;
-void larecomp_plugin_scene_draw(const LarecompSceneDraw *sd) {
+VR_EXPORT void larecomp_plugin_scene_draw(const LarecompSceneDraw *sd) {
     if (g_scene_on < 0) {
         g_scene_on = !(getenv("LEGENDSVR_SCENE_DRAW") && atoi(getenv("LEGENDSVR_SCENE_DRAW")) == 0);
         VLOG("scene drawing: the recomp offers it - the belt's balls %s\n", g_scene_on ? "drawn into the scene, against its depth" : "over the picture (scene_draw off)");
     }
-    if (!g_scene_on || !sd || sd->size < offsetof(LarecompSceneDraw, origin_lower_left) + sizeof(int)) return;
+    if ((!g_scene_on && g_depth_on != 1) || !sd || sd->size < offsetof(LarecompSceneDraw, origin_lower_left) + sizeof(int)) return;
     int eye = sd->eye ? 1 : 0;
     pthread_mutex_lock(&g_lock);
     VrShot shot = {0};
@@ -491,7 +623,8 @@ void larecomp_plugin_scene_draw(const LarecompSceneDraw *sd) {
         shot = g_pair_shot;
         shot.eye = 1, shot.pose = shot.pose1, shot.fov = shot.fov1;
     }
-    if (shot.valid && vr_draw_balls_scene(sd, &shot)) g_scene_done[eye] = true;
+    if (g_scene_on && shot.valid && vr_draw_balls_scene(sd, &shot)) g_scene_done[eye] = true;
+    if (g_depth_on == 1 && shot.valid) capture_depth(sd, eye, &shot);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -549,6 +682,14 @@ static void hook_frame_submitted(void) {
             e->ready = true;
             e->shown = g_held_shot[i];
             g_held[i] = false;
+            e->dshown = false;
+            if (e->dheld) {  // (its depth image with it)
+                vr_api->queue_lock();
+                XR_OK(xrReleaseSwapchainImage(e->dsc, NULL));
+                vr_api->queue_unlock();
+                e->dpending = e->dwaited = e->dheld = false;
+                e->dshown = true, e->dnear = e->hnear, e->dfar = e->hfar;
+            }
         }
     pthread_mutex_unlock(&g_lock);
 }
@@ -678,6 +819,7 @@ static void *xr_thread(void *arg) {
         XrResult br = xrBeginFrame(g_session, &fb);
         XrCompositionLayerProjection proj = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+        XrCompositionLayerDepthInfoKHR di[2] = {{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}, {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}};
         XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
         const XrCompositionLayerBaseHeader *layers[1];
         uint32_t nl = 0;
@@ -689,6 +831,12 @@ static void *xr_thread(void *arg) {
                     pv[i].pose = xr_pose(&e->shown.pose);
                     pv[i].subImage.swapchain = e->sc;
                     pv[i].subImage.imageRect = eye_rect(e, &pv[i].fov);
+                    if (g_depth_on == 1 && e->dshown && e->dsc && e->dw == e->w && e->dh == e->h) {
+                        di[i].subImage.swapchain = e->dsc, di[i].subImage.imageRect = pv[i].subImage.imageRect;
+                        di[i].minDepth = 0, di[i].maxDepth = 1, di[i].nearZ = e->dnear, di[i].farZ = e->dfar;
+                        pv[i].next = &di[i];
+                        g_n_depth++;
+                    }
                 }
                 proj.space = g_local;
                 proj.viewCount = 2;
@@ -712,8 +860,9 @@ static void *xr_thread(void *arg) {
             }
         }
         if (++g_n_xr % 600 == 0)
-            VLOG("%llu headset frames (%llu head-tracked, %llu screen), %llu game frames copied\n", (unsigned long long)g_n_xr,
-                 (unsigned long long)g_n_proj, (unsigned long long)g_n_quad, (unsigned long long)g_n_copied);
+            VLOG("%llu headset frames (%llu head-tracked, %llu screen), %llu game frames copied%s\n", (unsigned long long)g_n_xr,
+                 (unsigned long long)g_n_proj, (unsigned long long)g_n_quad, (unsigned long long)g_n_copied,
+                 g_depth_on == 1 ? (g_n_depth ? ", with depth" : ", no depth yet") : "");
         XrFrameEndInfo fe = {XR_TYPE_FRAME_END_INFO, NULL, fs.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE, nl, layers};
         if (XR_SUCCEEDED(br)) XR_OK(xrEndFrame(g_session, &fe));
         vr_api->queue_unlock();
@@ -729,12 +878,20 @@ static void hook_shutdown(void) {
     if (g_inst) xrDestroyInstance(g_inst);
 }
 
-int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hooks) {
+VR_EXPORT int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hooks) {
     vr_api = api;
     if (api->abi < 1) return 1;  // (ABI 1: no controller buttons, the game's own resolution; 2: both)
     vr_config_load(api);  // (legendsvr.ini: before any setting is read)
     const char *e = getenv("LEGENDSVR");
-    if (e && !strcmp(e, "0")) return 1;
+    if (e && !strcmp(e, "0")) { api->log("[vr] LegendsVR " LEGENDSVR_VERSION ": off (LEGENDSVR=0)\n"); return 1; }
+    {
+        char why[256];
+        if (!vr_xr_load(why, sizeof why)) {
+            api->log("[vr] LegendsVR " LEGENDSVR_VERSION ": %s - VR off, the game runs as usual (install SteamVR, the Oculus app, WMR or another OpenXR runtime; LEGENDSVR_OPENXR_LOADER=<file> for another loader)\n", why);
+            return 1;
+        }
+    }
+    api->log("[vr] LegendsVR " LEGENDSVR_VERSION " (%s)\n", VR_PLATFORM);
     if ((e = getenv("LEGENDSVR_SCREEN_M"))) g_screen_w = (float)atof(e);
     if ((e = getenv("LEGENDSVR_WAIT_GPU"))) g_wait_gpu = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_SWAP_WAIT_MS")) && atof(e) >= 0) g_swap_wait_ns = (int64_t)(atof(e) * 1e6);
@@ -753,6 +910,14 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
         if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, 256, &n, props))) {
             for (uint32_t i = 0; i < n; i++)
                 if (!strcmp(props[i].extensionName, "XR_VALVE_frame_controller_interaction")) ext[next++] = props[i].extensionName, g_frame_ext = true;
+            {
+                const char *dl = getenv("LEGENDSVR_DEPTH_LAYER");
+                bool want = !(dl && atoi(dl) == 0), have = false;
+                for (uint32_t i = 0; i < n; i++) have |= !strcmp(props[i].extensionName, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
+                if (want && have) ext[next++] = XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME, g_depth_on = 1;
+                else g_depth_on = 0;
+                VLOG("depth layer: %s\n", !want ? "off (depth_layer = 0)" : have ? "the runtime takes the scene's depth (XR_KHR_composition_layer_depth)" : "not offered by the runtime");
+            }
             vr_fingers_extensions(props, n, ext, &next);  // (hand tracking: the fingers of the Index's and the Frame's controllers)
         }
     }
@@ -762,10 +927,10 @@ int larecomp_plugin_init(const LarecompPluginApi *api, LarecompPluginHooks *hook
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
     ci.enabledExtensionCount = next;
     ci.enabledExtensionNames = ext;
-    if (!XR_OK(xrCreateInstance(&ci, &g_inst))) { VLOG("no OpenXR runtime: VR off\n"); g_inst = XR_NULL_HANDLE; return 2; }
+    if (!XR_OK(xrCreateInstance(&ci, &g_inst))) { VLOG("no OpenXR runtime active (SteamVR / Oculus / WMR / Monado / WiVRn not running or not set as the OpenXR runtime): VR off, the game runs as usual\n"); g_inst = XR_NULL_HANDLE; return 2; }
     XrSystemGetInfo sg = {XR_TYPE_SYSTEM_GET_INFO, NULL, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
     if (!XR_OK(xrGetSystem(g_inst, &sg, &g_system))) {
-        VLOG("no headset: VR off\n");
+        VLOG("no headset found by the OpenXR runtime (connect it and start the runtime before the game): VR off, the game runs as usual\n");
         xrDestroyInstance(g_inst);
         g_inst = XR_NULL_HANDLE;
         return 3;

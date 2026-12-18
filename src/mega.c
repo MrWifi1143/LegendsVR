@@ -27,17 +27,18 @@
 // Tests: LEGENDSVR_TEST_MEGA_FILL=<present>[,<every>]: the gauge filled to the most through the game's own setter then
 // (and every <every> presents after) - instead of fighting for ten minutes; LEGENDSVR_TEST_MEGA_BATTLE=1: the battle
 // rule ignored (a negative test's A/B).
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/uio.h>
 #include <time.h>
-#include <unistd.h>
 
 #include "vrmod.h"
+#include "plat.h"
 
 #define TITLE_ZA 0x0100F43008C44000ull
 #define ZA_MEGA_VT 0x7003d81450ull     // (the player's Mega gauge component)
@@ -63,8 +64,7 @@ static volatile uint64_t g_gauge_shown;  // (the present the battle's Mega gauge
 
 static bool rd(uint64_t a, void *o, size_t n) {  // (a read that can't fault)
     if (a < 0x10000) return false;
-    struct iovec l = {o, n}, r = {(void *)(uintptr_t)a, n};
-    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+    return vr_read_mem(a, o, n);
 }
 static double now_s(void) {
     struct timespec t;

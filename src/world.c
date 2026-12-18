@@ -30,17 +30,18 @@
 // stepCollide / stepSolve in 0x70011ca7e0) - and the steps are hooked: while one runs no query is asked at all (the
 // hands keep last frame's surface), so a query never waits for a step, nor runs on a step's own thread.
 // The held Pokémon (collide.c) is kept out of the world the same way (vr_world_cast).
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <sys/uio.h>
-#include <unistd.h>
 
 #include "vrmod.h"
+#include "plat.h"
 
 typedef struct { float x, y, z; } V3;
 static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
@@ -59,8 +60,7 @@ static double now_s(void) {
 }
 static bool rd(uint64_t a, void *o, size_t n) {
     if (a < 0x10000) return false;
-    struct iovec l = {o, n}, r = {(void *)(uintptr_t)a, n};
-    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+    return vr_read_mem(a, o, n);
 }
 static uint64_t rd64(uint64_t a) { uint64_t v = 0; return rd(a, &v, 8) ? v : 0; }
 

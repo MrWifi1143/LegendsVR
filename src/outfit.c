@@ -16,14 +16,15 @@
 // <model>.trmdl, packed in bin/archive/chara/data/pc/<body>/model/<kind's folder>/<model>.gfpak (romfs.c reads it).
 //
 // All read through romfs.c (a file a frame, on a game thread); asked for again whenever the worn items change.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/uio.h>
-#include <unistd.h>
 
 #include "vrmod.h"
+#include "plat.h"
 
 #define TITLE_ZA 0x0100F43008C44000ull
 #define TITLE_PLA 0x01001F5010DFA000ull
@@ -37,8 +38,7 @@ static volatile uint64_t g_pla_dress;  // (Arceus: the save's dress-up data)
 
 static bool rd(uint64_t a, void *o, size_t n) {  // (a read that can't fault)
     if (a < 0x10000) return false;
-    struct iovec l = {o, n}, r = {(void *)(uintptr_t)a, n};
-    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+    return vr_read_mem(a, o, n);
 }
 static uint64_t fnv(const char *s) { return vr_fnv64(s, strlen(s)); }
 

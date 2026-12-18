@@ -678,6 +678,24 @@ static bool depth_of_proj(const VrShot *s, float *a, float *b) {
     return false;
 }
 
+// The depth layer's distances (vrmod.c): the game's stored depth d is a + b / distance (its projection, reversed or not,
+// -1..1 stored as 0..1 or not) - the distance in meters of d = 0 and of d = 1 (INFINITY where it never gets there)
+bool vr_depth_range(const VrShot *s, int minus_one, float *d0, float *d1) {
+    float A, B;
+    if (!depth_of_proj(s, &A, &B)) return false;
+    float unit = s->unit > 0 ? s->unit : 1.0f;
+    // ndc = (A z + B) / -z = -A + B / D (D: the distance ahead in the game's units); stored d = ndc, or (ndc + 1) / 2
+    float a = -A, b = B / unit;  // (b per meter)
+    if (minus_one) a = (a + 1) * 0.5f, b *= 0.5f;
+    if (fabsf(b) < 1e-9f) return false;
+    // d = a + b / D: D(d) = b / (d - a)
+    *d0 = fabsf(a) < 1e-7f ? INFINITY : b / (0.0f - a);
+    *d1 = fabsf(1.0f - a) < 1e-7f ? INFINITY : b / (1.0f - a);
+    if (!(*d0 > 0) || !(*d1 > 0)) return false;  // (negative / NaN: not a projection this understands)
+    return true;
+}
+uint32_t vr_mem_type(uint32_t bits, VkMemoryPropertyFlags want) { return mem_type(bits, want); }
+
 bool vr_draw_balls_scene(const void *scene_draw, const VrShot *s) {
     const LarecompSceneDraw *sd = scene_draw;
     if (!s->valid || s->rx <= 0 || s->ry <= 0 || !sd->color_view || !sd->color_w || !sd->color_h) return false;

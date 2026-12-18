@@ -33,17 +33,18 @@
 //   hold; the player's body moves and the eyes ride on it (camera.c), the anchored hand still in your view as you pull.
 // - Cost: an anchored hand asks the world nothing; a first anchor asks for the ground once, a mantle 3 queries once.
 // Nothing is kept or saved: the player's place is the game's, saved as the game saves it.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <sys/uio.h>
-#include <unistd.h>
 
 #include "vrmod.h"
+#include "plat.h"
 
 typedef struct { float x, y, z; } V3;
 static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
@@ -60,8 +61,7 @@ static double now_s(void) {
 }
 
 static bool rd(uint64_t a, void *o, size_t n) {  // (a read that can't fault: the address may not be the game's)
-    struct iovec l = {o, n}, r = {(void *)(uintptr_t)a, n};
-    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+    return vr_read_mem(a, o, n);
 }
 
 #define GRIP_ON 0.6f   // (a squeeze: the grip past this - collide.c's)

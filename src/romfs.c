@@ -28,6 +28,7 @@
 #include <unistd.h>
 #endif
 
+#include "plat.h"
 #include "vrmod.h"
 
 #define OODLE_FN 0x7001a9c9e0ull      // (Legends Z-A 2.0.2)
@@ -81,16 +82,16 @@ static int g_nreq;
 // Where rel is: in the romfs.bin image (*fd its descriptor - the runtime's, read with pread -, *base the file's offset)
 // or a loose file (*fd -1, path)
 typedef bool (*ImageFileFn)(const char *path, int *fd, uint64_t *off, uint64_t *size);
+typedef int64_t (*PreadFn)(int fd, void *buf, size_t n, int64_t off);  // (off_t is 64-bit in both builds of the recomp)
+static PreadFn g_pread;
 typedef struct { int fd; uint64_t base, size; char path[1200]; } Src;
 static bool src_open(Src *s, const char *rel) {
     s->fd = -1, s->base = 0, s->size = 0;
-#ifndef _WIN32
     static ImageFileFn image_file;
     static bool looked;
-    if (!looked) image_file = (ImageFileFn)dlsym(RTLD_DEFAULT, "romfs_image_file"), looked = true;
-    if (image_file && image_file(rel, &s->fd, &s->base, &s->size)) return true;
+    if (!looked) image_file = (ImageFileFn)vr_host_sym("romfs_image_file"), g_pread = (PreadFn)vr_host_sym("pread"), looked = true;
+    if (image_file && g_pread && image_file(rel, &s->fd, &s->base, &s->size)) return true;
     s->fd = -1;
-#endif
     const char *root = vr_api->abi >= 4 && vr_api->data_root ? vr_api->data_root() : ".";
     snprintf(s->path, sizeof s->path, "%s/extracted/romfs/%s", root && *root ? root : ".", rel);
     FILE *f = fopen(s->path, "rb");
@@ -105,16 +106,14 @@ static uint8_t *src_read(const Src *s, uint64_t off, uint64_t n) {
     if (off > s->size || n > s->size - off) return NULL;
     uint8_t *d = malloc(n ? n : 1);
     if (!d) return NULL;
-#ifndef _WIN32
-    if (s->fd >= 0) {
+    if (s->fd >= 0) {  // (the recomp's own pread: on Windows its file descriptors are its C library's)
         for (uint64_t done = 0; done < n;) {
-            ssize_t r = pread(s->fd, d + done, n - done, (off_t)(s->base + off + done));
+            int64_t r = g_pread(s->fd, d + done, n - done, (int64_t)(s->base + off + done));
             if (r <= 0) { free(d); return NULL; }
             done += (uint64_t)r;
         }
         return d;
     }
-#endif
     FILE *f = fopen(s->path, "rb");
     bool ok = f && !fseeko(f, (off_t)off, SEEK_SET) && fread(d, 1, n, f) == n;
     if (f) fclose(f);

@@ -7,6 +7,8 @@
 
 #include "plugin.h"
 
+#define LEGENDSVR_VERSION "0.1.0-alpha"  // (the release; legendsvr.ini and the log say it)
+
 extern const LarecompPluginApi *vr_api;
 extern volatile uint64_t vr_present_count;  // presented game frames (counted in vrmod.c's frame hook)
 #define VLOG(...) vr_api->log("[vr] " __VA_ARGS__)
@@ -253,6 +255,8 @@ void vr_draw_balls(VkCommandBuffer cb, VkImage dst, VkFormat fmt, uint32_t w, ui
 // draw.c: the same into the game's own picture before its interface, against the scene's depth (the recomp's
 // larecomp_plugin_scene_draw, plugin.h) - false: not drawn there (copy_eye draws them over the picture instead)
 bool vr_draw_balls_scene(const void *scene_draw, const VrShot *s);
+bool vr_depth_range(const VrShot *s, int minus_one, float *d0, float *d1);  // (the depth layer: meters of stored depth 0 / 1)
+uint32_t vr_mem_type(uint32_t bits, VkMemoryPropertyFlags want);
 extern bool vr_belt_in_scene;  // (vrmod.c: drawing in the scene now - throw.c: no arm stopgap, the depth hides them)
 void vr_draw_shot(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h, uint64_t present);
 void vr_draw_shot_submitted(void);
