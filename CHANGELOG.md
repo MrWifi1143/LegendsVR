@@ -1,6 +1,9 @@
 # LegendsVR changelog
 
-## 0.1.0-alpha (the first release)
+## 0.1.0-alpha (the first release - EXPERIMENTAL, needs headset testing)
+
+Built and checked with a simulated headset (Monado) and made-up controllers; comfort and controller feel are untested in
+a real headset.
 
 For LZ&A Recomp Legends: Arceus 1.5.0 and Legends: Z-A 1.4.0 (older versions: fewer features, see INSTALL.md).
 Windows x64 (SteamVR, Meta Quest Link, Virtual Desktop, WMR - any OpenXR runtime), Linux x64 (SteamVR, Monado, WiVRn,

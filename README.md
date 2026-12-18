@@ -9,6 +9,9 @@ Written for LZ&A Recomp (the static recompilations of both games, built on
 [Let's Go Recomp](https://github.com/raulzrrs/letsgo-recomp) and [LAS Recomp](https://github.com/peiikai/LASRecomp)),
 whose runtime implements the interface; another recomp can implement it too - see *Using it with another recomp*.
 
+> **EXPERIMENTAL - needs headset testing.** 0.1.0-alpha is the first release: almost everything in it was built and checked
+> with a simulated headset (Monado) and made-up controllers; comfort and controller feel are untested in a real headset.
+
 **Version 0.1.0-alpha** (the first release - CHANGELOG.md). **Installing it: [docs/INSTALL.md](docs/INSTALL.md)**
 (Windows, Linux, Steam Frame; the VR runtimes; what the log says). Needs LZ&A Recomp Legends: Arceus 1.5.0 / Legends:
 Z-A 1.4.0 or newer. Before your first session: *Comfort* and *Known issues* below.
@@ -37,14 +40,14 @@ rate is low.
 
 ## Known issues (0.1.0-alpha)
 
-- Very little real-headset time: almost everything was built and checked with a simulated headset (Monado) and made-up
-  controllers. Controller bindings other than the Steam Frame's, Index's and Touch's are SteamVR's remapping. Grip
+- **Headless-only testing:** almost everything was built and checked with a simulated headset (Monado) and made-up
+  controllers; comfort (first person in scenes, snap turn, walking) is untested in a real headset. Controller bindings other than the Steam Frame's, Index's and Touch's are SteamVR's remapping. Grip
   thresholds, the climbing / pickup feel, the height menu's feel are untuned in a real headset.
 - Walking with the stick is smooth movement (no teleport, no vignette yet).
 - The belt's balls in Legends: Z-A are drawn into the game's picture with Z-A 1.4.0 or newer; older: over the picture
   in the headset only (hidden while your arm is in front).
 - The scene's depth for those balls is picked by the recomp from the frame's draws (checked in Lumiose by day and night,
-  interiors, Arceus' fields); a scene where it picks wrong shows the balls through things or hidden - report it with the
+  Hotel Z and its lobby, an Arceus field); a scene where it picks wrong shows the balls through things or hidden - report it with the
   log (`LARECOMP_SCENE_LOG=1`).
 - Legs stand on the model's ground under each foot only when standing still; drawn steps don't move the character.
 - Recall (Arceus) only knows the Pokémon the belt sent out. Other players (multiplayer) don't see your hands or balls.

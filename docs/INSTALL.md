@@ -4,7 +4,7 @@ LegendsVR is a plugin for the LZ&A Recomp games (Legends: Arceus and Legends: Z-
 you drop it into the game's `plugins` folder, start your VR software, then start the game. Without VR software (or with
 the headset off) the game starts as usual, flat, and the log says why VR stayed off.
 
-**Version 0.1.0-alpha - the first release.** It has been played in a headset only briefly (a Steam Frame, an early
+**Version 0.1.0-alpha - the first release, EXPERIMENTAL: it needs headset testing.** It has been played in a headset only briefly (a Steam Frame, an early
 version); most of it was built and checked with a simulated headset. Expect rough edges: read *Comfort* below before
 your first session, and report what you find (the log helps: `lasrecomp.log` in the game folder).
 
