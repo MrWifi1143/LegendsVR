@@ -85,6 +85,7 @@ static bool g_test_hands;           // LEGENDSVR_TEST_HANDS=1: made-up controlle
 // The setups by present count, with the view each camera update of that frame wrote (its first column and
 // translation: what cbuf_bound finds again in the per-view constants the frame draws with)
 #define RING 16
+#undef NSIG  // (signal.h's, on Windows)
 #define NSIG 4
 static struct { uint64_t present; VrShot shot; float sig[NSIG][6], view1[NSIG][16]; int nsig; } g_ring[RING];
 static volatile uint64_t g_drawn = 0;
@@ -94,6 +95,7 @@ static uint64_t g_tov_present;  // the present count of the setup the frame bein
 typedef struct { float x, y, z; } V3;
 static V3 g_test_cam;               // (LEGENDSVR_TEST_CAM: the mirror camera's offset, world)
 static float g_yaw_step = 20.0f;    // LEGENDSVR_YAW_STEP (render_cam: the game camera's own turns in steps)
+static float g_event_turn = 60.0f;  // LEGENDSVR_EVENT_TURN (render_cam: an event's heading held unless the body turns this far away)
 static bool g_snap_on = true;       // (LEGENDSVR_TURN: snap turning chosen)
 static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
 static V3 add(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
@@ -739,11 +741,33 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
         // first person in a cutscene, a talk, a battle: facing as your character's body faces - the game's camera there
         // cuts and pans around (behind the professor looking back at you): its turn would be yours
         float bf[3];
-        if (g_first && in_event() && vr_body_facing(bf)) {
+        static float view_yaw;   // (the levelled view's heading as last shown: an event starts from it)
+        static bool ev_was, ev_have;
+        static float ev_yaw;     // (an event's heading, held)
+        static uint64_t ev_away;
+        bool ev = g_first && in_event() && vr_body_facing(bf);
+        if (ev) {
             flat = v3(-bf[0], 0, -bf[2]);
             static int said;
-            if (!said++) VLOG("events: facing as the player's body faces (not the cutscene camera)\n");
+            if (!said++) VLOG("events: facing as the player's body faces (not the cutscene camera)%s\n",
+                              g_event_turn > 0 ? ", held still through a talk's turns" : "");
+            // A talk or a cutscene turns the character (toward who's speaking, the way it walks): its turns would turn the
+            // world around you. The heading is held where it was when the event began - you turn your head to look; only
+            // a body turned more than LEGENDSVR_EVENT_TURN degrees away for a second (a cutscene that walks you off
+            // elsewhere) moves it, at once, as a cut (0: the body's facing followed as it turns).
+            float body = atan2f(flat.x, flat.z);
+            if (g_event_turn > 0 && dot(flat, flat) > 1e-6f) {
+                if (!ev_was) ev_yaw = ev_have ? view_yaw : body, ev_away = 0;
+                bool away = fabsf(remainderf(body - ev_yaw, 6.2831853f)) > g_event_turn * 3.14159265f / 180.0f;
+                if (!away) ev_away = 0;
+                else if (!ev_away) ev_away = present ? present : 1;
+                if (away && present > ev_away + 60) ev_yaw = body, ev_away = 0;
+                flat = v3(sinf(ev_yaw), 0, cosf(ev_yaw));
+                if (getenv("LEGENDSVR_YAW_LOG") && present % 3 == 0)
+                    VLOG("yawlog %llu event: body %.1f held %.1f\n", (unsigned long long)present, body * 57.29578f, ev_yaw * 57.29578f);
+            }
         }
+        ev_was = ev;
         if (dot(flat, flat) > 1e-6f) Zb = norm(flat), Yb = v3(0, 1, 0);
         // The view's turn in steps (snap turning on; LEGENDSVR_YAW_STEP degrees, 0: off): the game's camera turning on
         // its own - a cutscene's pan, a gamepad's stick - would turn the world around you smoothly, the strongest nausea
@@ -762,6 +786,7 @@ static int render_cam(struct Cpu *c, uint64_t addr) {
             Zb = v3(sinf(shown), 0, cosf(shown));
             if (getenv("LEGENDSVR_YAW_LOG") && present % 3 == 0) VLOG("yawlog %llu game %.1f shown %.1f\n", (unsigned long long)present, game * 57.29578f, shown * 57.29578f);
         }
+        if (dot(Zb, Zb) > 1e-6f && fabsf(Zb.y) < 0.99f) view_yaw = atan2f(Zb.x, Zb.z), ev_have = true;  // (as shown: an event starts there)
     }
     if (sp) {  // (the sweep: the base kept as it was at its start - the outside views turn the game camera with them)
         static V3 bz, by;
@@ -1330,6 +1355,7 @@ bool vr_camera_install(uint64_t title_id) {
     if ((e = getenv("LEGENDSVR_TEST_HANDS"))) g_test_hands = atoi(e) != 0;
     if ((e = getenv("LEGENDSVR_SNAP_DEG"))) g_snap_deg = (float)atof(e);
     if ((e = getenv("LEGENDSVR_YAW_STEP"))) g_yaw_step = (float)atof(e);
+    if ((e = getenv("LEGENDSVR_EVENT_TURN"))) g_event_turn = (float)atof(e);
     if ((e = getenv("LEGENDSVR_CUTSCENE"))) g_cutscene_screen = !strcmp(e, "screen");
     if ((e = getenv("LEGENDSVR_BATTLE"))) g_battle_screen = !strcmp(e, "screen");
     if ((e = getenv("LEGENDSVR_TURN")) && !strcmp(e, "smooth")) g_snap_on = false;
