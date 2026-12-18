@@ -9,15 +9,46 @@ Written for LZ&A Recomp (the static recompilations of both games, built on
 [Let's Go Recomp](https://github.com/raulzrrs/letsgo-recomp) and [LAS Recomp](https://github.com/peiikai/LASRecomp)),
 whose runtime implements the interface; another recomp can implement it too - see *Using it with another recomp*.
 
+**Version 0.1.0-alpha** (the first release - CHANGELOG.md). **Installing it: [docs/INSTALL.md](docs/INSTALL.md)**
+(Windows, Linux, Steam Frame; the VR runtimes; what the log says). Needs LZ&A Recomp Legends: Arceus 1.5.0 / Legends:
+Z-A 1.4.0 or newer. Before your first session: *Comfort* and *Known issues* below.
+
 ## Build and run
 
 ```sh
-make                      # build/libvrmod.so (needs the OpenXR loader and Vulkan headers)
+make                      # build/libvrmod.so (Vulkan headers and the OpenXR headers; the loader is opened at run time)
+make windows              # build/win/legendsvr.dll (zig: ZIG=<path to zig>; ship Khronos' openxr_loader.dll with it)
+make arm64                # build-arm64/libvrmod.so (Linux arm64, zig)
 cd <the recomp> && LARECOMP_PLUGINS=<this folder>/build/libvrmod.so ./play.sh
 ```
 
-Or copy `build/libvrmod.so` into the game folder's `plugins/`. Without an OpenXR runtime or headset the mod stays out
-and the game runs as usual. `LEGENDSVR=0` turns it off.
+Or copy `build/libvrmod.so` into the game folder's `plugins/`. Without an OpenXR loader, runtime or headset the mod stays
+out (the log's `[vr]` line says which) and the game runs as usual. `LEGENDSVR=0` turns it off.
+
+## Comfort
+
+The defaults are for comfort: snap turning (30 degrees a flick of the right stick); the game camera's own turns reach
+you in 20-degree steps, never as a slide; cutscenes, talks and battles in first person without the game turning your
+view (a talk's turns are held - you turn your head; a scene that moves you far turns your view once, as a cut); your
+head's pose 1:1. The left stick still walks you smoothly - the strongest nausea trigger left: start with short sessions
+and stop at the first sign of discomfort. If first person in scenes is too much: `cutscene = screen`, `battle = screen`
+(the game's own camera on a virtual screen). Low frame rates are uncomfortable: lower `resolution` if the log's frame
+rate is low.
+
+## Known issues (0.1.0-alpha)
+
+- Very little real-headset time: almost everything was built and checked with a simulated headset (Monado) and made-up
+  controllers. Controller bindings other than the Steam Frame's, Index's and Touch's are SteamVR's remapping. Grip
+  thresholds, the climbing / pickup feel, the height menu's feel are untuned in a real headset.
+- Walking with the stick is smooth movement (no teleport, no vignette yet).
+- The belt's balls in Legends: Z-A are drawn into the game's picture with Z-A 1.4.0 or newer; older: over the picture
+  in the headset only (hidden while your arm is in front).
+- The scene's depth for those balls is picked by the recomp from the frame's draws (checked in Lumiose by day and night,
+  interiors, Arceus' fields); a scene where it picks wrong shows the balls through things or hidden - report it with the
+  log (`LARECOMP_SCENE_LOG=1`).
+- Legs stand on the model's ground under each foot only when standing still; drawn steps don't move the character.
+- Recall (Arceus) only knows the Pokémon the belt sent out. Other players (multiplayer) don't see your hands or balls.
+- Steam Frame native: no public arm64 game builds yet; the Frame runs hot with VR - keep it at 30 fps.
 
 ## What you get
 
@@ -180,8 +211,10 @@ palm (pinned back already as a petting hand comes down) and spring back up with 
 
 **Cutscenes, talks and battles: first person** - you're there, from your character's eyes, as the game moves it
 (`cutscene = follow`, `battle = follow`, the defaults). Your eyes stay in your character's body (found once, then kept
-for good - the cutscene camera looks at whoever acts, never where you are) and face the way its body faces: the
-cutscene camera's cuts and pans don't turn you, your head does the looking. In battle the game's letterbox stays hidden (made for a 16:9
+for good - the cutscene camera looks at whoever acts, never where you are) and face the way you faced when it began:
+the cutscene camera's cuts and pans don't turn you, nor does your character turning toward who's talking - your head
+does the looking. Only a scene that turns your character far away (over `event_turn`, 60 degrees, for a second) turns
+your view, once, as a cut. In battle the game's letterbox stays hidden (made for a 16:9
 picture, in the headset it crossed the middle of your view); your Pokémon's panel and the menus stay. `cutscene = screen` /
 `battle = screen`: the game's own camera on a virtual screen instead (16:9 while it's up) - the signs are an event
 script running (never in free roam) and the battle updater (only while a battle runs).
@@ -246,7 +279,12 @@ hand holds it, not where the game's animation had the hand. `LEGENDSVR_MEGA=0`: 
 | `LEGENDSVR_CULL_FIX` | 1 | 0: the game decides what to draw from its own camera (characters vanish when you look away from where it faces) |
 | `LEGENDSVR_TURN` | snap | `smooth`: the right stick turns the view as on a gamepad. Snap: a flick of it turns at once |
 | `LEGENDSVR_SNAP_DEG` | 30 | degrees a snap turn turns |
-| `LEGENDSVR_CUTSCENE` | screen | cutscenes and talks on the virtual screen, the game's own camera (`follow`: head-tracked from your character's eyes) |
+| `LEGENDSVR_CUTSCENE` | follow | cutscenes and talks in first person, from your character's eyes (`screen`: on the virtual screen, the game's own camera) |
+| `LEGENDSVR_BATTLE` | follow | battles in first person (`screen`: the game's battle camera on the virtual screen) |
+| `LEGENDSVR_EVENT_TURN` | 60 | first person in a cutscene or talk: the view's heading is held where it was when it began, unless your character turns more than this many degrees away for a second (then once, as a cut). 0: it follows the character's body as it turns |
+| `LEGENDSVR_MEGA` | 1 | 0: no Mega Evolution by touch (Z-A) |
+| `LEGENDSVR_DEPTH_LAYER` | 1 | 0: the scene's depth isn't handed to the VR runtime. With it (`XR_KHR_composition_layer_depth`, where the runtime offers it; the scene's depth from the recomp's scene drawing - Arceus 1.5.0 / Z-A 1.4.0 with the VR hooks) a runtime that reprojects by depth fills the frames between the game's with near and far things moving apart as your head moves, instead of the whole picture as one sheet |
+| `LEGENDSVR_OPENXR_LOADER` | - | a file: that OpenXR loader first (default: `plugins/legendsvr/openxr_loader.dll` on Windows, the system's `libopenxr_loader.so.1` on Linux, then SteamVR's) |
 | `LEGENDSVR_YAW_STEP` | 20 | snap turning: the game camera's own turns (a cutscene's pan, a gamepad's stick) reach your view in steps of this many degrees, never as a slide (0: as they come) |
 
 **The Poké Ball belt (prototype).** In Legends: Arceus:
